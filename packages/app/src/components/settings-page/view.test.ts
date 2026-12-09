@@ -11,6 +11,7 @@ const images: ImageModels = {
       about: "",
       license: null,
       present: true,
+      weightsOnDisk: true,
       bytes: 1,
       draws: { placement: "cpu", gpus: [] },
     },

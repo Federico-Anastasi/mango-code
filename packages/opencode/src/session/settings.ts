@@ -13,6 +13,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { tr } from "@/util/mango-language"
 import { DEFAULT } from "./harness"
+import { replaceFile } from "@/util/replace-file"
 
 export const KINDS = ["tools", "mcp", "skills", "instructions", "plugins", "hooks"] as const
 export type Kind = (typeof KINDS)[number]
@@ -145,7 +146,7 @@ function save(file: string, json: Record<string, unknown>) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temporary = `${file}.tmp`
   fs.writeFileSync(temporary, JSON.stringify(json, null, 2) + "\n")
-  fs.renameSync(temporary, file)
+  replaceFile(temporary, file)
 }
 
 /** A harness was removed: its items leave the file for all folders, so that a new harness given its name starts with

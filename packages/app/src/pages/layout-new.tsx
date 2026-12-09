@@ -4,7 +4,6 @@ import { DebugBar } from "@/components/debug-bar"
 import { PreviewPanel } from "@/components/preview-panel"
 import { PhonePreview } from "@/components/phone-preview"
 import { openLocalLinks, phonePreview, previewFailed } from "@/utils/phone-preview"
-import { TabsInfoPopup } from "@/components/help-button"
 import { Titlebar, type TitlebarUpdate } from "@/components/titlebar"
 import { useGlobal } from "@/context/global"
 import { useLanguage } from "@/context/language"
@@ -12,9 +11,10 @@ import { useLayout } from "@/context/layout"
 import { usePlatform } from "@/context/platform"
 import { usePreview } from "@/context/preview"
 import { ServerConnection } from "@/context/server"
-import { displayName } from "@/pages/layout/helpers"
+import { displayName, projectForSession } from "@/pages/layout/helpers"
 import { onMissingDirectory } from "@/utils/missing-directory"
 import { folderKey } from "@/utils/path-key"
+import { Worktree } from "@/utils/worktree"
 import { UiStateNotice } from "@/components/ui-state-notice"
 import { showToast, ToastRegion } from "@/utils/toast"
 import { missingParent } from "@/utils/mango-state"
@@ -60,6 +60,42 @@ function useMissingProjectCleanup() {
   )
 }
 
+// The agent says when a new worktree is ready or could not be made: the message waiting to start in it goes on.
+function useWorktreeEvents() {
+  const global = useGlobal()
+  const language = useLanguage()
+  createEffect(() => {
+    for (const conn of global.servers.list()) {
+      const sdk = global.ensureServerCtx(conn).sdk
+      onCleanup(
+        sdk.event.listen((e) => {
+          if (e.details?.type === "worktree.ready") Worktree.ready(sdk.scope, e.name)
+          if (e.details?.type === "worktree.failed")
+            Worktree.failed(sdk.scope, e.name, e.details.properties?.message ?? language.t("common.requestFailed"))
+        }),
+      )
+    }
+  })
+}
+
+// A conversation that another program opens through the agent (Claude Code's companions, the client) is followed from the
+// Home: its folder joins the open projects, the root of the project when the conversation is in one of its worktrees.
+function useAgentSessionProjects() {
+  const global = useGlobal()
+  createEffect(() => {
+    for (const conn of global.servers.list()) {
+      const ctx = global.ensureServerCtx(conn)
+      onCleanup(
+        ctx.sdk.event.listen((e) => {
+          if (e.details?.type !== "session.created" || e.details.properties.info.parentID) return
+          const info = e.details.properties.info
+          ctx.projects.open(projectForSession(info, ctx.sync.data.project)?.worktree ?? info.directory)
+        }),
+      )
+    }
+  })
+}
+
 // mango-code: the messages waiting for the model leave when it is ready, whatever screen is open.
 // Those that did not leave after their tries say so once here, and in their bubble with «Retry».
 function useMangoPending() {
@@ -82,6 +118,8 @@ export default function NewLayout(props: ParentProps) {
 
   useMissingProjectCleanup()
   useMangoPending()
+  useAgentSessionProjects()
+  useWorktreeEvents()
   useSettingsFromApp()
 
   const update: TitlebarUpdate = {
@@ -152,8 +190,7 @@ export default function NewLayout(props: ParentProps) {
       </div>
       {import.meta.env.DEV && state.debugTools && <DebugBar inline />}
       <PhonePreview />
-      <TabsInfoPopup />
-      <ToastRegion v2 />
+      <ToastRegion />
       <UiStateNotice />
     </div>
   )

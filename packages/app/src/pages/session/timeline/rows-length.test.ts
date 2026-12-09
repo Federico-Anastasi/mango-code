@@ -26,7 +26,6 @@ const keys = (input: { messages: AssistantMessage[]; parts: Part[]; status?: "id
     0,
     input.status ?? "idle",
     input.active ?? true,
-    true,
   ).map(TimelineRow.key)
 
 const cut = (id: string, extra: Partial<AssistantMessage> = {}) => assistant(id, { finish: "length", ...extra })
@@ -42,7 +41,7 @@ describe("a turn stopped for its length", () => {
 
   test("tells a second cut from the first: the sentence of the row says «again» once the turn took up the answer", () => {
     const rows = (messages: AssistantMessage[]) =>
-      Timeline.constructMessageRows(user, () => [], messages, 0, "idle", true, true).filter((row) => row._tag === "LengthStop")
+      Timeline.constructMessageRows(user, () => [], messages, 0, "idle", true).filter((row) => row._tag === "LengthStop")
     expect(rows([cut("msg_2")]).map((row) => row.again)).toEqual([false])
     expect(rows([cut("msg_2"), cut("msg_3")]).map((row) => row.again)).toEqual([true])
   })

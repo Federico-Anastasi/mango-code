@@ -13,7 +13,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { freePort, photo, start, waitUntil, type Environment } from "./environment";
 
 setDefaultTimeout(240_000);
 
@@ -25,14 +25,6 @@ let mode: Mode = "ok";
 /** The chat requests the server got, with the mode it was in when each came. */
 const seen: { mode: Mode; stream: boolean }[] = [];
 let server: http.Server;
-
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
 
 const chunk = (content: string) => ({ choices: [{ index: 0, delta: { content }, finish_reason: null }] });
 
@@ -78,28 +70,10 @@ let env: Environment;
 let p: Page;
 let port: number;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 30_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) {
-      const page = await p.evaluate("document.body.innerText.slice(-900)").catch(() => "");
-      throw new Error(["waited too long for: " + what, "--- the page ---", page, "--- console ---", ...p.console.slice(-4)].join("\n"));
-    }
-    await Bun.sleep(150);
-  }
-}
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const body = () => p.evaluate("document.body.innerText") as Promise<string>;
 const q = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`;
 
-/** A picture of the window in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set. */
-async function shot(name: string) {
-  const folder = process.env.MANGO_TEST_SCREENSHOTS;
-  if (!folder) return;
-  fs.mkdirSync(folder, { recursive: true });
-  const taken = await p.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(folder, `${name}.png`), Buffer.from(taken.result.data, "base64"));
-}
 const centre = (find: string) =>
   p.evaluate(`(() => { const el = ${find}; if (!el) return null; el.scrollIntoView({ block: "center" }); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`) as Promise<{ x: number; y: number } | null>;
 async function click(find: string, what: string) {
@@ -168,7 +142,7 @@ test("402: the conversation says the service wants credit, with what the server 
   await ask("Question after the credit ran out");
   await waitUntil(async () => (await errorCard()).length > 0, "an error card", 60_000);
   const cards = await errorCard();
-  await shot("09-server-402");
+  await photo(p, "09-server-402");
   expect(cards.join("\n")).toContain("Insufficient credits");
   await quiet();
   // not retried for ever: a payment error does not get better by asking again
@@ -185,7 +159,7 @@ test("429: the conversation says the server refuses for too many requests; the a
   await freshBox();
   await ask("Question during the limit");
   await waitUntil(async () => (await errorCard()).length > 0, "an error card", 120_000);
-  await shot("10-server-429");
+  await photo(p, "10-server-429");
   expect((await errorCard()).join("\n")).toMatch(/Rate limit|too many requests|429/i);
   await quiet();
   const tries = seen.length - before;
@@ -212,7 +186,7 @@ test("500: while the agent tries again the box can stop it; the conversation is 
   await waitUntil(async () => /The upstream provider crashed|500/.test(await body()), "the conversation says why it is trying again", 20_000).catch(() => {});
   const text = await body();
   // the wait is said to the user: something about trying again, and the cause
-  await shot("12-server-500-retrying");
+  await photo(p, "12-server-500-retrying");
   expect(text, "the conversation says it is trying again and why").toMatch(/The upstream provider crashed|500/);
   await click(q('[data-action="prompt-submit"]'), "the stop button");
   await quiet(30_000);
@@ -235,7 +209,7 @@ test("500 left alone: after its tries the conversation shows the error and is qu
   expect(await retryLine()).toMatch(/Il server risponde con un errore \(500\)/);
   expect(await retryLine()).not.toMatch(/riprova quando funziona|The upstream/);
   await waitUntil(async () => (await errorCard()).length > 0 && (await retryLine()) === "", "the error once the tries are over", 180_000);
-  await shot("11-server-500-after-retries");
+  await photo(p, "11-server-500-after-retries");
   expect((await errorCard()).join("\n")).toContain("The upstream provider crashed");
   await quiet();
   expect(seen.length - before).toBeGreaterThan(1);

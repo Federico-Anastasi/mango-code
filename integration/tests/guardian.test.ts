@@ -46,7 +46,8 @@ describe("a program that carries the run's mark", () => {
     expect(guardians(appPid).length, "one guardian, the copy started by the first one").toBe(1);
     const run = /--reap \d+ (\S+) --detached/.exec(guard.command)![1];
     const marked = spawn("ping", ["-n", "300", "127.0.0.1"], { env: { ...process.env, MANGO_APP_RUN: run }, stdio: "ignore", windowsHide: true });
-    const another = spawn("ping", ["-n", "300", "127.0.0.1"], { env: { ...process.env, MANGO_APP_RUN: `${appPid}-another` }, stdio: "ignore", windowsHide: true });
+    // its run belongs to a process that lives: any app that starts stops the programs of a run whose owner is gone
+    const another = spawn("ping", ["-n", "300", "127.0.0.1"], { env: { ...process.env, MANGO_APP_RUN: `${process.pid}-another` }, stdio: "ignore", windowsHide: true });
     const unmarked = spawn("ping", ["-n", "300", "127.0.0.1"], { stdio: "ignore", windowsHide: true });
     const own = [marked, another, unmarked] as ChildProcess[];
     strays.push(...own.map((c) => c.pid!));

@@ -1,16 +1,9 @@
 import { Icon, type IconProps } from "@opencode-ai/ui/icon"
-import {
-  Toast,
-  showToast as showLegacyToast,
-  toaster as legacyToaster,
-  type ToastOptions,
-  type ToastVariant,
-} from "@opencode-ai/ui/toast"
+import type { ToastOptions, ToastVariant } from "@opencode-ai/ui/toast"
 import { ToastV2, showToastV2, toasterV2 } from "@opencode-ai/ui/v2/toast-v2"
 import { createComponent, onCleanup, onMount } from "solid-js"
 import { missingDirectoryIn, reportMissingDirectory } from "./missing-directory"
 
-let v2 = false
 let regions = 0
 let ready = false
 const waiting: (() => void)[] = []
@@ -24,9 +17,7 @@ export function whenToastsReady(run: () => void) {
   else waiting.push(run)
 }
 
-/** The region on screen decides which toasts are made: a toast made for the other one would have nowhere to show. */
-export function ToastRegion(props: { v2: boolean }) {
-  v2 = props.v2
+export function ToastRegion() {
   onMount(() => {
     regions += 1
     queueMicrotask(() => {
@@ -38,7 +29,7 @@ export function ToastRegion(props: { v2: boolean }) {
       if (!regions) ready = false
     })
   })
-  return createComponent(props.v2 ? ToastV2.Region : Toast.Region, {})
+  return createComponent(ToastV2.Region, {})
 }
 
 export function showToast(options: ToastOptions | string) {
@@ -54,7 +45,6 @@ export function showToast(options: ToastOptions | string) {
     reportMissingDirectory(missing)
     return 0
   }
-  if (!v2) return showLegacyToast(options)
   if (typeof options === "string") return showToastV2(options)
 
   return showToastV2({
@@ -67,10 +57,7 @@ export function showToast(options: ToastOptions | string) {
   })
 }
 
-// v1 and v2 ids come from separate registries, so dismissal has to use the same
-// implementation that issued the id.
 export function dismissToast(toastId: number) {
-  if (!v2) return legacyToaster.dismiss(toastId)
   return toasterV2.dismiss(toastId)
 }
 

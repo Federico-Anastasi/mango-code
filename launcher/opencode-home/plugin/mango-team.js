@@ -265,29 +265,42 @@ const STOPPED =
   "[TEAM] The user stopped the team: the dev and the agents were stopped and the work in progress was interrupted. " +
   "Do not resume it unless the user asks.";
 
+// What was left half done, for the model (the app writes it again in its own words from `left`).
+const unfinished = (left) =>
+  ` Unfinished: ${left
+    .map((one) => {
+      const who = one.who === "manager" ? "the manager's answer" : one.who === "dev" ? "the dev" : `agent ${one.agent}`;
+      return one.task ? `${who} (${one.task})` : who;
+    })
+    .join("; ")}.`;
+
 const hiddenSpecs = () => [
-  { pid: () => readPidFile(devPidFile()), link: DEV_LINK },
-  ...LAUNCH.agents.map((a) => ({ pid: () => readAgentPid(a.id), link: agentLink(a.id) })),
+  { who: { who: "dev" }, pid: () => readPidFile(devPidFile()), link: DEV_LINK },
+  ...LAUNCH.agents.map((a) => ({ who: { who: "agent", agent: String(a.id) }, pid: () => readAgentPid(a.id), link: agentLink(a.id) })),
 ];
 
-// Whether a hidden process is working: one that cannot be asked counts as working, so that the line is not left out.
-async function hiddenWorking() {
-  const answers = await Promise.all(
+// The hidden processes that are working, and what each was doing: the todo in progress, else the first one waiting.
+// One that cannot be asked counts as working, so that the line is not left out.
+async function hiddenLeft() {
+  const busy = await Promise.all(
     hiddenSpecs()
       .filter((h) => pidAlive(h.pid()))
       .map(async (h) => {
         const link = readLink(h.link);
-        if (!link) return true;
+        if (!link) return h.who;
         try {
           const client = createOpencodeClient({ baseUrl: String(link.serverUrl), directory: link.directory });
-          const res = await client.session.status();
-          return !!res.error || Object.values(res.data ?? {}).some((s) => s.type !== "idle");
+          const [status, todos] = await Promise.all([client.session.status(), client.session.todo({ path: { id: link.sessionID } })]);
+          if (!status.error && !Object.values(status.data ?? {}).some((s) => s.type !== "idle")) return;
+          const open = (todos.data ?? []).filter((t) => t.status === "in_progress" || t.status === "pending");
+          const task = (open.find((t) => t.status === "in_progress") ?? open[0])?.content;
+          return task ? { ...h.who, task: task.length > 80 ? `${task.slice(0, 80)}…` : task } : h.who;
         } catch {
-          return true;
+          return h.who;
         }
       }),
   );
-  return answers.some(Boolean);
+  return busy.filter(Boolean);
 }
 
 // Kills the dev and the agents and forgets their links and pids. Returns the pids that are still alive.
@@ -305,25 +318,27 @@ function killHidden() {
 
 // Ends the Team of `only` (a conversation) or of every conversation (without it). The manager's answers in progress
 // are cut; the hidden processes are killed when `only` is the conversation they work for. `working`: something was
-// working, and then each conversation concerned gets a line (unless `notice` is false: it is going away).
+// working, and then each conversation concerned gets a line that says what was left half done (unless `notice` is
+// false: it is going away).
 async function stopTeam(only, { notice = true } = {}) {
   const owner = readLink(MGR_LINK);
   const hidden = !only || only === owner?.sessionID;
   const turns = [...answering].filter((id) => conversations.has(id) && (!only || id === only));
-  const hiddenBusy = hidden && (await hiddenWorking());
-  const working = turns.length > 0 || hiddenBusy;
+  const hiddenBusy = hidden ? await hiddenLeft() : [];
+  const working = turns.length > 0 || hiddenBusy.length > 0;
   const client = (c) => createOpencodeClient({ baseUrl: String(c.serverUrl), directory: c.directory });
   await Promise.all(turns.map((id) => client(conversations.get(id)).session.abort({ path: { id } }).catch(() => {})));
   const failed = hidden ? killHidden() : [];
   if (notice && working) {
     const lines = new Map(turns.map((id) => [id, conversations.get(id)]));
-    if (hiddenBusy && owner) lines.set(owner.sessionID, conversations.get(owner.sessionID) ?? owner);
+    if (hiddenBusy.length > 0 && owner) lines.set(owner.sessionID, conversations.get(owner.sessionID) ?? owner);
     await Promise.all(
-      [...lines].map(([id, c]) =>
-        client(c).session
-          .prompt({ path: { id }, body: { noReply: true, parts: [{ type: "text", text: STOPPED, metadata: { team: { kind: "stopped" } } }] } })
-          .catch(() => {}),
-      ),
+      [...lines].map(([id, c]) => {
+        const left = [...(turns.includes(id) ? [{ who: "manager" }] : []), ...(id === owner?.sessionID ? hiddenBusy : [])];
+        return client(c).session
+          .prompt({ path: { id }, body: { noReply: true, parts: [{ type: "text", text: STOPPED + unfinished(left), metadata: { team: { kind: "stopped", left } } }] } })
+          .catch(() => {});
+      }),
     );
   }
   return { working, failed };

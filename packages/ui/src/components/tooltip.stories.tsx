@@ -14,9 +14,6 @@ Use for short hints; avoid long descriptions.
 ### Behavior
 - Opens on hover/focus; can be forced open.
 
-### Accessibility
-- TODO: confirm trigger semantics and focus behavior.
-
 ### Theming/tokens
 - Uses \`data-component="tooltip"\` and related slots.
 

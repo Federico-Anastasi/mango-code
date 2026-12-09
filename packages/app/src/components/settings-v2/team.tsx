@@ -1,6 +1,7 @@
 // mango-code: the "Team" page of the settings. The OpenRouter key goes to the Windows Credential Manager
 // through the app bridge (never in a file, never back into the page); how many agents and which models are
 // choices that apply from the agent restart, which the app does on save.
+import { quiet } from "@/utils/quiet-resource"
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { SelectV2 } from "@opencode-ai/ui/v2/select-v2"
 import { TextInputV2 } from "@opencode-ai/ui/v2/text-input-v2"
@@ -15,7 +16,8 @@ import "./settings-v2.css"
 export const SettingsTeamV2: Component<{ onChange?: () => void }> = (props) => {
   const language = useLanguage()
   const team = () => window.__MANGO_DESKTOP__?.team
-  const [info, { refetch }] = createResource(async () => await team()?.info())
+  const [infoRead, { refetch }] = createResource(async () => await team()?.info(), { initialValue: undefined })
+  const info = quiet(infoRead)
   const [key, setKey] = createSignal("")
   const [draft, setDraft] = createSignal<{ agents: number; manager: string; agent: string }>()
   const [busy, setBusy] = createSignal(false)
@@ -72,31 +74,35 @@ export const SettingsTeamV2: Component<{ onChange?: () => void }> = (props) => {
               <SettingsListV2>
                 <SettingsRowV2
                   title={language.t("settings.team.key.title")}
-                  description={language.t(current().key ? "settings.team.key.saved" : "settings.team.key.missing")}
+                  description={language.t(
+                    current().serverKey ? "settings.team.key.server" : current().key ? "settings.team.key.saved" : "settings.team.key.missing",
+                  )}
                 >
-                  <div class="flex w-full items-center gap-2 sm:w-[320px]" data-action="settings-team-key">
-                    <Show
-                      when={!current().key}
-                      fallback={
-                        <ButtonV2 variant="ghost-muted" disabled={busy()} onClick={() => void run(() => team()!.removeKey())}>
-                          {language.t("settings.team.key.remove")}
+                  <Show when={!current().serverKey}>
+                    <div class="flex w-full items-center gap-2 sm:w-[320px]" data-action="settings-team-key">
+                      <Show
+                        when={!current().key}
+                        fallback={
+                          <ButtonV2 variant="ghost-muted" disabled={busy()} onClick={() => void run(() => team()!.removeKey())}>
+                            {language.t("settings.team.key.remove")}
+                          </ButtonV2>
+                        }
+                      >
+                        <TextInputV2
+                          type="password"
+                          appearance="base"
+                          value={key()}
+                          onInput={(event) => setKey(event.currentTarget.value)}
+                          placeholder="sk-or-v1-…"
+                          autocomplete="off"
+                          spellcheck={false}
+                        />
+                        <ButtonV2 disabled={busy() || !key().trim()} onClick={() => void saveKey()}>
+                          {language.t("settings.team.key.save")}
                         </ButtonV2>
-                      }
-                    >
-                      <TextInputV2
-                        type="password"
-                        appearance="base"
-                        value={key()}
-                        onInput={(event) => setKey(event.currentTarget.value)}
-                        placeholder="sk-or-v1-…"
-                        autocomplete="off"
-                        spellcheck={false}
-                      />
-                      <ButtonV2 disabled={busy() || !key().trim()} onClick={() => void saveKey()}>
-                        {language.t("settings.team.key.save")}
-                      </ButtonV2>
-                    </Show>
-                  </div>
+                      </Show>
+                    </div>
+                  </Show>
                 </SettingsRowV2>
                 <SettingsRowV2
                   title={language.t("settings.team.agents.title")}

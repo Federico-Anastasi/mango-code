@@ -24,6 +24,8 @@ function engine(reply: string | number) {
     port: 0,
     hostname: "127.0.0.1",
     async fetch(request) {
+      // the manager's state, read when a request waits with no numbers yet: this engine has none
+      if (request.method === "GET") return new Response("not found", { status: 404 })
       headers.push(request.headers)
       seen.push(await request.json())
       if (typeof reply === "number") return new Response("the engine is not well", { status: reply })

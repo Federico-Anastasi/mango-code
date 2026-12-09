@@ -17,9 +17,6 @@ Use in settings panels or forms.
 ### Behavior
 - Controlled or uncontrolled usage via Kobalte props.
 
-### Accessibility
-- TODO: confirm aria attributes from Kobalte.
-
 ### Theming/tokens
 - Uses \`data-component="switch"\` and slot attributes.
 

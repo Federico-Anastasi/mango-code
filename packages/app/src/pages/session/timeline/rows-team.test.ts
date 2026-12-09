@@ -17,7 +17,7 @@ const text = (messageID: string, value: string, metadata?: Record<string, unknow
   ({ id: `prt_${messageID}`, type: "text", messageID, text: value, metadata }) as Part
 
 describe("what the Team puts in the conversation", () => {
-  const rows = (parts: Part[]) => Timeline.constructMessageRows(user("msg_1"), () => parts, [], 0, "idle", false, true)
+  const rows = (parts: Part[]) => Timeline.constructMessageRows(user("msg_1"), () => parts, [], 0, "idle", false)
 
   test("the user did not write it: the turn shows a line of the Team, never the user's message", () => {
     const keys = rows([text("msg_1", "[TEAM] The user stopped the team", { team: { kind: "stopped" } })]).map(TimelineRow.key)

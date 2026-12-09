@@ -9,7 +9,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { page, windowPage, type Page } from "./cdp";
-import { FAKE_ENGINE_EXE, start, type Environment } from "./environment";
+import { type Environment, FAKE_ENGINE_EXE, freePort, start, waitUntil } from "./environment";
 
 export const KEY = "sk-or-v1-fake-test-key-0123456789";
 export const CLOUD_MODEL = "fake/manager";
@@ -20,18 +20,11 @@ export interface World {
   /** The window's page (the interface). */
   p: Page;
   cloud: ChildProcess;
+  cloudPort: number;
   cloudLog: string;
   api: (route: string, init?: RequestInit) => Promise<Response>;
   bridge: (code: string) => Promise<any>;
 }
-
-const free = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
 
 const busy = (port: number) =>
   new Promise<boolean>((ok) => {
@@ -39,18 +32,6 @@ const busy = (port: number) =>
     s.on("connect", () => (s.destroy(), ok(true)));
     s.on("error", () => ok(false));
   });
-
-export async function until<T>(what: string, check: () => Promise<T | undefined | false> | T | undefined | false, ms = 90_000): Promise<T> {
-  const t0 = Date.now();
-  for (;;) {
-    try {
-      const v = await check();
-      if (v) return v;
-    } catch {}
-    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(300);
-  }
-}
 
 export const lines = (file: string): any[] =>
   fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -77,13 +58,13 @@ export const hiddenPid = (world: World, name: string) => {
 
 /**
  * `local`: the local fake engine's script (the dev's); `cloud`: the fake cloud's (the manager's and the agents'); `agents`:
- * how many agents the Team may start; `chunkMs`: how slowly the local engine speaks. The key is saved and the app has started
+ * how many agents the Team may start; `chunkMs`: how slowly the local engine speaks; `context`: the tokens of the local model; `withoutKey`: the Team has no key of its own. The key is saved and the app has started
  * again with the Team on.
  */
-export async function startWorld(local: unknown[], cloud: unknown[], options: { agents: number; chunkMs?: number }): Promise<World> {
+export async function startWorld(local: unknown[], cloud: unknown[], options: { agents: number; chunkMs?: number; context?: number; withoutKey?: boolean }): Promise<World> {
   if (await busy(DEV_PORT)) throw new Error(`port ${DEV_PORT} (the Team's dev) is busy: close the program that uses it`);
-  const env = await start(local, { window: true, chunkMs: options.chunkMs });
-  const port = await free();
+  const env = await start(local, { window: true, chunkMs: options.chunkMs, context: options.context });
+  const port = await freePort();
   const cloudLog = path.join(env.root, "cloud-requests.jsonl");
   const script = path.join(env.root, "cloud-script.json");
   fs.writeFileSync(script, JSON.stringify(cloud));
@@ -92,7 +73,7 @@ export async function startWorld(local: unknown[], cloud: unknown[], options: { 
     env: { ...process.env, FAKE_ENGINE_SCRIPT: script, FAKE_ENGINE_LOG: cloudLog, FAKE_ENGINE_CHUNK_MS: "20" },
     stdio: "ignore",
   });
-  await until("the fake cloud", async () => (await fetch(`http://127.0.0.1:${port}/health`)).ok);
+  await waitUntil(async () => (await fetch(`http://127.0.0.1:${port}/health`)).ok, "the fake cloud");
 
   // The catalog gets the cloud model that points at the fake provider; the app reads it when the choices are saved and at every start.
   const catalog = path.join(env.root, "dist", "mango-models.json");
@@ -113,17 +94,18 @@ export async function startWorld(local: unknown[], cloud: unknown[], options: { 
   };
   fs.writeFileSync(catalog, JSON.stringify(c));
 
-  const world = { env, cloud: process_, cloudLog } as World;
+  const world = { env, cloud: process_, cloudPort: port, cloudLog } as World;
   world.p = await page(env.cdp!, (t) => t.url.startsWith(env.agent));
   world.api = (route, init) => fetch(`${env.agent}${route}`, init);
   world.bridge = (code) => world.p.evaluate(`window.__MANGO_DESKTOP__.team.${code}`);
   await world.bridge(`save(${options.agents}, "cloudfake", "cloudfake")`);
   if ((await world.bridge("info()")).key) throw new Error("the environment already has a Team key");
+  if (options.withoutKey) return world;
   await world.bridge(`setKey(${JSON.stringify(KEY)})`); // the app restarts the agent with the Team on
-  await until("the agent with the Team", async () => {
+  await waitUntil(async () => {
     const providers = await (await world.api(`/config/providers?directory=${encodeURIComponent(env.project)}`)).json();
     return providers.providers.some((x: any) => x.id === "openrouter");
-  });
+  }, "the agent with the Team");
   await followWindow(world);
   return world;
 }
@@ -132,10 +114,10 @@ export async function startWorld(local: unknown[], cloud: unknown[], options: { 
 export async function followWindow(world: World) {
   world.p.close();
   const service = () => JSON.parse(fs.readFileSync(path.join(world.env.data, "service.json"), "utf8"));
-  await until("the agent's address", () => service().agent, 120_000);
+  await waitUntil(() => service().agent, "the agent's address", 120_000);
   world.env.agent = service().agent;
   world.p = await windowPage(world.env.cdp!, world.env.agent, 120_000);
-  await until("the bridge on the page", () => world.p.evaluate(`!!window.__MANGO_DESKTOP__?.team`), 60_000);
+  await waitUntil(() => world.p.evaluate(`!!window.__MANGO_DESKTOP__?.team`), "the bridge on the page", 60_000);
 }
 
 export async function stopWorld(world: World | undefined) {
@@ -154,18 +136,6 @@ export async function stopWorld(world: World | undefined) {
   }
   if (world.cloud?.pid) spawnSync("taskkill", ["/PID", String(world.cloud.pid), "/T", "/F"]);
   world.env.close();
-}
-
-/** A click with the mouse, like a person: the menus and the switches answer to the pointer. */
-export async function mouseClick(world: World, selector: string) {
-  const at = await world.p.evaluate(`(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    el?.scrollIntoView({ block: "center" });
-    const q = el?.getBoundingClientRect();
-    return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 };
-  })()`);
-  if (!at) throw new Error(`not on the page: ${selector}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await world.p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
 }
 
 /** Writes in the composer and sends with Enter, as a person does. */

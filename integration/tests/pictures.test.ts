@@ -4,15 +4,15 @@
 // that can be corrected, «Rifai», stopping, the engine put away when the user leaves pictures, a conversation opened
 // again, and the box with no model that draws. Fake engines, no GPU needed: the fake image engine draws real PNGs
 // (`FAKE_SD_PNG`) and keeps the request it got in the file, which is read back here. Screenshots of every state go to the
-// folder in `MANGO_SHOTS`, if set. `bun test --cwd integration tests/pictures.test.ts`, after
+// folder in `MANGO_TEST_SCREENSHOTS`, if set. `bun test --cwd integration tests/pictures.test.ts`, after
 // `cargo build -p mango-code -p engine -p images` in app/ and `app\scripts\build-agent.ps1`.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { page, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { page, windowPage, type Page } from "./cdp";
+import { b64, mouseClick, start, stays, waitUntil, type Environment } from "./environment";
 import { atSizes } from "./window";
 
 // The fake model that writes answers what rewrites a request: a description, or (for a «crest») a question first.
@@ -31,18 +31,8 @@ const pictures = path.join(site, "immagini");
 
 let env: Environment;
 let p: Page;
-const shots = process.env.MANGO_SHOTS;
+const shots = process.env.MANGO_TEST_SCREENSHOTS;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) {
-      const seen = await p.evaluate("document.body.innerText.slice(-700)").catch(() => "");
-      throw new Error(["waited too long for: " + what, "--- the page ---", seen, "--- console ---", ...p.console.slice(-5)].join("\n"));
-    }
-    await Bun.sleep(120);
-  }
-}
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const text = (selector: string) => p.evaluate(`document.querySelector(${JSON.stringify(selector)})?.innerText ?? ""`) as Promise<string>;
 const body = () => p.evaluate("document.body.innerText") as Promise<string>;
@@ -53,21 +43,10 @@ const files = () =>
     ? fs.readdirSync(pictures).filter((name) => name.endsWith(".png")).sort((a, b) => fs.statSync(path.join(pictures, a)).mtimeMs - fs.statSync(path.join(pictures, b)).mtimeMs)
     : [];
 
-/** A click with the mouse, like a person, on the first element of `selector` whose text starts with `label` (any, if empty). */
-async function click(selector: string, label = "") {
-  const find = `[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => (e.innerText ?? "").trim().startsWith(${JSON.stringify(label)}))`;
-  // brought into view first, and measured when the page has stopped moving
-  await p.evaluate(`${find}?.scrollIntoView({ block: "center" })`);
-  await Bun.sleep(250);
-  const at = await p.evaluate(`(() => { const q = (${find})?.getBoundingClientRect(); return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 }; })()`);
-  if (!at) throw new Error(`not on the page: ${selector} ${label}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-}
-
 const FIELD = '[data-component="prompt-input"]';
 /** Writes in the box of the conversation, like a person: a click in it, then the keys. */
 async function write(words: string) {
-  await click(FIELD);
+  await mouseClick(p, FIELD);
   await p.evaluate(`(() => { const e = document.querySelector('${FIELD}'); e.focus(); document.getSelection().selectAllChildren(e); })()`);
   await p.send("Input.insertText", { text: words });
 }
@@ -77,7 +56,7 @@ async function key(name: string, code: number) {
 /** The send button, pressed again if the words are still in the box a few seconds later (the page was still settling). */
 async function send() {
   for (let attempt = 0; attempt < 3; attempt++) {
-    await click('[data-action="prompt-submit"]');
+    await mouseClick(p, '[data-action="prompt-submit"]');
     for (let t = 0; t < 4000; t += 200) {
       if (((await p.evaluate(`document.querySelector('${FIELD}')?.innerText.trim() ?? ""`)) as string) === "") return;
       await Bun.sleep(200);
@@ -127,7 +106,7 @@ async function shoot(name: string, scroll = "") {
 async function newConversation() {
   // the window shows its first page before the folder the app was started with: a conversation made there has no project
   await waitUntil(async () => (await body()).includes("pizzeria-site"), "the project open", 60_000);
-  await click("button", "Nuova conversazione");
+  await mouseClick(p, "button", "Nuova conversazione");
   await waitUntil(() => exists(FIELD), "the box to write in");
 }
 
@@ -153,7 +132,7 @@ beforeAll(async () => {
     args: [`${site}\\.`],
     env: { FAKE_SD_PNG: "1", FAKE_SD_STEP_MS: "700" },
   });
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent), 120_000);
+  p = await windowPage(env.cdp!, env.agent, 120_000);
   await waitUntil(async () => (await control("state")).model.phase === "ready", "the model ready");
   await newConversation();
 }, 300_000);
@@ -170,7 +149,7 @@ test("«Immagine» in the box: the placeholder, the models on the computer, the 
   expect(await exists('[data-action="prompt-picture-format"]')).toBe(false);
   await shoot("box-text");
 
-  await click('[data-mode="picture"]');
+  await mouseClick(p, '[data-mode="picture"]');
   await waitUntil(() => pressed('[data-mode="picture"]'), "«Immagine» chosen");
   expect(await placeholder()).toContain("Descrivi l'immagine…");
   // the format and the size are segments, with their words; the defaults are chosen
@@ -182,28 +161,28 @@ test("«Immagine» in the box: the placeholder, the models on the computer, the 
   expect(await exists('[data-action="prompt-attach"]')).toBe(false);
   // the model menu lists the models that make pictures, the default first chosen
   expect(await text('[data-action="prompt-picture-model"]')).toContain("Picture pic1");
-  await click('[data-action="prompt-picture-model"]');
+  await mouseClick(p, '[data-action="prompt-picture-model"]');
   await waitUntil(() => exists('[data-model="pic2"]'), "the menu open");
   expect(await p.evaluate(`[...document.querySelectorAll('[data-model]')].map((e) => e.innerText.trim())`)).toEqual(["Picture pic1", "Picture pic2"]);
   await shoot("box-picture-menu");
-  await click('[data-model="pic2"]');
+  await mouseClick(p, '[data-model="pic2"]');
   await waitUntil(async () => (await text('[data-action="prompt-picture-model"]')).includes("Picture pic2"), "the model chosen");
-  await click('[data-action="prompt-picture-model"]');
+  await mouseClick(p, '[data-action="prompt-picture-model"]');
   await waitUntil(() => exists('[data-model="pic1"]'), "the menu open again");
-  await click('[data-model="pic1"]');
+  await mouseClick(p, '[data-model="pic1"]');
   await waitUntil(async () => (await text('[data-action="prompt-picture-model"]')).includes("Picture pic1"), "the model chosen again");
   await shoot("box-picture");
 
-  await click('[data-mode="text"]');
+  await mouseClick(p, '[data-mode="text"]');
   await waitUntil(() => pressed('[data-mode="text"]'), "«Testo» chosen");
   expect(await exists('[data-action="prompt-picture-format"]')).toBe(false);
   expect(await exists('[data-action="prompt-attach"]')).toBe(true);
 }, 120_000);
 
 test("a request in the box makes a picture: the words are rewritten, the steps are shown, the picture and the file appear", async () => {
-  await click('[data-mode="picture"]');
-  await click('[data-picture-format="portrait"]');
-  await click('[data-picture-size="large"]');
+  await mouseClick(p, '[data-mode="picture"]');
+  await mouseClick(p, '[data-picture-format="portrait"]');
+  await mouseClick(p, '[data-picture-size="large"]');
   await waitUntil(async () => (await pressed('[data-picture-format="portrait"]')) && (await pressed('[data-picture-size="large"]')), "the choices made");
   await write("A neon sign for a pizzeria, at night, seen from the street");
   await shoot("writing");
@@ -245,7 +224,7 @@ test("a request in the box makes a picture: the words are rewritten, the steps a
 }, 180_000);
 
 test("a click on the picture opens its file in the panel", async () => {
-  await click(`${ROW} [data-action="picture-open"]`);
+  await mouseClick(p, `${ROW} [data-action="picture-open"]`);
   // the panel is native, outside the page: the bridge tells what it shows
   const shown = async () => decodeURI(((await p.evaluate(`window.__MANGO_DESKTOP__.preview.state()`)) as { url: string }).url);
   await waitUntil(async () => (await shown()).endsWith(`/${files()[0]}`), "the picture in the panel", 20_000);
@@ -253,19 +232,19 @@ test("a click on the picture opens its file in the panel", async () => {
   expect(await exists(`${ROW} [data-slot="picture-image"]`)).toBe(true);
   await shoot("panel", ROW);
   // closed again: in a narrow window the panel takes the place of the conversation
-  await click('[aria-label="Chiudi l\'anteprima"]');
+  await mouseClick(p, '[aria-label="Chiudi l\'anteprima"]');
   await waitUntil(async () => !(await exists('[aria-label="Chiudi l\'anteprima"]')), "the panel closed");
 }, 60_000);
 
 test("the description is collapsed, opens, and can be corrected; «Rifai» draws again with the stored one, a new seed", async () => {
-  await click(`${ROW} [data-action="picture-description"]`);
+  await mouseClick(p, `${ROW} [data-action="picture-description"]`);
   await waitUntil(() => exists(`${ROW} textarea`), "the description opened");
   expect(await p.evaluate(`document.querySelector('${ROW} textarea').value`)).toBe(DESCRIPTION);
   await shoot("description", ROW);
-  await click(`${ROW} [data-action="picture-description"]`);
+  await mouseClick(p, `${ROW} [data-action="picture-description"]`);
   await waitUntil(async () => !(await exists(`${ROW} textarea`)), "the description closed");
 
-  await click(`${ROW} [data-action="picture-again"]`);
+  await mouseClick(p, `${ROW} [data-action="picture-again"]`);
   await waitUntil(async () => files().length === 2, "the second picture", 90_000);
   expect(files()[1]).toMatch(/-2\.png$/);
   const again = received(files()[1]!);
@@ -286,22 +265,22 @@ test("a corrected description is what the image engine receives, nothing rewrite
   const corrected = "a green neon pizzeria sign, rainy night, wide angle";
   await p.evaluate(`(() => { const all = document.querySelectorAll('${ROW} textarea'); const t = all[all.length - 1]; t.focus(); t.select(); })()`);
   await p.send("Input.insertText", { text: corrected });
-  await click(`[data-action="picture-again-description"]`);
+  await mouseClick(p, `[data-action="picture-again-description"]`);
   await waitUntil(async () => files().length === 3, "the third picture", 90_000);
   expect(received(files()[2]!).prompt).toBe(corrected);
   await waitUntil(async () => (await made()) === 3 && !(await exists(`${ROW} [data-slot="picture-preview"]`)), "the third row done");
 }, 180_000);
 
 test("a question of the model that rewrites is shown by the dock of the conversation; an option answers it and the picture is made", async () => {
-  await click('[data-mode="picture"]');
+  await mouseClick(p, '[data-mode="picture"]');
   await write("A crest for the pizzeria");
   await send();
   await waitUntil(async () => (await body()).includes("What colour?"), "the question", 60_000);
   expect(await body()).toContain("Red");
   expect(await body()).toContain("Blue");
   await shoot("question");
-  await click('[data-slot="question-option"]', "Red");
-  await click('[data-slot="question-footer-actions"] button', "Invia");
+  await mouseClick(p, '[data-slot="question-option"]', "Red");
+  await mouseClick(p, '[data-slot="question-footer-actions"] button', "Invia");
   await waitUntil(async () => files().length === 4, "the picture after the answer", 90_000);
   expect(received(files()[3]!).prompt).toBe("a red logo for a pizzeria, flat vector");
   await waitUntil(async () => !(await body()).includes("What colour?") && (await made()) === 4, "the dock closed and the row done");
@@ -346,11 +325,11 @@ test("when the user leaves pictures the engine that draws is put away: «Testo»
   await waitUntil(async () => files().length === 5, "the picture", 90_000);
   await waitUntil(async () => (await control("state")).image_loaded === "pic1", "the engine on");
   // back to «Testo»: put away, once
-  await click('[data-mode="text"]');
+  await mouseClick(p, '[data-mode="text"]');
   await waitUntil(async () => (await control("state")).image_loaded === null, "the engine put away", 15_000);
 
   // another picture, then the Home: the same
-  await click('[data-mode="picture"]');
+  await mouseClick(p, '[data-mode="picture"]');
   await write("A green sign");
   await sendOn();
   await send();
@@ -358,7 +337,7 @@ test("when the user leaves pictures the engine that draws is put away: «Testo»
   await waitUntil(async () => (await control("state")).image_loaded === "pic1", "the engine on again");
   // the «Home» tab of the title bar: the leaf that says just that
   await p.evaluate(`(() => { const e = [...document.querySelectorAll("span, div, a, button")].find((n) => n.children.length === 0 && n.textContent.trim() === "Home"); e.setAttribute("data-test-home", ""); })()`);
-  await click("[data-test-home]");
+  await mouseClick(p, "[data-test-home]");
   await waitUntil(async () => !(await exists(FIELD)), "the Home open");
   await waitUntil(async () => (await control("state")).image_loaded === null, "the engine put away after the Home", 20_000);
 }, 300_000);
@@ -372,8 +351,7 @@ test("a conversation opened again shows its pictures and opens on «Immagine»",
     const forget = (area, keys) => keys.filter((key) => key.includes("prompt")).map((key) => ({ area, key }));
     await state.apply([...forget("entries", Object.keys(saved.entries)), ...forget("drafts", Object.keys(saved.drafts))]);
   })()`);
-  const b64 = Buffer.from(site).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
-  await p.send("Page.navigate", { url: `${env.agent}/${b64}/session/${session}` });
+  await p.send("Page.navigate", { url: `${env.agent}/${b64(site)}/session/${session}` });
   await waitUntil(() => exists(`${ROW} [data-slot="picture-image"]`), "the pictures", 60_000);
   // the conversation is long and its timeline draws what is in view: the last pictures are there; the agent holds all of them
   await waitUntil(async () => (await rows()) >= 2, "the last pictures of the conversation");
@@ -390,26 +368,26 @@ test("leaving a conversation of pictures for a new one puts the engine away", as
   await send();
   await waitUntil(async () => files().length === 7, "the picture", 90_000);
   await waitUntil(async () => (await control("state")).image_loaded === "pic1", "the engine on");
-  await click('[aria-label="Nuova conversazione"]');
+  await mouseClick(p, '[aria-label="Nuova conversazione"]');
   // a conversation with no picture in it opens on «Testo»
   await waitUntil(async () => (await exists(FIELD)) && (await rows()) === 0 && (await pressed('[data-mode="text"]')), "the new conversation, on «Testo»");
   await waitUntil(async () => (await control("state")).image_loaded === null, "the engine put away after the new conversation", 20_000);
 }, 180_000);
 
 test("«Ignora» on the question leaves the choice to the model, and the picture is made", async () => {
-  await click('[data-mode="picture"]');
+  await mouseClick(p, '[data-mode="picture"]');
   await write("A round crest");
   await sendOn();
   await send();
   await waitUntil(async () => (await body()).includes("What colour?"), "the question", 60_000);
-  await click('[data-component="dock-prompt"] button', "Ignora");
+  await mouseClick(p, '[data-component="dock-prompt"] button', "Ignora");
   await waitUntil(async () => files().length === 8, "the picture after the question was dismissed", 90_000);
   expect(received(files()[7]!).prompt).toBe("a red logo for a pizzeria, flat vector");
   await waitUntil(async () => !(await body()).includes("What colour?") && (await exists(`${ROW} [data-slot="picture-image"]`)), "the dock closed and the picture shown");
 }, 180_000);
 
 test("a page reloaded just after the user left pictures still puts the engine away", async () => {
-  await click('[data-mode="picture"]');
+  await mouseClick(p, '[data-mode="picture"]');
   await write("An orange sign");
   await sendOn();
   await send();
@@ -417,7 +395,7 @@ test("a page reloaded just after the user left pictures still puts the engine aw
   await waitUntil(async () => !(await body()).includes("Passo "), "the picture made");
   await p.evaluate(`(() => { const e = [...document.querySelectorAll("span, div, a, button")].find((n) => n.children.length === 0 && n.textContent.trim() === "Home"); e.setAttribute("data-test-home", ""); })()`);
   // leaving for the Home starts the wait before the engine is put away (a second and a half); the page goes at once, before it ends
-  await click("[data-test-home]");
+  await mouseClick(p, "[data-test-home]");
   const clicked = Date.now();
   while (await exists(FIELD)) await Bun.sleep(5);
   await p.send("Page.reload");
@@ -429,7 +407,7 @@ test("a page reloaded just after the user left pictures still puts the engine aw
 
 test("a page reloaded with pictures on view keeps the engine however long the app takes to answer", async () => {
   await newConversation();
-  await click('[data-mode="picture"]');
+  await mouseClick(p, '[data-mode="picture"]');
   await write("A blue sign");
   await sendOn();
   await send();
@@ -440,16 +418,16 @@ test("a page reloaded with pictures on view keeps the engine however long the ap
   await p.send("Network.emulateNetworkConditions", { offline: false, latency: 2500, downloadThroughput: -1, uploadThroughput: -1 });
   try {
     await p.send("Page.reload");
-    await Bun.sleep(12_000);
-    expect((await control("state")).image_loaded).toBe("pic1");
+    // the page takes its time to come back, and the engine stays on all that while
+    await waitUntil(() => exists(FIELD), "the conversation back, slowly", 120_000);
+    await stays(async () => (await control("state")).image_loaded === "pic1", "the engine on", 6000);
   } finally {
     await p.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   }
   await waitUntil(() => exists(FIELD), "the conversation back", 90_000);
-  await Bun.sleep(3000);
-  expect((await control("state")).image_loaded).toBe("pic1");
+  await stays(async () => (await control("state")).image_loaded === "pic1", "the engine still on", 3000);
   // leaving the pictures puts it away, as always
-  await click('[data-mode="text"]');
+  await mouseClick(p, '[data-mode="text"]');
   await waitUntil(async () => (await control("state")).image_loaded === null, "the engine put away", 20_000);
 }, 240_000);
 
@@ -482,7 +460,7 @@ test("the first picture the model makes by itself asks first, in plain words wit
     expect(await text("[data-picture-prompt]")).toBe(drawn);
     expect(fs.existsSync(path.join(pictures, "cat-on-the-sofa.png"))).toBe(false);
     await shoot("permission");
-    await click('[data-slot="permission-footer-actions"] button', "Consenti una volta");
+    await mouseClick(p, '[data-slot="permission-footer-actions"] button', "Consenti una volta");
     await waitUntil(() => fs.existsSync(path.join(pictures, "cat-on-the-sofa.png")), "the picture", 90_000);
     await waitUntil(() => exists(`${ROW} [data-slot="picture-image"]`), "the picture in the conversation");
     await waitUntil(async () => (await body()).includes("Here is the cat."), "the model's answer after the picture");
@@ -517,28 +495,27 @@ test("a picture rewritten by another model leaves the conversations that write w
     await newConversation();
     await waitUntil(async () => (await writer()).includes("Fake model"), "the model that writes");
     const before = files().length;
-    await click('[data-mode="picture"]');
+    await mouseClick(p, '[data-mode="picture"]');
     await write("A neon sign for a pizzeria");
     await sendOn();
     await send();
     await waitUntil(async () => files().length === before + 1, "the picture", 90_000);
     // Ling wrote the description: the engine is on it
     await waitUntil(async () => (await control("state")).model.model === "ling", "the engine on the model that rewrites");
-    await Bun.sleep(3000);
-    await click('[data-mode="text"]');
+    await mouseClick(p, '[data-mode="text"]');
     await waitUntil(async () => (await writer()) !== "", "the model of the text side");
     expect(await writer()).toContain("Fake model");
     // the manager says which model the conversations stay on: a page loaded again, with no memory of the picture, finds it
     expect((await control("state")).conversation_model).toBe("fake");
     await p.send("Page.reload");
     await waitUntil(async () => (await exists(FIELD)) && (await writer()) !== "", "the conversation back");
-    await Bun.sleep(3000);
-    expect(await writer()).toContain("Fake model");
+    await waitUntil(async () => (await writer()).includes("Fake model"), "the model of the text side again");
+    await stays(async () => (await writer()).includes("Fake model"), "the model of the text side", 3000);
     // a new conversation opens with the default model, not with the one the engine was lent to
-    await click('[aria-label="Nuova conversazione"]');
+    await mouseClick(p, '[aria-label="Nuova conversazione"]');
     await waitUntil(async () => (await exists(FIELD)) && (await rows()) === 0, "the new conversation");
-    await Bun.sleep(3000);
-    expect(await writer()).toContain("Fake model");
+    await waitUntil(async () => (await writer()).includes("Fake model"), "the model of the text side again");
+    await stays(async () => (await writer()).includes("Fake model"), "the model of the text side", 3000);
     // a message there is answered by that model: the engine goes back to it
     await write("Hello");
     await sendOn();
@@ -571,7 +548,7 @@ test("with no model that draws on the computer the «Immagine» side says so, le
     await waitUntil(async () => (await control("state")).model.phase === "ready", "the model ready");
     await newConversation();
     await waitUntil(() => exists('[data-action="prompt-mode"]'), "the choice «Testo / Immagine»");
-    await click('[data-mode="picture"]');
+    await mouseClick(p, '[data-mode="picture"]');
     await waitUntil(() => exists('[data-component="picture-notice"]'), "the line");
     expect(await text('[data-component="picture-notice"]')).toContain("Sul computer non c'è un modello che disegna.");
     expect(await exists('[data-action="prompt-picture-model"]')).toBe(false);
@@ -580,7 +557,7 @@ test("with no model that draws on the computer the «Immagine» side says so, le
     expect(await p.evaluate(`document.querySelector('[data-action="prompt-submit"]').disabled`)).toBe(true);
     expect((await control("image")).jobs).toEqual([]);
     await shoot("no-model");
-    await click('[data-action="picture-choose-model"]');
+    await mouseClick(p, '[data-action="picture-choose-model"]');
     await waitUntil(async () => /fanno immagini/i.test(await body()), "the settings on the group of the pictures", 20_000);
     expect(await exists('[data-model-row="pic1"]')).toBe(true);
   } finally {
@@ -613,7 +590,7 @@ test("several pictures asked at once: the ones waiting for the engine say «In c
     let shotQueued = false;
     while (!(await body()).includes("Here are the cats.")) {
       if (Date.now() - started > 180_000) throw new Error("the three pictures were not made in time\n" + JSON.stringify(seen.slice(-3)));
-      if (await exists('[data-slot="permission-footer-actions"] button')) await click('[data-slot="permission-footer-actions"] button', "Consenti una volta");
+      if (await exists('[data-slot="permission-footer-actions"] button')) await mouseClick(p, '[data-slot="permission-footer-actions"] button', "Consenti una volta");
       seen.push((await p.evaluate(`[...document.querySelectorAll('${ROW}')].map((row) => row.querySelector('[data-slot="basic-tool-tool-time"]')?.textContent ?? "")`)) as string[]);
       if (!shotQueued && seen.at(-1)!.filter((label) => label === "In coda").length === 2) {
         shotQueued = true;

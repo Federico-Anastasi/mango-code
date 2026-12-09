@@ -1,5 +1,6 @@
 import type { ServerApi } from "./server"
 import type { ServerProtocol } from "./server-protocol"
+import type { SessionInfoWithRevertNotes } from "./session"
 import type { AgentPartInput, FilePartInput, OpencodeClient, Session, TextPartInput } from "@opencode-ai/sdk/v2/client"
 import type {
   Project,
@@ -9,7 +10,6 @@ import type {
   SessionCommandOutput,
   SessionCompactInput,
   SessionCompactOutput,
-  SessionInfo,
   SessionPromptInput,
   SessionPromptOutput,
   SessionShellInput,
@@ -58,7 +58,7 @@ function mime(uri: string) {
   return match?.[1] ?? "application/octet-stream"
 }
 
-function sessionInfo(session: Session): SessionInfo {
+function sessionInfo(session: Session): SessionInfoWithRevertNotes {
   return {
     id: session.id,
     parentID: session.parentID,
@@ -79,6 +79,9 @@ function sessionInfo(session: Session): SessionInfo {
       messageID: session.revert.messageID,
       partID: session.revert.partID,
       snapshot: session.revert.snapshot,
+      oldHistory: session.revert.oldHistory,
+      commands: session.revert.commands,
+      changed: session.revert.changed,
     },
   }
 }

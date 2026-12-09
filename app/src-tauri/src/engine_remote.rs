@@ -40,8 +40,10 @@ pub fn start(app: &AppHandle, paths: &Paths) -> Result<Option<EngineUse>> {
     }
     let place = tr!("sull'altro PC", "on the other PC");
     let reachable = Arc::new(AtomicBool::new(true));
-    remote::watch(code.clone(), Arc::downgrade(&reachable), CHECK_EVERY, CHECK_REFUSED_EVERY);
+    let told = app.clone();
+    remote::watch(code.clone(), Arc::downgrade(&reachable), CHECK_EVERY, CHECK_REFUSED_EVERY, move || told.state::<AppState>().control.announce());
     *st.remote.lock().unwrap() = Some(Info { address: code.address.clone(), models: offered.models.iter().map(|m| m.label.clone()).collect(), reachable });
+    st.control.announce();
     let default_model = Some(offered.running.filter(|k| offered.models.iter().any(|m| &m.key == k)).unwrap_or_else(|| offered.models[0].key.clone()));
     Ok(Some(EngineUse {
         url: code.base(),

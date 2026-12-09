@@ -11,6 +11,7 @@ import { authFromToken, defaultServerToUse } from "@/utils/server"
 import { browserOrigin, openUiState, reloadPage } from "@/utils/ui-state"
 import { uiStorage } from "@/utils/ui-storage"
 import { mangoDesktopError, mangoPlatform } from "@/utils/mango-desktop"
+import { notify } from "@/utils/notify"
 import { followKeyboard } from "@/utils/visible-area"
 import { forgetTerminal } from "@/utils/forget-terminal"
 import pkg from "../package.json"
@@ -42,31 +43,6 @@ const setStorage = (key: string, value: string | null) => {
 
 const readDefaultServerUrl = () => defaultServerToUse(getStorage(DEFAULT_SERVER_URL_KEY), !!window.__MANGO_DESKTOP__)
 const writeDefaultServerUrl = (url: string | null) => setStorage(DEFAULT_SERVER_URL_KEY, url)
-
-const notify: Platform["notify"] = async (title, description, onClick) => {
-  if (!("Notification" in window)) return
-
-  const permission =
-    Notification.permission === "default"
-      ? await Notification.requestPermission().catch(() => "denied")
-      : Notification.permission
-
-  if (permission !== "granted") return
-
-  const inView = document.visibilityState === "visible" && document.hasFocus()
-  if (inView) return
-
-  const notification = new Notification(title, {
-    body: description ?? "",
-    icon: "/favicon-96x96-v3.png",
-  })
-
-  notification.onclick = () => {
-    window.focus()
-    onClick?.()
-    notification.close()
-  }
-}
 
 const openExternal: Platform["openExternal"] = (value) => {
   if (!URL.canParse(value)) return
@@ -150,7 +126,11 @@ function showUiStateError(root: HTMLElement, cause: unknown) {
 if (root instanceof HTMLElement) {
   followKeyboard(root)
   const auth = authFromToken(new URLSearchParams(location.search).get("auth_token"))
+  // Every face is loaded before the first draw: a face that arrives later changes the width of its text, a line wraps,
+  // and the rows under the pointer move.
+  const faces = Promise.allSettled([...document.fonts].map((face) => face.load()))
   void loadInitialLocale({ url: getCurrentUrl(), auth }).then(async (locale) => {
+    await faces
     clearAuthToken()
     // Inside the Mango Code window the app keeps the interface's state: it is read before anything draws or reads it.
     const bridge = window.__MANGO_DESKTOP__?.uiState

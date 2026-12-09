@@ -1,4 +1,4 @@
-import { createEffect, Show } from "solid-js"
+import { createEffect, Show, createSignal } from "solid-js"
 import { createMediaQuery } from "@solid-primitives/media"
 import { ScrollView } from "@opencode-ai/ui/scroll-view"
 import { isDirectoryMissingError, reportMissingDirectory } from "@/utils/missing-directory"
@@ -77,20 +77,23 @@ export function NewHome() {
     const conn = home.server.focused()
     if (conn) projects.project.choose(conn)
   }
+  const phoneQuery = createSignal("")
+  // mango-code: one model panel, moved from a layout to the other: a window made narrow or wide keeps what the panel has
+  // read and what the user has typed in it.
+  const panel = (
+    <MangoHomePanel onNewProject={newProject} onOpenFolder={openFolder}>
+      <Show when={!phone()} fallback={<HomeMobile projects={projects} sessions={sessions} query={phoneQuery} />}>
+        <HomeSessions sessions={sessions} search={search} scroll={scroll} />
+      </Show>
+    </MangoHomePanel>
+  )
   return (
     <div
       class={`
         relative min-h-0 flex-1 self-stretch overflow-hidden bg-v2-background-bg-deep
       `}
     >
-      <Show
-        when={!phone()}
-        fallback={
-          <MangoHomePanel onNewProject={newProject} onOpenFolder={openFolder}>
-            <HomeMobile projects={projects} sessions={sessions} />
-          </MangoHomePanel>
-        }
-      >
+      <Show when={!phone()} fallback={panel}>
         <ScrollView
           class="absolute inset-0 [container-type:size]"
           thumbContainer={scroll.viewport.thumbTrack}
@@ -106,9 +109,7 @@ export function NewHome() {
           `}
           >
             <HomeProjects projects={projects} scroll={scroll} />
-            <MangoHomePanel onNewProject={newProject} onOpenFolder={openFolder}>
-              <HomeSessions sessions={sessions} search={search} scroll={scroll} />
-            </MangoHomePanel>
+            {panel}
             <HomeUtilityNav
               class="flex lg:hidden"
               onOpenSettings={projects.utility.settings}

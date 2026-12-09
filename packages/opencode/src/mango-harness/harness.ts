@@ -5,7 +5,7 @@
 // One harness is opened for one conversation in one project folder:
 //   system()        the system messages, with the user's own skills in the list of the harness's
 //   message(text)   the user's message as the model receives it
-//   call(name, a)   runs a command the model called and gives what it answers
+//   call(name, a, signal)   runs a command the model called and gives what it answers; the signal stops a terminal
 //   answer()        before an answer is shown to the user: a text for the model if the answer is held back
 //   close()         stops what the conversation left running
 import fs from "node:fs/promises"
@@ -30,6 +30,7 @@ import {
 import { LOOK_ANSWER, LOOK_HINT } from "./look"
 import { described, keep, lostBetween, lostIn, restore, type Kept, type Lost } from "./loss"
 import { goal, openSteps, parsePlan, parseStep, shownStep, titles, whole, type Plan } from "./plan"
+import { MOST_SECONDS } from "./limits"
 import { elsewhere, fromBash, inFolder, movedBy, pathsIn, run, type Shell } from "./terminal"
 import type { versionOf } from "./version"
 
@@ -68,7 +69,6 @@ const REWRITING =
   /\b(riscriv\w*|sovrascriv\w*|sostituisci tutto|sostituisci il contenuto|nuovo di zecca|nuova di zecca|da capo|da zero|rewrite\w*|overwrite\w*|from scratch|replace (all|the whole|everything))\b/i
 
 const DEFAULT_SECONDS = 120
-const MOST_SECONDS = 600
 
 const URLS = /https?:\/\/[^\s<>"'`\]]+/g
 /** The names of files in a message: in quotes, or as one word with an extension outside the quotes. */
@@ -78,6 +78,11 @@ const BARE =
 /** What a hook adds to the answer of a command is set apart from it, so that it is not taken for the file or the
  *  program's own output. */
 const aside = (text: string) => `<system-reminder>\n${text}\n</system-reminder>`
+/** What the model is told, once, when the hook `would-lose` could not keep the project: too many files to read. */
+const UNGUARDED =
+  "The project is too large for the harness to guard its files against commands: a command or a write that deletes or overwrites files here is not stopped and not undone."
+/** The commands that can delete or overwrite files. */
+const CHANGING = new Set(["terminal", "powershell", "write"])
 // An address ends where the sentence around it goes on: a full stop, or a bracket that the address never opened.
 const address = (url: string) =>
   url
@@ -106,6 +111,7 @@ export function openHarness(options: {
   /** Tools of the user's own, declared next to the commands: each answers its text. */
   tools?: { name: string; description: string; answers: string }[]
   env?: Record<string, string | undefined>
+  backup: Files["backup"]
 }) {
   const version = options.version
   const project = path.resolve(options.project)
@@ -149,6 +155,7 @@ export function openHarness(options: {
     known: new Set<string>(),
     given: undefined as Kept | undefined,
     asked: false,
+    unguarded: false,
     warned: new Set<string>(),
     /** A tool of the user's was called, or the list of them was given once before the web. */
     toolsUsed: false,
@@ -226,6 +233,7 @@ export function openHarness(options: {
     project,
     commands,
     vision: version.vision,
+    backup: options.backup,
     outside: async (given) => no(say("outside-project", { path: given, listing: await listing(project) })),
   }
   const view = async (target: string) => {
@@ -268,12 +276,13 @@ export function openHarness(options: {
     given: string,
     folder: string,
     tool: "terminal" | "powershell" = "terminal",
+    signal?: AbortSignal,
   ): Promise<Answer> => {
     const shell: Shell = tool === "terminal" && bash ? "bash" : "powershell"
     const reading = tool === "terminal"
     const moved = reading ? movedBy(given, shell) : undefined
     if (moved && "rest" in moved && has("cd-in-terminal"))
-      return terminal(moved.rest, inFolder(folder, await local(moved.folder)))
+      return terminal(moved.rest, inFolder(folder, await local(moved.folder)), tool, signal)
     if (moved && "cd" in moved && has("cd-in-terminal"))
       return no(say("cd-in-terminal", { listing: await listing(project) }))
     const at = await located(project, folder)
@@ -286,7 +295,7 @@ export function openHarness(options: {
           return elsewhere(named) || (!place(project, whole).inside && !reach(whole, "write"))
         })
       : undefined
-    return outside ? files.outside(outside) : execute(given, at.whole, shell)
+    return outside ? files.outside(outside) : execute(given, at.whole, shell, signal)
   }
   const pageView = async (a: Args) => {
     const target = text(a.page)
@@ -297,9 +306,9 @@ export function openHarness(options: {
     if (!(await Bun.file(at.whole).exists())) return missing(project, at.whole)
     return view(at.whole)
   }
-  const waiting = { seconds: DEFAULT_SECONDS }
-  const execute = async (command: string, cwd: string, shell: Shell): Promise<Answer> => {
-    const ran = await run({ command, cwd, seconds: waiting.seconds, env: options.env, shell }).catch((error: unknown) => {
+  const waiting: { seconds: number; asked?: number } = { seconds: DEFAULT_SECONDS }
+  const execute = async (command: string, cwd: string, shell: Shell, signal?: AbortSignal): Promise<Answer> => {
+    const ran = await run({ command, cwd, seconds: waiting.seconds, env: options.env, shell, signal }).catch((error: unknown) => {
       if ((error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error
       return undefined
     })
@@ -307,13 +316,15 @@ export function openHarness(options: {
       return no(
         `A command of ${command.length.toLocaleString("en-US")} characters is more than ${shell} takes. Split it into shorter commands.`,
       )
-    const longer =
-      waiting.seconds < MOST_SECONDS && schemas.get("terminal")?.parameters.properties.timeout
+    const longer = !schemas.get("terminal")?.parameters.properties.timeout
+      ? ""
+      : waiting.seconds < MOST_SECONDS
         ? ` To wait longer give \`timeout\`, up to ${MOST_SECONDS} seconds.`
-        : ""
+        : ` ${MOST_SECONDS} seconds is the longest a command may run: run it in parts, or in the background with its output written to a file.`
+    const capped = waiting.asked !== undefined && waiting.asked > MOST_SECONDS ? `The time limit is at most ${MOST_SECONDS} seconds; the command was given ${MOST_SECONDS}.` : ""
     const end = ran.stopped ? `Stopped after ${waiting.seconds} seconds.${longer}` : ran.code ? `exit ${ran.code}` : ""
     return {
-      text: [ran.text || (ran.code ? "(the command failed and printed nothing)" : end ? "" : "(no output)"), end]
+      text: [ran.text || (ran.code ? "(the command failed and printed nothing)" : end ? "" : "(no output)"), end, capped]
         .filter(Boolean)
         .join("\n\n"),
       failed: ran.stopped || ran.code !== 0,
@@ -327,16 +338,24 @@ export function openHarness(options: {
     command: string,
     folder: string,
     a: Args,
+    signal?: AbortSignal,
   ): Promise<Answer & { again?: true }> => {
-    waiting.seconds = Math.min(MOST_SECONDS, count(a.timeout) ?? DEFAULT_SECONDS)
+    waiting.asked = count(a.timeout)
+    waiting.seconds = Math.min(MOST_SECONDS, waiting.asked ?? DEFAULT_SECONDS)
     // A site of today is written by its scripts: what a program of the terminal gets is an empty page.
     const page = has("web-in-terminal") ? fetchedPage(command) : undefined
     if (page) return no(say("web-in-terminal", { url: page.replace(/[.,;:!?'")\]]+$/, "") }))
     const given = state.given
-    if (!watching() || !given || !RISKY.test(command)) return terminal(command, folder, tool)
+    if (!watching() || !given || given.over || !RISKY.test(command)) return terminal(command, folder, tool, signal)
     const before = await keep(project)
-    const done = await terminal(command, folder, tool)
+    const done = await terminal(command, folder, tool, signal)
     const after = await keep(project)
+    // A project grown past what can be kept is read in part: what was not read would look deleted, or made since and
+    // removed by the restore. From here on it is not guarded, as one that never fitted.
+    if (before.over || after.over) {
+      given.over = true
+      return done
+    }
     const lost = lostBetween(given, before, after)
     if (!lost.some((one) => !state.warned.has(one.shown.toLowerCase()))) return done
     // Put back before the user is asked: they are asked about the project as it was.
@@ -344,7 +363,7 @@ export function openHarness(options: {
     return (await held(lost)) ?? done
   }
 
-  const COMMANDS = new Map<string, (a: Args) => Promise<Answer & { again?: true }>>(
+  const COMMANDS = new Map<string, (a: Args, signal?: AbortSignal) => Promise<Answer & { again?: true }>>(
     Object.entries({
       [version.command]: async (a: Args) => {
         const name = text(a.name)
@@ -371,7 +390,7 @@ export function openHarness(options: {
         const target = path.resolve(project, text(a.path))
         const fresh = !(await fs.exists(target))
         const at = place(project, text(a.path))
-        if (watching() && state.given && at.inside && !fresh && !(await isFolder(at.whole))) {
+        if (watching() && state.given && !state.given.over && at.inside && !fresh && !(await isFolder(at.whole))) {
           const lost = lostIn(
             state.given,
             await fs.readFile(at.whole),
@@ -414,8 +433,8 @@ export function openHarness(options: {
           (has("after-page-written") ? `${done.text}\n\n${aside(say("after-page-written"))}` : done.text) + named,
         )
       },
-      terminal: (a: Args) => inTerminal("terminal", text(a.command), text(a.folder) || ".", a),
-      powershell: (a: Args) => inTerminal("powershell", text(a.script), ".", a),
+      terminal: (a: Args, signal?: AbortSignal) => inTerminal("terminal", text(a.command), text(a.folder) || ".", a, signal),
+      powershell: (a: Args, signal?: AbortSignal) => inTerminal("powershell", text(a.script), ".", a, signal),
       web_search: async (a: Args) => {
         if (has("web-before-own-tools") && tools.size && !state.toolsUsed) {
           state.toolsUsed = true
@@ -592,7 +611,8 @@ export function openHarness(options: {
       return version.user(given)
     },
 
-    async call(name: string, given: Args): Promise<Answer> {
+    /** `signal`: the user stopped the turn; a command of the terminal stops with it. */
+    async call(name: string, given: Args, signal?: AbortSignal): Promise<Answer> {
       state.calls++
       state.taken = []
       // The project as the user gave it: nothing has changed it before the first call.
@@ -625,7 +645,7 @@ export function openHarness(options: {
                 ],
               ),
             )
-              .then((entries) => command(Object.fromEntries(entries)))
+              .then((entries) => command(Object.fromEntries(entries), signal))
               .catch((error: unknown) =>
                 no(
                   `Error: ${(error instanceof Error ? error.message : String(error)).replaceAll(project + path.sep, "")}`,
@@ -638,7 +658,10 @@ export function openHarness(options: {
       const unused = ignored.length
         ? `Ignored: ${ignored.map((key) => `\`${key}\``).join(", ")} ${ignored.length > 1 ? "are not arguments" : "is not an argument"} of \`${name}\`.`
         : ""
+      const unguarded = CHANGING.has(name) && watching() && state.given?.over && !state.unguarded
+      if (unguarded) state.unguarded = true
       const added = [
+        unguarded ? aside(UNGUARDED) : "",
         done.failed && has("after-failed-call") ? aside(say("after-failed-call")) : "",
         // With a plan open, what to do next is its next step: the line that says to answer now would contradict it.
         everyCalls && !openNow && state.calls % everyCalls.every === 0

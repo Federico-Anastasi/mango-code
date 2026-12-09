@@ -1,9 +1,7 @@
 import { Show, type JSX } from "solid-js"
 import { useLanguage } from "@/context/language"
-import { useSettings } from "@/context/settings"
 import { SessionPermissionDock } from "@/pages/session/composer/session-permission-dock"
 import { SessionQuestionDock } from "@/pages/session/composer/session-question-dock"
-import { SessionFollowupDock } from "@/pages/session/composer/session-followup-dock"
 import { SessionRevertDock } from "@/pages/session/composer/session-revert-dock"
 import { SessionTodoDock } from "@/pages/session/composer/session-todo-dock"
 import { EngineSpeedBar } from "@/components/engine-speed"
@@ -15,7 +13,6 @@ export function SessionComposerRegion(props: {
 }) {
   const language = useLanguage()
   const controller = props.controller
-  const settings = useSettings()
   const rolled = () => {
     const revert = controller.revert()
     return revert?.items.length ? revert : undefined
@@ -25,11 +22,7 @@ export function SessionComposerRegion(props: {
     <div
       ref={controller.setDockRef}
       data-component="session-prompt-dock"
-      classList={{
-        "w-full shrink-0 flex flex-col justify-center items-center pb-3 pointer-events-none": true,
-        "bg-v2-background-bg-deep": settings.general.newLayoutDesigns(),
-        "bg-background-stronger": !settings.general.newLayoutDesigns(),
-      }}
+      class="w-full shrink-0 flex flex-col justify-center items-center pb-3 pointer-events-none bg-v2-background-bg-deep"
     >
       <div
         classList={{
@@ -92,6 +85,7 @@ export function SessionComposerRegion(props: {
                     <div class="pb-2">
                       <SessionRevertDock
                         items={revert.items}
+                        notes={revert.notes}
                         restoring={revert.restoring}
                         disabled={revert.disabled}
                         onRestore={revert.onRestore}
@@ -117,6 +111,7 @@ export function SessionComposerRegion(props: {
                 >
                   <SessionRevertDock
                     items={revert.items}
+                    notes={revert.notes}
                     restoring={revert.restoring}
                     disabled={revert.disabled}
                     onRestore={revert.onRestore}
@@ -134,14 +129,6 @@ export function SessionComposerRegion(props: {
                 "--composer-clear": controller.lift() > 0 ? `${controller.lift() + 8}px` : "0px",
               }}
             >
-              <Show when={controller.followup()?.items.length}>
-                <SessionFollowupDock
-                  items={controller.followup()!.items}
-                  sending={controller.followup()!.sending}
-                  onSend={controller.followup()!.onSend}
-                  onEdit={controller.followup()!.onEdit}
-                />
-              </Show>
               <Show
                 when={controller.child()}
                 fallback={<Show when={!controller.state.blocked()}>{props.promptInput}</Show>}

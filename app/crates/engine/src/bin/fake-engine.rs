@@ -2,8 +2,12 @@
 //!
 //! Arguments like the real ones (only `-m` and `--port` are used; `--version` says a version and exits, as the check of
 //! a downloaded engine wants). Routes:
-//! * `GET /health` → 200 `{"status":"ok"}` (503 for `FAKE_ENGINE_START_MS` after start);
-//! * `GET /props` → `{"model_path": <-m>}`, with `default_generation_settings.n_ctx` when `FAKE_ENGINE_CTX` says it;
+//! * `GET /health` → 200 `{"status":"ok"}`, or 503 `{"status":"loading"}` for `FAKE_ENGINE_START_MS` after start and, when
+//!   `FAKE_ENGINE_LOADED_FILE` names a file, until that file exists (once it was seen, the engine stays loaded, as a real one does): a
+//!   test holds a loading for exactly as long as it needs by keeping the file away and says «loaded now» by writing it. The real engine
+//!   has no such route or file: it is the test's plumbing, and the app never asks for it;
+//! * `GET /props` → `{"model_path": <-m>}`, with `default_generation_settings.n_ctx` when `FAKE_ENGINE_CTX` says it; a chat request
+//!   whose prompt has more tokens than that is refused with 400 `exceed_context_size_error`, `n_prompt_tokens` and `n_ctx`, as llama-server does;
 //! * `GET /v1/models` → the one model, named after the `-m` file, as an OpenAI-compatible server lists it;
 //! * with `FAKE_ENGINE_KEY`, every route but `/health` answers 401 to a request without `Authorization: Bearer <key>`, like a
 //!   server that asks for a key;
@@ -18,9 +22,11 @@
 //!   (`completion_tokens`, of which `reasoning_tokens` of reasoning); a step sets them with `"token": {"prompt": N,
 //!   "completion": M, "cache": K, "reasoning": R}`, without it they are all zero;
 //!   any step may carry `"reasoning": "..."`, said before the text or the call as `reasoning_content`, like a model that thinks;
-//!   two forms of step are outside the numbering: `{"summary": "..."}` answers the requests that offer no tools (a title,
+//!   two forms of step are outside the numbering: `{"summary": "..."}` answers the requests that offer no tools (the rewrite of a picture's description,
 //!   the prompt of a picture), `{"if": "...", "text": "..."}` those in which that text appears (the request for the
-//!   summary of a conversation carries its instruction; the requests after it carry the summary);
+//!   summary of a conversation carries its instruction; the requests after it carry the summary); an `if` step may also be a tool
+//!   call (`"tool"`, `"arguments"`) and carry `"unless": "..."`, a text that, once in the request, makes it stop answering: the
+//!   call is made until its own arguments or its result are in the conversation;
 //! * with `FAKE_ENGINE_STRICT=1`, `POST /v1/chat/completions` and `POST /apply-template` answer 500 with a `Jinja Exception`, like
 //!   llama-server with the strictest chat template of real models (see `strict_rejection`), to every request such a template would
 //!   refuse; without it the engine accepts any conversation;
@@ -28,35 +34,59 @@
 //! * `POST /tokenize` `{"content": "..."}` → `{"tokens": [...]}` with one token per word (separated by spaces), its
 //!   number a hash of the word: the fixed rule used to test token-based measurements;
 //! * `POST /detokenize` `{"tokens": [...]}` → `{"content": "..."}`: one word per token;
-//! * every `/v1/chat/completions` reply also carries `timings`, like the real engine: `prompt_n` = the words of the
+//! * every `/v1/chat/completions` reply also carries `timings`, like the real engine (a streamed one in its last block, the one with
+//!   `usage`, which always takes the first value of the lists below): `prompt_n` = the words of the
 //!   messages, `prompt_per_second` 1000, `predicted_n` = `max_tokens`, `predicted_per_second` =
 //!   `FAKE_ENGINE_DECODE_TOK_S` (default 10): changing the variable between two starts pretends a faster or slower
-//!   tune (the `mango-tune` tests);
+//!   tune (the `mango-tune` tests). `prompt_per_second` is `FAKE_ENGINE_PREFILL_TOK_S` (default 1000). Either variable may be a
+//!   comma-separated list, one value for each answer in turn, which repeats: `10,30,20` pretends a noisy engine;
+//!   `FAKE_ENGINE_EXIT_AFTER=N` makes the process exit (code 3) instead of answering after N answers, 300 ms after it drops the connection;
 //! * the slot's memory is a list of tokens, like the real engine's (one token per word; the chat template is a fixed
 //!   one, see `render`): a request reads the tokens its prompt has beyond those the slot already holds and then adds
 //!   the tokens it writes. With `FAKE_ENGINE_HYBRID=1` the model is a hybrid one: a slot that holds more than the common
 //!   start of the new prompt cannot be cut back, and the whole prompt is read again. What each request read goes, as a
-//!   JSON line `{route, reread, prompt_tokens}`, in `<FAKE_ENGINE_LOG>.reads`; `FAKE_ENGINE_READ_MS` makes every token
+//!   JSON line `{route, reread, prompt_tokens, slot, concurrent}`, in `<FAKE_ENGINE_LOG>.reads` (`concurrent`: the requests being
+//!   served at that moment, itself included); `FAKE_ENGINE_READ_MS` makes every token
 //!   read last that many milliseconds (a slow processor).
 //! * `POST /apply-template` → `{"prompt": ...}`: the messages and tools of a chat request as text, and `POST /completion`
 //!   with `prompt` (tokens or text) and `n_predict: 0` reads the prompt into the slot and writes nothing.
 //! * on-disk memory like the real one, in small (`--cache-disk <folder>`): `POST /slots/0?action=persist` writes the
 //!   slot's size to `<folder>/fake.json` (`saved` false if it hasn't changed), at start it's reloaded;
-//!   `GET /slots` → `[{"id": 0, "n_cache_tokens": N}]`.
+//!   `GET /slots` → `[{"id": 0, "n_cache_tokens": N}, ...]`, one for each slot.
+//! * `-np N` makes N slots, like llama-server. A request is served in the slot it names with `id_slot` (wrapped around, and
+//!   waiting if that one is busy) or, without it, in the one whose tokens share most with its prompt, else an empty one, else
+//!   the least recently used; the slot's tokens are its own. With `--kv-unified` and `-c N` the slots share a pool of N
+//!   tokens, as in llama.cpp b12986: when the tokens of all the slots would pass it, the first idle slot by index that holds
+//!   anything is cleared (`try_clear_idle_slots`: not the one used longest ago) and, if that is not enough, every slot at
+//!   work is answered `Context size has been exceeded.` (500) and cleared, whoever asked for the tokens.
 //!
-//! * like official llama.cpp, `POST /slots/0?action=save` and `?action=restore` with `{"filename": "x.bin"}` write
-//!   and reread the slot's tokens in `<--slot-save-path>/x.bin` (`n_saved`, `n_written`, `n_restored`); a file that
-//!   isn't there or isn't one of its own gives 400.
+//! * like official llama.cpp, `POST /slots/<id>?action=save`, `?action=restore` and `?action=erase` (the last without a
+//!   file) write, reread and clear the slot's tokens in `<--slot-save-path>/x.bin` for `{"filename": "x.bin"}` (`n_saved`,
+//!   `n_written`, `n_restored`, `n_erased`), and wait while a request is served in the slot. A restore of a file that isn't
+//!   there, isn't one of its own, or whose tokens do not fit what the other slots leave of the pool answers 400 `Unable to
+//!   restore slot: No available space in KV cache or invalid slot save file` (the engine cannot tell them apart) and clears
+//!   the slot.
+//! * what the slots did besides serving, as a JSON line `{route, slot, tokens}` in `<FAKE_ENGINE_LOG>.swaps`: `save`,
+//!   `restore`, `restore refused` (with ` prefix` after the first word for the file of a system prompt), `erase`, `purge` (the engine cleared an idle slot by itself) and `overflow` (a slot
+//!   at work lost its context to the error above).
 //!
-//! `FAKE_ENGINE_SAVE_MS` makes the save (`persist`, `save`) last that long before writing the file.
+//! * a step may be `{"words": N}`: an answer of N words, written one token at a time (`FAKE_ENGINE_WRITE_MS` each) into the slot, so
+//!   that the pool fills as a real answer fills it; it stops at the request's `max_tokens`, `max_completion_tokens` or `n_predict`,
+//!   the smallest of them, with `finish_reason` `length`. `GET /slots` gives `n_prompt_tokens` only for a slot that has been used,
+//!   as llama-server does.
+//!
+//! `FAKE_ENGINE_SAVE_MS` makes the save (`persist`, `save`) and the `restore` last that long; `FAKE_ENGINE_SAVE_FAILS=1` makes
+//! `save` answer 500 `Unable to save slot`.
 //!
 //! Like ik_llama.cpp at start it creates `llama.log` in its working folder.
 //!
 //! Every request is appended to `FAKE_ENGINE_LOG` (if set) as a JSON line `{model, model_path, method, route, body, headers}`
-//! (`model_path` is the `-m` it was started with).
+//! (`model_path` is the `-m` it was started with). At start it appends `{model, pid, since}` to `<FAKE_ENGINE_LOG>.pids`
+//! (`since` is `engine::loan::running_since`): a test knows which engines are alive without asking the system.
 
 use serde_json::{json, Value};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server};
@@ -74,14 +104,27 @@ fn main() {
     let name = std::path::Path::new(&model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ms = |var: &str, def: u64| std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(def);
     let start = Duration::from_millis(ms("FAKE_ENGINE_START_MS", 0));
+    let loaded_file = std::env::var("FAKE_ENGINE_LOADED_FILE").ok().filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
+    let loaded = Arc::new(AtomicBool::new(false));
     let chunk = Duration::from_millis(ms("FAKE_ENGINE_CHUNK_MS", 30));
     let save = Duration::from_millis(ms("FAKE_ENGINE_SAVE_MS", 0));
-    let decode_tok_s: f64 = std::env::var("FAKE_ENGINE_DECODE_TOK_S").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+    let write = Duration::from_millis(ms("FAKE_ENGINE_WRITE_MS", 0));
+    let save_fails = std::env::var("FAKE_ENGINE_SAVE_FAILS").is_ok_and(|v| v == "1");
+    let speeds = |var: &str, default: f64| -> Vec<f64> {
+        std::env::var(var).ok().map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect::<Vec<f64>>()).filter(|l| !l.is_empty()).unwrap_or(vec![default])
+    };
+    let (decode_tok_s, prefill_tok_s) = (speeds("FAKE_ENGINE_DECODE_TOK_S", 10.0), speeds("FAKE_ENGINE_PREFILL_TOK_S", 1000.0));
+    let answered = Arc::new(AtomicUsize::new(0));
+    let exit_after: Option<usize> = std::env::var("FAKE_ENGINE_EXIT_AFTER").ok().and_then(|v| v.parse().ok());
     let log = std::env::var("FAKE_ENGINE_LOG").ok();
     let script: Option<Vec<Value>> = std::env::var("FAKE_ENGINE_SCRIPT")
         .ok()
         .map(|f| serde_json::from_str(&std::fs::read_to_string(&f).expect("script")).expect("script JSON"));
     let _ = std::fs::write("llama.log", "");
+    if let Some(f) = &log {
+        let pid = std::process::id();
+        write_line(&format!("{f}.pids"), &json!({ "model": name, "pid": pid, "since": engine::loan::running_since(pid) }));
+    }
     let strict = std::env::var("FAKE_ENGINE_STRICT").is_ok_and(|v| v == "1");
     let hybrid = std::env::var("FAKE_ENGINE_HYBRID").is_ok_and(|v| v == "1");
     let read_ms: f64 = std::env::var("FAKE_ENGINE_READ_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
@@ -95,13 +138,26 @@ fn main() {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["token"].as_u64())
         .unwrap_or(0);
-    let memory = Arc::new(Mutex::new(Slot { tokens: vec![0; on_disk as usize], saved: on_disk as usize }));
+    // Like `-np N`: N slots, each with its own tokens and busy while a request is served in it.
+    let parallel: usize = value("-np").and_then(|n| n.parse().ok()).filter(|&n| n > 0).unwrap_or(1);
+    // Like `--kv-unified -c N`: the tokens of all the slots together are at most N.
+    let pool: Option<usize> = args.iter().any(|a| a == "--kv-unified").then(|| value("-c").and_then(|n| n.parse().ok())).flatten();
+    let slots: Arc<Vec<Mutex<Slot>>> = Arc::new(
+        (0..parallel)
+            .map(|i| Mutex::new(Slot { tokens: vec![0; if i == 0 { on_disk as usize } else { 0 }], saved: if i == 0 { on_disk as usize } else { 0 }, ..Slot::default() }))
+            .collect(),
+    );
+    let busy: Arc<Vec<Mutex<()>>> = Arc::new((0..parallel).map(|_| Mutex::new(())).collect());
+    let clock = Arc::new(AtomicU64::new(1));
+    let active = Arc::new(AtomicUsize::new(0));
     let t0 = Instant::now();
     let server = Server::http(("127.0.0.1", port)).expect("port");
 
     for mut req in server.incoming_requests() {
         let (model, name, log, script) = (model.clone(), name.clone(), log.clone(), script.clone());
-        let (memory, memory_file, slot_save_path) = (memory.clone(), memory_file.clone(), slot_save_path.clone());
+        let (slots, busy, clock, active) = (slots.clone(), busy.clone(), clock.clone(), active.clone());
+        let (memory_file, slot_save_path, loaded_file, loaded) = (memory_file.clone(), slot_save_path.clone(), loaded_file.clone(), loaded.clone());
+        let (answered, prefill_tok_s, decode_tok_s) = (answered.clone(), prefill_tok_s.clone(), decode_tok_s.clone());
         let key = key.clone();
         std::thread::spawn(move || {
             let path = req.url().split('?').next().unwrap_or("").to_string();
@@ -124,7 +180,10 @@ fn main() {
             }
             match (req.method(), path.as_str()) {
                 (Method::Get, "/health") => {
-                    let ready = t0.elapsed() >= start;
+                    if loaded_file.as_ref().is_some_and(|f| f.exists()) {
+                        loaded.store(true, Ordering::SeqCst);
+                    }
+                    let ready = t0.elapsed() >= start && (loaded_file.is_none() || loaded.load(Ordering::SeqCst));
                     let r = Response::from_string(if ready { r#"{"status":"ok"}"# } else { r#"{"status":"loading"}"# })
                         .with_status_code(if ready { 200 } else { 503 })
                         .with_header(json_h);
@@ -154,15 +213,23 @@ fn main() {
                     };
                     let _ = req.respond(r);
                 }
-                (Method::Post, "/completion") => {
+                (Method::Post, "/completion" | "/v1/completions") => {
                     let tokens: Vec<u64> = match &v["prompt"] {
                         Value::Array(a) => a.iter().filter_map(Value::as_u64).collect(),
                         Value::String(t) => tokenize(t),
                         _ => Vec::new(),
                     };
-                    let reread = read_prompt(&mut memory.lock().unwrap(), &tokens, hybrid);
+                    let _busy_count = Active::enter(&active);
+                    let id = pick_slot(&slots, v["id_slot"].as_i64(), &tokens, &clock);
+                    let _working = Working::start(&slots[id]);
+                    let reread = read_prompt(&mut slots[id].lock().unwrap(), &tokens, hybrid);
+                    settle(&slots, pool, &log);
                     std::thread::sleep(Duration::from_secs_f64(reread as f64 * read_ms / 1000.0));
-                    note_read(&log, "/completion", reread, tokens.len());
+                    if slots[id].lock().unwrap().failed {
+                        let _ = req.respond(exceeded().with_header(json_h));
+                        return;
+                    }
+                    note_read(&log, "/completion", reread, tokens.len(), id, active.load(Ordering::SeqCst));
                     let r = json!({ "content": "", "tokens_evaluated": tokens.len(), "timings": { "prompt_n": reread, "prompt_ms": reread as f64 * read_ms, "cache_n": tokens.len() - reread.min(tokens.len()) } });
                     let _ = req.respond(Response::from_string(r.to_string()).with_header(json_h));
                 }
@@ -171,10 +238,38 @@ fn main() {
                     let _ = req.respond(Response::from_string(json!({ "content": words }).to_string()).with_header(json_h));
                 }
                 (Method::Get, "/slots") => {
-                    let n = memory.lock().unwrap().tokens.len();
-                    let _ = req.respond(Response::from_string(json!([{ "id": 0, "n_cache_tokens": n }]).to_string()).with_header(json_h));
+                    let list: Vec<Value> = slots
+                        .iter()
+                        .enumerate()
+                        .map(|(id, s)| {
+                            let s = s.lock().unwrap();
+                            let mut slot = json!({ "id": id, "n_ctx": pool.unwrap_or(0), "is_processing": s.processing, "n_cache_tokens": s.tokens.len() });
+                            if !s.tokens.is_empty() {
+                                slot["n_prompt_tokens"] = s.tokens.len().into();
+                            }
+                            slot
+                        })
+                        .collect();
+                    let _ = req.respond(Response::from_string(Value::Array(list).to_string()).with_header(json_h));
                 }
-                (Method::Post, "/slots/0") if req.url().contains("action=save") || req.url().contains("action=restore") => {
+                (Method::Post, p) if slot_of(p).is_some() && ["action=save", "action=restore", "action=erase"].iter().any(|a| req.url().contains(a)) => {
+                    let Some(id) = slot_of(p).filter(|&i| i < slots.len()) else {
+                        let _ = req.respond(Response::from_string(r#"{"error":{"message":"Invalid slot ID"}}"#).with_status_code(400).with_header(json_h));
+                        return;
+                    };
+                    let action = ["save", "restore", "erase"].into_iter().find(|a| req.url().contains(&format!("action={a}"))).unwrap_or("save");
+                    // Like the engine, a slot at work is not touched until it is done.
+                    let _idle = busy[id].lock().unwrap();
+                    // The slots of a conversation and the system prompt kept for the new ones are told apart in the log.
+                    let kind = if v["filename"].as_str().is_some_and(|f| f.contains(".prefix-")) { " prefix" } else { "" };
+                    if action == "erase" {
+                        let mut m = slots[id].lock().unwrap();
+                        let n = m.tokens.len();
+                        *m = Slot { used: m.used, ..Slot::default() };
+                        note_swap(&log, "erase", id, n);
+                        let _ = req.respond(Response::from_string(json!({ "id_slot": id, "n_erased": n }).to_string()).with_header(json_h));
+                        return;
+                    }
                     let file = match (&slot_save_path, v["filename"].as_str()) {
                         (Some(d), Some(n)) => d.join(n),
                         _ => {
@@ -182,31 +277,51 @@ fn main() {
                             return;
                         }
                     };
-                    let mut m = memory.lock().unwrap();
-                    let r = if req.url().contains("action=save") {
-                        std::thread::sleep(save);
+                    std::thread::sleep(save);
+                    if action == "save" && save_fails {
+                        let _ = req.respond(Response::from_string(r#"{"error":{"code":500,"message":"Unable to save slot","type":"server_error"}}"#).with_status_code(500).with_header(json_h));
+                        return;
+                    }
+                    let others: usize = slots.iter().enumerate().filter(|(i, _)| *i != id).map(|(_, s)| s.lock().unwrap().tokens.len()).sum();
+                    let mut m = slots[id].lock().unwrap();
+                    let r = if action == "save" {
                         let _ = std::fs::write(&file, json!({ "tokens": m.tokens }).to_string());
-                        Some(json!({ "id_slot": 0, "filename": v["filename"], "n_saved": m.tokens.len(), "n_written": m.tokens.len() * 10 }))
+                        note_swap(&log, &format!("save{kind}"), id, m.tokens.len());
+                        Some(json!({ "id_slot": id, "filename": v["filename"], "n_saved": m.tokens.len(), "n_written": m.tokens.len() * 10 }))
                     } else {
                         let tokens = std::fs::read_to_string(&file)
                             .ok()
                             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                             .and_then(|j| j["tokens"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect::<Vec<u64>>()));
-                        tokens.map(|tokens| {
-                            let n = tokens.len();
-                            *m = Slot { saved: n, tokens };
-                            json!({ "id_slot": 0, "filename": v["filename"], "n_restored": n, "n_read": n * 10 })
-                        })
+                        // The engine clears the slot when a restore fails, and cannot tell a file that does not fit from one that is no good.
+                        let wanted = tokens.as_ref().map_or(0, Vec::len);
+                        match tokens.filter(|t| pool.is_none_or(|p| others + t.len() <= p)) {
+                            Some(tokens) => {
+                                let n = tokens.len();
+                                *m = Slot { saved: n, tokens, used: m.used, ..Slot::default() };
+                                note_swap(&log, &format!("restore{kind}"), id, n);
+                                Some(json!({ "id_slot": id, "filename": v["filename"], "n_restored": n, "n_read": n * 10 }))
+                            }
+                            None => {
+                                *m = Slot { used: m.used, ..Slot::default() };
+                                note_swap(&log, &format!("restore{kind} refused"), id, wanted);
+                                None
+                            }
+                        }
                     };
                     let _ = match r {
                         Some(r) => req.respond(Response::from_string(r.to_string()).with_header(json_h)),
-                        None => req.respond(Response::from_string(r#"{"error":{"message":"failed to restore slot"}}"#).with_status_code(400).with_header(json_h)),
+                        None => req.respond(
+                            Response::from_string(r#"{"error":{"code":400,"message":"Unable to restore slot: No available space in KV cache or invalid slot save file","type":"invalid_request_error"}}"#)
+                                .with_status_code(400)
+                                .with_header(json_h),
+                        ),
                     };
                 }
                 (Method::Post, "/slots/0") => {
                     // A slow save: the file appears at the end, like on a busy disk.
                     std::thread::sleep(save);
-                    let mut m = memory.lock().unwrap();
+                    let mut m = slots[0].lock().unwrap();
                     let n = m.tokens.len();
                     let written = n != m.saved;
                     if let (true, Some(f)) = (written, &memory_file) {
@@ -224,14 +339,28 @@ fn main() {
                         return;
                     }
                     let prompt = tokenize(&render(&v, true));
-                    let reread = read_prompt(&mut memory.lock().unwrap(), &prompt, hybrid);
+                    if let Some(n_ctx) = ctx.filter(|n| prompt.len() as u64 > *n) {
+                        let body = json!({ "error": { "code": 400, "message": "the request exceeds the available context size, try increasing it", "type": "exceed_context_size_error", "n_prompt_tokens": prompt.len(), "n_ctx": n_ctx } });
+                        let _ = req.respond(Response::from_string(body.to_string()).with_status_code(400).with_header(json_h));
+                        return;
+                    }
+                    let _busy_count = Active::enter(&active);
+                    let id = pick_slot(&slots, v["id_slot"].as_i64(), &prompt, &clock);
+                    let _busy = busy[id].lock().unwrap();
+                    let _working = Working::start(&slots[id]);
+                    let reread = read_prompt(&mut slots[id].lock().unwrap(), &prompt, hybrid);
+                    settle(&slots, pool, &log);
                     std::thread::sleep(Duration::from_secs_f64(reread as f64 * read_ms / 1000.0));
-                    note_read(&log, "/v1/chat/completions", reread, prompt.len());
+                    if slots[id].lock().unwrap().failed {
+                        let _ = req.respond(exceeded().with_header(json_h));
+                        return;
+                    }
+                    note_read(&log, "/v1/chat/completions", reread, prompt.len(), id, active.load(Ordering::SeqCst));
                     let step = match &script {
                         None => json!({ "text": format!("I am the engine {name}") }),
                         Some(c) => {
                             // Two forms of step are outside the numbering: `{"summary": "...", "token": {...}}` answers
-                            // the requests that offer no tools (a title, the prompt of a picture);
+                            // the requests that offer no tools (the prompt of a picture);
                             // `{"if": "...", "text": "...", "token": {...}}` answers the requests in which that text appears
                             // (the request for the summary of a conversation, or the ones after it).
                             let (special, steps): (Vec<&Value>, Vec<&Value>) = c.iter().partition(|p| p["summary"].is_string() || p["if"].is_string());
@@ -239,7 +368,7 @@ fn main() {
                             let messages = v["messages"].to_string();
                             let special = special.into_iter().find(|p| match (p["summary"].as_str(), p["if"].as_str()) {
                                 (Some(_), _) => no_tools,
-                                (_, Some(cond)) => messages.contains(cond),
+                                (_, Some(cond)) => messages.contains(cond) && p["unless"].as_str().is_none_or(|other| !messages.contains(other)),
                                 _ => false,
                             });
                             match special {
@@ -252,18 +381,39 @@ fn main() {
                             }
                         }
                     };
+                    let mut step = step;
+                    if let Some(n) = step["words"].as_u64() {
+                        let limit = ["max_tokens", "max_completion_tokens", "n_predict"].iter().filter_map(|k| v[*k].as_u64()).min();
+                        let cut = limit.is_some_and(|l| l < n);
+                        step = json!({ "text": words(limit.map_or(n, |l| l.min(n)) as usize), "finish": if cut { "length" } else { "stop" }, "token": step["token"] });
+                    }
                     let written = tokenize(&format!("{} {END}", step["text"].as_str().map_or_else(|| step["tool"].to_string(), str::to_string)));
-                    memory.lock().unwrap().tokens.extend(written);
+                    for token in written {
+                        slots[id].lock().unwrap().tokens.push(token);
+                        settle(&slots, pool, &log);
+                        if slots[id].lock().unwrap().failed {
+                            break;
+                        }
+                        std::thread::sleep(write);
+                    }
+                    if slots[id].lock().unwrap().failed {
+                        let _ = req.respond(exceeded().with_header(json_h));
+                        return;
+                    }
                     let usage = usage(&step);
                     let mut events = events(&step);
                     // Like llama-server: the counts after the last piece, in a block without choices.
-                    events.push(json!({ "choices": [], "usage": usage }));
+                    events.push(json!({ "choices": [], "usage": usage, "timings": timings(&v, prefill_tok_s[0], decode_tok_s[0]) }));
                     if v.get("stream").and_then(Value::as_bool) == Some(true) {
                         // Chunked, like llama-server: the final empty chunk tells the client it's over.
                         let mut w = req.into_writer();
                         let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
                         let mut send = |s: &str| w.write_all(format!("{:x}\r\n{s}\r\n", s.len()).as_bytes()).and_then(|_| w.flush()).is_ok();
                         for (i, ev) in events.iter().enumerate() {
+                            if slots[id].lock().unwrap().failed {
+                                send(r#"data: {"error":{"code":500,"message":"Context size has been exceeded.","type":"server_error"}}"#);
+                                break;
+                            }
                             if !send(&format!("data: {ev}\n\n")) {
                                 // The client closed (the «Stop» button): like llama-server, generation stops.
                                 if let Some(f) = &log {
@@ -278,7 +428,14 @@ fn main() {
                         let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());
                     } else {
                         let mut r = whole_reply(&step, usage);
-                        r["timings"] = timings(&v, decode_tok_s);
+                        let n = answered.fetch_add(1, Ordering::SeqCst);
+                        if exit_after.is_some_and(|after| n + 1 > after) {
+                            // as an engine that crashes: the connection drops a while before the process is over
+                            drop(req);
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            std::process::exit(3);
+                        }
+                        r["timings"] = timings(&v, prefill_tok_s[n % prefill_tok_s.len()], decode_tok_s[n % decode_tok_s.len()]);
                         let _ = req.respond(Response::from_string(r.to_string()).with_header(json_h));
                     }
                 }
@@ -333,13 +490,120 @@ fn jinja_exception(message: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_string(body.to_string()).with_status_code(500)
 }
 
-/// The tokens in the slot, and how many of them are in the on-disk memory file.
+/// The tokens in a slot, how many of them are in the on-disk memory file, and when it was last used (a tick of the engine's
+/// clock); whether a request is being served in it and whether the engine ran out of pool while it was.
+#[derive(Default)]
 struct Slot {
     tokens: Vec<u64>,
     saved: usize,
+    used: u64,
+    processing: bool,
+    failed: bool,
+}
+
+/// A request being served in a slot, for as long as it lives.
+struct Working<'a>(&'a Mutex<Slot>);
+
+impl<'a> Working<'a> {
+    fn start(slot: &'a Mutex<Slot>) -> Self {
+        let mut s = slot.lock().unwrap();
+        s.processing = true;
+        s.failed = false;
+        Working(slot)
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().processing = false;
+    }
+}
+
+/// What llama-server does when the tokens of the slots pass the shared pool (`--kv-unified -c N`): it clears the first idle slot
+/// by index that holds anything, one by one, and when none is left it answers every slot at work with an error and clears it.
+fn settle(slots: &[Mutex<Slot>], pool: Option<usize>, log: &Option<String>) {
+    let Some(pool) = pool else { return };
+    while slots.iter().map(|s| s.lock().unwrap().tokens.len()).sum::<usize>() > pool {
+        let idle = slots.iter().position(|s| {
+            let s = s.lock().unwrap();
+            !s.processing && !s.tokens.is_empty()
+        });
+        if let Some(i) = idle {
+            let mut s = slots[i].lock().unwrap();
+            note_swap(log, "purge", i, s.tokens.len());
+            *s = Slot { used: s.used, ..Slot::default() };
+            continue;
+        }
+        for (i, s) in slots.iter().enumerate() {
+            let mut s = s.lock().unwrap();
+            if s.processing {
+                note_swap(log, "overflow", i, s.tokens.len());
+                s.failed = true;
+                s.tokens.clear();
+            }
+        }
+        return;
+    }
+}
+
+/// The error of a slot at work when the pool runs out.
+fn exceeded() -> Response<std::io::Cursor<Vec<u8>>> {
+    let body = json!({ "error": { "code": 500, "message": "Context size has been exceeded.", "type": "server_error" } });
+    Response::from_string(body.to_string()).with_status_code(500)
+}
+
+/// What a slot did besides serving, for the tests: a line of `<FAKE_ENGINE_LOG>.swaps`.
+fn note_swap(log: &Option<String>, route: &str, slot: usize, tokens: usize) {
+    if let Some(f) = log {
+        write_line(&format!("{f}.swaps"), &json!({ "route": route, "slot": slot, "tokens": tokens }));
+    }
+}
+
+/// The slot a request is served in, as llama-server picks it: the one the request names (`id_slot`, wrapped around the
+/// slots), otherwise the one that shares most of its tokens with the prompt if that is over a tenth of it, otherwise an empty
+/// one or the least recently used.
+fn pick_slot(slots: &[Mutex<Slot>], named: Option<i64>, prompt: &[u64], clock: &AtomicU64) -> usize {
+    let shared = |i: usize| slots[i].lock().unwrap().tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let id = match named.filter(|&i| i >= 0) {
+        Some(i) => i as usize % slots.len(),
+        None => (0..slots.len())
+            .map(|i| (shared(i), i))
+            .filter(|(n, _)| n * 10 > prompt.len())
+            .max_by_key(|&(n, i)| (n, std::cmp::Reverse(i)))
+            .map(|(_, i)| i)
+            .unwrap_or_else(|| (0..slots.len()).min_by_key(|&i| { let s = slots[i].lock().unwrap(); (!s.tokens.is_empty(), s.used) }).unwrap_or(0)),
+    };
+    slots[id].lock().unwrap().used = clock.fetch_add(1, Ordering::SeqCst);
+    id
+}
+
+/// The number of requests being served, for the tests that ask whether two were at once.
+struct Active<'a>(&'a AtomicUsize);
+
+impl<'a> Active<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Active(count)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The slot a `/slots/<id>` route names.
+fn slot_of(path: &str) -> Option<usize> {
+    path.strip_prefix("/slots/")?.parse().ok()
 }
 
 const END: &str = "<|end|>";
+
+/// An answer of `n` words.
+fn words(n: usize) -> String {
+    (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ")
+}
 
 /// One token per word, its number a hash of the word (never 0).
 fn tokenize(text: &str) -> Vec<u64> {
@@ -392,9 +656,9 @@ fn read_prompt(slot: &mut Slot, prompt: &[u64], hybrid: bool) -> usize {
 }
 
 /// What a request read, for the tests: a line of `<FAKE_ENGINE_LOG>.reads`.
-fn note_read(log: &Option<String>, route: &str, reread: usize, prompt: usize) {
+fn note_read(log: &Option<String>, route: &str, reread: usize, prompt: usize, slot: usize, concurrent: usize) {
     if let Some(f) = log {
-        write_line(&format!("{f}.reads"), &json!({ "route": route, "reread": reread, "prompt_tokens": prompt }));
+        write_line(&format!("{f}.reads"), &json!({ "route": route, "reread": reread, "prompt_tokens": prompt, "slot": slot, "concurrent": concurrent }));
     }
 }
 
@@ -450,9 +714,9 @@ fn usage(step: &Value) -> Value {
 }
 
 /// The `timings` of a request (see the file header).
-fn timings(request: &Value, decode_tok_s: f64) -> Value {
+fn timings(request: &Value, prefill_tok_s: f64, decode_tok_s: f64) -> Value {
     let words: usize = request["messages"].as_array().map_or(0, |m| m.iter().map(|x| x["content"].as_str().map_or(0, |c| c.split_whitespace().count())).sum());
-    json!({ "prompt_n": words, "prompt_per_second": 1000.0, "predicted_n": request["max_tokens"].as_u64().unwrap_or(0), "predicted_per_second": decode_tok_s })
+    json!({ "prompt_n": words, "prompt_per_second": prefill_tok_s, "predicted_n": request["max_tokens"].as_u64().unwrap_or(0), "predicted_per_second": decode_tok_s })
 }
 
 fn whole_reply(step: &Value, usage: Value) -> Value {

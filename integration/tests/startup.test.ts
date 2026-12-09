@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { MangoCode, find, notReady } from "../client/mango-code";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { start, waitUntil, type Environment } from "./environment";
 
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8"));
 const engineState = async (e: Environment) => (await fetch(`${e.engine}/engine`)).json();
@@ -22,14 +22,6 @@ const control = (e: Environment, route: string, body?: object) =>
 const engineRequests = (e: Environment) =>
   fs.existsSync(e.engineLog) ? fs.readFileSync(e.engineLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
 const chats = (e: Environment) => engineRequests(e).filter((r) => r.route.startsWith("/v1/chat/completions"));
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(200);
-  }
-}
 
 /** The window once it shows the home of the web UI. */
 async function home(e: Environment) {
@@ -43,7 +35,6 @@ const projectsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mango-projects-"));
 const opened: Environment[] = [];
 afterAll(() => {
   for (const e of opened) e.close();
-  Bun.sleepSync(1500);
   fs.rmSync(projectsRoot, { recursive: true, force: true });
 }, 30_000);
 
@@ -75,11 +66,10 @@ let p: Page;
 test("with a model on the computer the home is there before the model is ready, which loads in the background", async () => {
   env = await start([{ text: "Here I am." }], {
     window: true,
-    modelLoading: true,
+    loadHeld: true,
     otherModels: ["second"],
     reasoning: ["second"],
-    // The fake engine takes 10 s to load a model: the window reaches the home well before, also on a busy computer.
-    env: { FAKE_ENGINE_START_MS: "10000", MANGO_PROJECTS_FOLDER: projectsRoot },
+    env: { MANGO_PROJECTS_FOLDER: projectsRoot },
   });
   opened.push(env);
   p = await home(env);
@@ -93,6 +83,7 @@ test("with a model on the computer the home is there before the model is ready, 
   expect(told.default_model).toBe("fake");
   expect(told.model).toMatchObject({ phase: "loading", model: "fake", label: "Fake model" });
   expect(told.model.where.context).toBe(16384);
+  env.loading.release();
   await waitUntil(async () => (await engineState(env)).phase === "running", "the model loaded in the background");
   expect((await engineState(env)).model).toBe("fake");
   const ready = await controlState(env);
@@ -151,11 +142,13 @@ test("the control server picks another model without waiting for it, tells a sta
   expect((await control(env, "model/use")).status).toBe(400);
   expect((await controlState(env)).model.model).toBe("second");
 
-  // The answer comes at once, with the model picked already shown as loading (the fake engine takes 10 s to start).
+  // The answer comes at once, with the model picked already shown as loading.
+  env.loading.hold();
   const t0 = Date.now();
   const picked = await (await control(env, "model/use", { model: "fake" })).json();
   expect(Date.now() - t0).toBeLessThan(3000);
   expect(picked.model).toMatchObject({ phase: "loading", model: "fake", label: "Fake model" });
+  env.loading.release();
   await waitUntil(async () => (await controlState(env)).model.phase === "ready", "the picked model loaded");
   expect((await controlState(env)).model.model).toBe("fake");
 
@@ -170,13 +163,16 @@ test("the control server picks another model without waiting for it, tells a sta
   expect((await engineState(env)).model).toBe("fake");
   // With the file back, trying again loads it.
   fs.renameSync(`${weights}.away`, weights);
+  env.loading.hold();
   expect((await (await control(env, "model/retry")).json()).model).toMatchObject({ phase: "loading", model: "second" });
+  env.loading.release();
   await waitUntil(async () => (await controlState(env)).model.phase === "ready", "the model loaded at the second try");
   expect((await controlState(env)).model.model).toBe("second");
 }, 200_000);
 
 test("a choice made while a model loads is saved at once, without waiting for the load", async () => {
   const w = await home(env);
+  env.loading.hold();
   await control(env, "model/use", { model: "fake" });
   await waitUntil(async () => (await controlState(env)).model.phase === "loading", "the model loading");
   const t0 = Date.now();
@@ -188,6 +184,7 @@ test("a choice made while a model loads is saved at once, without waiting for th
   expect((await controlState(env)).model.phase).toBe("loading");
   expect(took).toBeLessThan(2000);
   expect(readJson(path.join(env.data, "choices.json")).models.fake.style).toBe("precise");
+  env.loading.release();
   await waitUntil(async () => (await controlState(env)).model.phase === "ready", "the model loaded");
   // the next test begins with the other model in use
   await control(env, "model/use", { model: "second" });
@@ -243,8 +240,7 @@ test("who updates from 0.1.2 keeps the model it used last (model.txt) as the sav
 }, 200_000);
 
 test("a model chosen from the bar while the default still loads stops that loading and loads the chosen one", async () => {
-  // The fake engine takes 15 s to load a model: time to choose another before the first is there.
-  const e = await start([{ text: "unused" }], { window: true, modelLoading: true, otherModels: ["second"], env: { FAKE_ENGINE_START_MS: "15000" } });
+  const e = await start([{ text: "unused" }], { window: true, loadHeld: true, otherModels: ["second"] });
   opened.push(e);
   const p = await home(e);
   const bar = () => p.evaluate(`(document.querySelector('[data-action="titlebar-model"]')?.innerText ?? "").replace(/\\s+/g, " ").trim()`) as Promise<string>;
@@ -264,8 +260,8 @@ test("a model chosen from the bar while the default still loads stops that loadi
   expect(await engines("fake")).toBe("1");
 
   await click('[data-action="titlebar-model"]');
-  await waitUntil(() => p.evaluate(`!!document.querySelector('[role="menu"] [data-option-key="second"]')`) as Promise<boolean>, "the bar's menu");
-  await click('[role="menu"] [data-option-key="second"]');
+  await waitUntil(() => p.evaluate(`!!document.querySelector('[role="menu"] [data-option-key="mango:second"]')`) as Promise<boolean>, "the bar's menu");
+  await click('[role="menu"] [data-option-key="mango:second"]');
   // at once: the chosen model is the one loading, the bar says so, the first one is stopped
   await waitUntil(async () => (await controlState(e)).model.model === "second", "the chosen model loading");
   expect((await controlState(e)).model).toMatchObject({ phase: "loading", label: "Model second" });
@@ -273,6 +269,7 @@ test("a model chosen from the bar while the default still loads stops that loadi
   await waitUntil(async () => (await engines("fake")) === "0", "the first loading stopped");
   expect((await engineState(e)).loading?.name).toBe("Model second");
   // the chosen one comes up, the first never answered anything and is still the saved default
+  e.loading.release();
   await waitUntil(async () => (await controlState(e)).model.phase === "ready", "the chosen model ready", 120_000);
   expect((await engineState(e)).model).toBe("second");
   await waitUntil(async () => (await bar()) === "Model second", "the chosen model in the bar");

@@ -4,7 +4,6 @@ import { isDeepStrictEqual } from "node:util"
 import { Option, Schema } from "effect"
 import { NonNegativeInt, PositiveInt } from "@opencode-ai/core/schema"
 import { ConfigAttachmentV1 } from "@opencode-ai/core/v1/config/attachment"
-import { ConfigLSPV1 } from "@opencode-ai/core/v1/config/lsp"
 import { InvalidError } from "@opencode-ai/core/v1/config/error"
 
 export interface Diagnostic {
@@ -85,8 +84,6 @@ const Command = Schema.Struct({
 })
 
 const decodeRecord = Schema.decodeUnknownOption(Record, decodeOptions)
-const decodeLspEntry = Schema.decodeUnknownOption(ConfigLSPV1.Entry, decodeOptions)
-const builtinServers = new Set<string>(ConfigLSPV1.builtinServerIds)
 
 export function lower(input: unknown, source = "configuration"): Result {
   const parsed = decodeRecord(input)
@@ -114,7 +111,7 @@ export function lower(input: unknown, source = "configuration"): Result {
 
   const result: Record<string, unknown> = { ...parsed.value }
   const diagnostics: Diagnostic[] = []
-  for (const key of ["plugins", "providers", "websearch", "warming"])
+  for (const key of ["plugins", "providers", "websearch", "warming", "lsp"])
     if (Object.hasOwn(parsed.value, key)) unsupported([key], diagnostics)
 
   normalizeSettings(parsed.value, result, diagnostics)
@@ -126,16 +123,11 @@ export function lower(input: unknown, source = "configuration"): Result {
   normalizeAgents(parsed.value, result, diagnostics)
   normalizeCommands(parsed.value, result, diagnostics)
   normalizeMcp(parsed.value, result, diagnostics)
-  normalizeLsp(parsed.value, result, diagnostics)
 
   return { value: result, diagnostics }
 }
 
 function normalizeSettings(input: Record<string, unknown>, result: Record<string, unknown>, diagnostics: Diagnostic[]) {
-  if (Object.hasOwn(input, "snapshots")) {
-    const value = decodeValue(Schema.Boolean, input.snapshots, ["snapshots"], diagnostics)
-    if (value !== undefined) preferLegacy(result, "snapshot", value, ["snapshots"], diagnostics)
-  }
   if (Object.hasOwn(input, "media")) {
     const value = decodeValue(ConfigAttachmentV1.Info, input.media, ["media"], diagnostics)
     if (value !== undefined) preferLegacy(result, "attachment", value, ["media"], diagnostics)
@@ -329,22 +321,6 @@ function normalizeServer(input: unknown, path: string[], diagnostics: Diagnostic
   if (server.disabled !== undefined && raw.value.enabled === server.disabled)
     conflict([...path, "disabled"], diagnostics)
   return { ...lowerServer(server), enabled: raw.value.enabled }
-}
-
-function normalizeLsp(input: Record<string, unknown>, result: Record<string, unknown>, diagnostics: Diagnostic[]) {
-  const lsp = decodeRecord(input.lsp)
-  if (Option.isNone(lsp)) return
-  result.lsp = Object.fromEntries(
-    Object.entries(lsp.value).filter(([name, value]) => {
-      if (builtinServers.has(name)) return true
-      const entry = decodeLspEntry(value)
-      if (Option.isNone(entry)) return true
-      if (entry.value.disabled === true) return true
-      if ("extensions" in entry.value && entry.value.extensions !== undefined) return true
-      unsupported(["lsp", name], diagnostics)
-      return false
-    }),
-  )
 }
 
 function lowerSelection(input: Schema.Schema.Type<typeof Selection>) {

@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import type { Part } from "@opencode-ai/sdk/v2"
-import { teamNotice } from "./team-notice"
+import { dict as en } from "@/i18n/en"
+import { dict as it } from "@/i18n/it"
+import { stoppedText, teamNotice } from "./team-notice"
+
+const filled = (dict: Record<string, string>) => ((key: string, params?: Record<string, string | number>) =>
+  Object.entries(params ?? {}).reduce((text, [name, value]) => text.replaceAll(`{{${name}}}`, String(value)), dict[key] ?? key)) as never
 
 const part = (text: string, team: Record<string, unknown>) => [{ id: "prt_1", type: "text", sessionID: "ses_1", messageID: "msg_1", text, metadata: { team } }] as Part[]
 
@@ -32,6 +37,25 @@ describe("the line of the Team", () => {
     const notice = teamNotice(part(`[DEV]\n${written}`, { kind: "report" }))!
     expect(notice.excerpt).toBe("Done The file is there, see the notes and notes.md. first_item stays second one third quoted const a = 1")
     expect(notice.text).toBe(written)
+  })
+
+  test("a stopped Team carries what it left half done, and nothing that is not a known worker", () => {
+    const team = { kind: "stopped", left: [{ who: "manager" }, { who: "dev", task: "Write the cart page" }, { who: "agent", agent: 2 }, { who: "somebody" }, "dev", { who: "dev", task: 3 }] }
+    expect(teamNotice(part("[TEAM] stopped", team))?.left).toEqual([
+      { who: "manager" },
+      { who: "dev", task: "Write the cart page" },
+      { who: "agent", agent: "2" },
+      { who: "dev" },
+    ])
+    expect(teamNotice(part("[TEAM] stopped", { kind: "stopped" }))?.left).toEqual([])
+    expect(teamNotice(part("[TEAM] stopped", { kind: "stopped", left: "dev" }))?.left).toEqual([])
+  })
+
+  test("the line says what was in progress, in the words of the app", () => {
+    const left = [{ who: "manager" as const }, { who: "dev" as const, task: "Write the cart page" }, { who: "agent" as const, agent: "2" }]
+    expect(stoppedText(left, filled(en as never))).toBe("Team stopped · unfinished: manager's answer; dev: Write the cart page; agent 2")
+    expect(stoppedText(left, filled(it as never))).toBe("Team fermato · a metà: risposta del manager; dev: Write the cart page; agente 2")
+    expect(stoppedText([], filled(en as never))).toBe("Team stopped")
   })
 
   test("a message with nothing after the label has no text to open", () => {

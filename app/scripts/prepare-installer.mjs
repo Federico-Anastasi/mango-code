@@ -67,7 +67,9 @@ const FILES = [
   "mango-documents/xlsx-edit.mjs",
   "mango-documents/chart-xlsx.mjs",
   "mango-documents/profile.mjs",
-  // Read by the plugins; the prompt and the roles' texts are built into the agent.
+  // Read by the plugins; the prompt and the Team's roles are built into the agent, but a companion of Claude Code is not a
+  // Team process, so its plugin reads the dev's role itself.
+  "harness/shared/team-dev.md",
   "harness/shared/team-manager.md",
   "harness/shared/web-images.md",
   "harness/shared/web-text.md",
@@ -215,6 +217,10 @@ copy(TUNE, "optimize/mango-tune.exe");
 const LAUNCH = path.join(TARGET, "release", "mango-launch.exe");
 if (!fs.existsSync(LAUNCH)) throw new Error(`${LAUNCH} missing: cargo build --release -p engine --bin mango-launch in app/`);
 copy(LAUNCH, "mango-launch.exe");
+// mango-mcp, the MCP server with which Claude Code opens companions (docs/INTEGRATION.md), sits beside it.
+const MCP = path.join(TARGET, "release", "mango-mcp.exe");
+if (!fs.existsSync(MCP)) throw new Error(`${MCP} missing: cargo build --release -p mango-mcp in app/`);
+copy(MCP, "mango-mcp.exe");
 
 // Git for Windows, whole, in `git/`: its Git Bash is the terminal of Mango Harness 2 and its git makes every project a
 // repository, also on a PC without Git. The official release, version and SHA-256 fixed here, kept in `cache/` between

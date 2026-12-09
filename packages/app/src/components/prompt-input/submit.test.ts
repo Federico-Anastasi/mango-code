@@ -43,6 +43,11 @@ let variant: string | undefined
 const pictureKept: unknown[] = []
 /** What was put in the box after it was emptied. */
 const promptSets: Prompt[] = []
+/** What was put in the box as a comment after it was emptied. */
+const contextAdded: unknown[] = []
+/** What the agent gives back when asked to take back the messages the model has not read. */
+let takenBack: unknown[] = []
+const removedLocally: { sessionID: string; messageID: string }[] = []
 /** What the conversation was said to be doing, in order. */
 const statuses: string[] = []
 /** The sentence the agent refuses a picture with; none when it takes it. */
@@ -100,7 +105,7 @@ const prompt = {
   reset: () => undefined,
   set: (value: Prompt) => void promptSets.push(value),
   context: {
-    add: () => undefined,
+    add: (item: unknown) => void contextAdded.push(item),
     remove: () => undefined,
     removeComment: () => undefined,
     updateComment: () => undefined,
@@ -148,6 +153,10 @@ const clientFor = (directory: string) => {
     session: {
       command: async () => ({ data: undefined }),
       abort: async () => ({ data: undefined }),
+      takeBack: async () => ({ data: takenBack.splice(0) }),
+      message: async () => {
+        throw new Error("not found")
+      },
     },
     worktree: {
       create: async () => ({ data: { directory: `${directory}/${worktreeName}` } }),
@@ -275,6 +284,9 @@ beforeAll(async () => {
     useServerSync: () => () => ({
       session: {
         remember: () => undefined,
+        apply: (event: { type: string; properties: { sessionID: string; messageID: string } }) => {
+          if (event.type === "message.removed") removedLocally.push(event.properties)
+        },
         set: (key: string, _id: string, value: { type?: string }) => {
           if (key === "session_status" && value.type) statuses.push(value.type)
         },
@@ -344,6 +356,9 @@ beforeEach(() => {
   worktreeName = "new"
   pictureKept.length = 0
   promptSets.length = 0
+  contextAdded.length = 0
+  takenBack = []
+  removedLocally.length = 0
   statuses.length = 0
   pictureRefusal = undefined
   pictureRoutes.length = 0
@@ -770,5 +785,102 @@ describe("prompt submit while the model is not ready", () => {
     await Bun.sleep(0)
     expect(sentPrompts).toEqual(["/repo/main"])
     expect(waited).toEqual([])
+  })
+})
+
+describe("Stop gives back the message as the user sent it", () => {
+  const input = () =>
+    createPromptSubmit({
+      prompt,
+      info: () => ({ id: "session-1" }),
+      imageAttachments: () => [],
+      commentCount: () => 0,
+      mode: () => "normal",
+      working: () => true,
+      editor: () => undefined,
+      queueScroll: () => undefined,
+      promptLength: (value) => value.reduce((sum, part) => sum + ("content" in part ? part.content.length : 0), 0),
+      addToHistory: () => undefined,
+      resetHistoryNavigation: () => undefined,
+      setMode: () => undefined,
+      setPopover: () => undefined,
+    })
+  const part = (id: string, rest: object) => ({ id, sessionID: "session-1", messageID: "msg_1", ...rest })
+
+  test("the text, the picture and the review comments of a message the model has not read come back, each once", async () => {
+    params = { id: "session-1" }
+    const metadata = {
+      opencodeComment: {
+        path: "src/a.ts",
+        selection: { startLine: 3, startChar: 0, endLine: 5, endChar: 0 },
+        comment: "rename this",
+        preview: "const a = 1",
+        origin: "review",
+      },
+    }
+    takenBack = [
+      {
+        info: { id: "msg_1" },
+        parts: [
+          part("p1", { type: "text", text: "fix it" }),
+          part("p2", { type: "text", synthetic: true, text: "The user made a comment", metadata }),
+          part("p3", { type: "file", mime: "text/plain", url: "file:///repo/main/src/a.ts?start=3&end=5", filename: "a.ts" }),
+          part("p4", { type: "file", mime: "image/png", url: "data:image/png;base64,AAA", filename: "shot.png" }),
+        ],
+      },
+    ]
+    await input().abort()
+    const next = promptSets.at(-1) ?? []
+    expect(next.map((item) => ("content" in item ? item.content : item.type))).toEqual(["ls", "\n\n", "fix it", "image"])
+    expect(next.at(-1)).toMatchObject({ type: "image", filename: "shot.png", mime: "image/png" })
+    expect(contextAdded).toEqual([
+      {
+        type: "file",
+        path: "src/a.ts",
+        selection: { startLine: 3, startChar: 0, endLine: 5, endChar: 0 },
+        comment: "rename this",
+        commentID: undefined,
+        commentOrigin: "review",
+        preview: "const a = 1",
+      },
+    ])
+  })
+
+  test("a message taken back leaves the conversation at once, not when the agent's event arrives", async () => {
+    params = { id: "session-1" }
+    takenBack = [{ info: { id: "msg_1" }, parts: [part("p1", { type: "text", text: "fix it" })] }]
+    await input().abort()
+    expect(removedLocally).toEqual([{ sessionID: "session-1", messageID: "msg_1" }])
+  })
+
+  test("a message that waited for the model comes back with its comments", async () => {
+    params = { id: "session-1" }
+    const comment = { key: "k1", type: "file" as const, path: "src/b.ts", comment: "check", commentOrigin: "file" as const }
+    const draft = (content: string) => ({
+      sessionID: "session-1",
+      sessionDirectory: "/repo/main",
+      prompt: [{ type: "text" as const, content, start: 0, end: content.length }],
+      context: [comment],
+      agent: "agent",
+      model: { providerID: "provider", modelID: "model" },
+    })
+    await createPromptSubmit({
+      prompt,
+      info: () => ({ id: "session-1" }),
+      imageAttachments: () => [],
+      commentCount: () => 0,
+      mode: () => "normal",
+      working: () => true,
+      editor: () => undefined,
+      queueScroll: () => undefined,
+      promptLength: (value) => value.reduce((sum, part) => sum + ("content" in part ? part.content.length : 0), 0),
+      addToHistory: () => undefined,
+      resetHistoryNavigation: () => undefined,
+      setMode: () => undefined,
+      setPopover: () => undefined,
+      takeWaiting: async () => [{ draft: draft("waited"), messageID: undefined }],
+    }).abort()
+    expect(promptSets.at(-1)?.map((item) => ("content" in item ? item.content : item.type))).toEqual(["ls", "\n\n", "waited"])
+    expect(contextAdded).toEqual([expect.objectContaining({ path: "src/b.ts", comment: "check", commentOrigin: "file" })])
   })
 })

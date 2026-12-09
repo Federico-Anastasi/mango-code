@@ -17,10 +17,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 /** The process that listens on the agent's port. */

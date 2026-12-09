@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { hasContent, readPartText } from "./message-part-text"
+import { contextTitleKeys, hasContent, readPartText } from "./message-part-text"
 
 describe("readPartText", () => {
   test("returns empty string when accum is undefined and part text is undefined", () => {
@@ -47,5 +47,14 @@ describe("hasContent", () => {
     expect(hasContent("```js\nlet x\n```")).toBe(true)
     expect(hasContent("```\n")).toBe(true)
     expect(hasContent("```\n```\nand then some text")).toBe(true)
+  })
+})
+
+describe("contextTitleKeys", () => {
+  test("a group of reads says it read, one read a file; anything with a search or a list says it searched", () => {
+    expect(contextTitleKeys({ read: 1, search: 0, list: 0 }).done).toBe("ui.sessionTurn.status.readFile")
+    expect(contextTitleKeys({ read: 3, search: 0, list: 0 }).active).toBe("ui.sessionTurn.status.readingFiles")
+    expect(contextTitleKeys({ read: 3, search: 1, list: 0 }).done).toBe("ui.sessionTurn.status.gatheredContext")
+    expect(contextTitleKeys({ read: 0, search: 0, list: 1 }).done).toBe("ui.sessionTurn.status.gatheredContext")
   })
 })

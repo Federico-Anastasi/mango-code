@@ -3,7 +3,6 @@ import { createEffect, createMemo, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import type { Todo } from "@opencode-ai/sdk/v2"
 import { useServerSync } from "@/context/global-sync"
-import { PromptInput } from "@/components/prompt-input"
 import { usePrompt } from "@/context/prompt"
 import {
   SessionComposerRegion,
@@ -26,9 +25,8 @@ This playground renders the real session composer region from app code.
 
 ### Includes
 - \`SessionTodoDock\` (real)
-- \`PromptInput\` (real)
 
-No visual reimplementation layer is used for the dock/input stack.`,
+The prompt box is a plain placeholder: only the dock above it is under test.`,
       },
     },
   },
@@ -55,22 +53,6 @@ const btn = (accent?: boolean) =>
     cursor: "pointer",
     "font-size": "13px",
   }) as const
-
-const controls = {
-  agents: { available: [], options: ["build"], current: "build", loading: false, visible: true, select: () => {} },
-  model: {
-    selection: {
-      current: () => ({ id: "claude-3-7-sonnet", name: "Claude 3.7 Sonnet", provider: { id: "anthropic" } }),
-      variant: { list: () => [], current: () => undefined, set: () => {} },
-    },
-    loading: false,
-  },
-  session: {
-    id: "story-session",
-    tabs: { active: () => undefined, all: () => [], open: () => {}, setActive: () => {} },
-    reviewPanel: { opened: () => false, open: () => {} },
-  },
-}
 
 const css = `
 [data-component="todo-stage"] {
@@ -292,7 +274,6 @@ export const Playground = {
                       ready: () => true,
                       centered: () => false,
                       todo: { collapsed, onToggle: () => setCollapsed(!collapsed()) },
-                      followup: () => undefined,
                       revert: () => undefined,
                       onResponseSubmit: pin,
                       openParent: () => {},
@@ -300,13 +281,7 @@ export const Playground = {
                       setDockRef: () => {},
                     })}
                     promptInput={
-                      <PromptInput
-                        controls={controls}
-                        submission={{ abort: () => {}, handleSubmit: (event) => event.preventDefault() }}
-                        ref={() => {}}
-                        newSessionWorktree=""
-                        onNewSessionWorktreeReset={() => {}}
-                      />
+                      <div class="w-full min-h-32 rounded-md border border-border-weak-base" />
                     }
                   />
                 </div>

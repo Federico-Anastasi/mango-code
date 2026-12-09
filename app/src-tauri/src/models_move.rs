@@ -100,6 +100,11 @@ impl Mover {
     /// The app is ending (the end of the app, an update being installed): no move begins from now on, and one under way is
     /// asked to stop. Says whether there is one to wait for (`wait_stopped`): only the first time, so that the end of the app
     /// asked again after the wait ran out does not wait again.
+    /// A move is under way or has not been seen to its end yet: nothing else that uses the models starts.
+    pub fn is_busy(&self) -> bool {
+        self.state.lock().unwrap().busy()
+    }
+
     pub fn ask_to_quit(&self) -> bool {
         let asked_before = self.quitting.swap(true, Ordering::SeqCst);
         let moving = matches!(*self.state.lock().unwrap(), MoveState::Moving { .. });
@@ -190,6 +195,7 @@ struct Turn {
 
 impl Turn {
     fn take(app: &AppHandle) -> Result<Turn> {
+        crate::measure::refuse_while_measuring(app)?;
         app.state::<AppState>().models_move.take()?;
         Ok(Turn { app: app.clone(), taken: true })
     }

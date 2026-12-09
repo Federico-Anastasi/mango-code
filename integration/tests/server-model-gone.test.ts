@@ -11,32 +11,13 @@ import os from "node:os";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
 import { windowPage, type Page } from "./cdp";
-import { FAKE_ENGINE_EXE, removeRoot, start, type Environment } from "./environment";
+import { b64, FAKE_ENGINE_EXE, freePort, photo, removeRoot, start, waitUntil, type Environment } from "./environment";
 
 setDefaultTimeout(300_000);
 
 const MODEL = "server-model";
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) {
-      const page = await p.evaluate("document.body.innerText.slice(-700)").catch(() => "");
-      throw new Error(`waited too long for: ${what}\n${page}`);
-    }
-    await Bun.sleep(300);
-  }
-}
-
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8"));
-const b64 = (t: string) => btoa(String.fromCharCode(...new TextEncoder().encode(t))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 
 let env: Environment;
 let p: Page;
@@ -62,14 +43,6 @@ async function startedAgain(before: number) {
   await waitUntil(() => p.evaluate(`!!window.__MANGO_DESKTOP__?.servers`), "the bridge on the new page", 60_000);
 }
 
-/** A picture of the window in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set. */
-async function shot(name: string) {
-  const folder = process.env.MANGO_TEST_SCREENSHOTS;
-  if (!folder) return;
-  fs.mkdirSync(folder, { recursive: true });
-  const taken = await p.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(folder, `${name}.png`), Buffer.from(taken.result.data, "base64"));
-}
 const centre = (find: string) =>
   p.evaluate(`(() => { const el = ${find}; if (!el) return null; el.scrollIntoView({ block: "center" }); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`) as Promise<{ x: number; y: number } | null>;
 async function click(selector: string, what: string) {
@@ -94,13 +67,12 @@ beforeAll(async () => {
   p = await windowPage(env.cdp!, env.agent, 120_000);
 }, 200_000);
 
-afterAll(async () => {
+afterAll(() => {
   p?.close();
   env?.close();
   if (server?.pid) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"]);
-  await Bun.sleep(1500);
-  if (env) removeRoot(env.root);
-  fs.rmSync(serverDir, { recursive: true, force: true });
+  // the server that was stopped may hold its folder for a moment
+  removeRoot(serverDir);
 }, 60_000);
 
 test("the server of the conversation's model taken off: the box names the local model, a line says so, and the next message is answered by it", async () => {
@@ -122,7 +94,7 @@ test("the server of the conversation's model taken off: the box names the local 
   await waitUntil(() => p.evaluate(`!!document.querySelector('[data-action="prompt-model"]')`), "the box again");
   await waitUntil(async () => (await body()).includes(`${MODEL} non è più disponibile`), "one line that says the model of the server is gone and which one takes its place");
   expect(await modelName()).not.toContain(MODEL);
-  await shot("08-server-model-gone");
+  await photo(p, "08-server-model-gone");
 
   const chats = engineChats().length;
   await click('[data-component="prompt-input"]', "the box");

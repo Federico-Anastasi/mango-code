@@ -7,6 +7,7 @@ function bridge(overrides: Partial<MangoDesktop> = {}) {
     pickDirectories: async () => ["C:\\Users\\a\\one", "C:\\Users\\a\\two"],
     projectsFolder: async () => "C:\\Users\\a\\Documents\\Mango Code",
     createProject: async (name, parent = "C:\\Users\\a\\Documents\\Mango Code") => `${parent}\\${name}`,
+    pickFiles: async () => null,
     readClipboardImage: async () => null,
     openExternal: async (url) => {
       opened.push(url)
@@ -32,6 +33,22 @@ describe("mangoPlatform", () => {
     expect(await platform.pickNativeDirectories!({})).toBe("C:\\Users\\a\\one")
     const cancelled = mangoPlatform(bridge({ pickDirectories: async () => null }).value)
     expect(await cancelled.pickNativeDirectories!({ multiple: true })).toBeNull()
+  })
+
+  test("files for a message: the bridge's framed body becomes File objects with their names and bytes, null if cancelled", async () => {
+    const header = new TextEncoder().encode(JSON.stringify([{ name: "a.txt", size: 5 }, { name: "b.bin", size: 3 }]))
+    const body = new Uint8Array(4 + header.length + 8)
+    new DataView(body.buffer).setUint32(0, header.length)
+    body.set(header, 4)
+    body.set([...new TextEncoder().encode("hello"), 1, 2, 3], 4 + header.length)
+    const asked: unknown[] = []
+    const platform = mangoPlatform(bridge({ pickFiles: async (opts) => (asked.push(opts), body.buffer) }).value)
+    const files = await platform.pickNativeFiles!({ title: "Choose files", extensions: ["txt", "pdf"] })
+    expect(asked).toEqual([{ title: "Choose files", extensions: ["txt", "pdf"] }])
+    expect(files?.map((file) => [file.name, file.size])).toEqual([["a.txt", 5], ["b.bin", 3]])
+    expect(await files![0]!.text()).toBe("hello")
+    expect([...new Uint8Array(await files![1]!.arrayBuffer())]).toEqual([1, 2, 3])
+    expect(await mangoPlatform(bridge().value).pickNativeFiles!({ title: "x", extensions: [] })).toBeNull()
   })
 
   test("new project: in the default folder or in the chosen one", async () => {

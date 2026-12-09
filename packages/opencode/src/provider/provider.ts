@@ -831,14 +831,15 @@ const layer = Layer.effect(
           options["includeUsage"] = true
         }
 
-        // mango-code: the local engine sends its timings with every token (see engine-timings.ts); the pictures of a tool
+        // mango-code: the local engine sends its timings with every token and how far it is in reading the context (see
+        // engine-timings.ts); the pictures of a tool
         // result go inside its message, for any OpenAI-compatible server.
         if (model.api.npm.includes("@ai-sdk/openai-compatible")) {
           const local = model.providerID === "mango"
           if (local) options["metadataExtractor"] = engineTimingsExtractor(model.providerID)
           options["transformRequestBody"] = (body: Record<string, unknown>) => ({
             ...withToolPictures(body),
-            ...(local ? { timings_per_token: true } : {}),
+            ...(local ? { timings_per_token: true, return_progress: true } : {}),
           })
         }
 

@@ -57,7 +57,7 @@ struct Verified {
     modified_ms: u128,
 }
 
-/// Downloads the files of model `model` that `engine` needs (the engine folder: `llamacpp`, `prism`, `toq`) into
+/// Downloads the files of model `model` that `engine` needs (the engine folder: `llamacpp`, `prism`, `prism2`, `toq`) into
 /// `paths.models` with the catalog's paths. A file already present and right (same size and hash) isn't downloaded
 /// again; a different one is replaced. `progress(downloaded, total)` counts the bytes of the files still to
 /// download. When `stop` becomes true the download ends with `Stopped` and what has arrived stays, to be resumed by the
@@ -131,12 +131,16 @@ fn owned(paths: &Paths, f: &ModelFile) -> Option<PathBuf> {
 
 /// The folders of `file` inside the models folder that are left empty, from the deepest up; the models folder stays,
 /// and nothing outside it is touched. `remove_dir` takes only an empty folder: the first that still has something in it
-/// ends the walk. One that is empty and still cannot go (open in File Explorer) ends it too, with a line in
-/// `startup.log`: the files are gone already, the removal is not a failure for that.
+/// ends the walk, and so does a link (a junction would go even when what it points to is not empty). One that is empty
+/// and still cannot go (open in File Explorer) ends it too, with a line in `startup.log`: the files are gone already, the
+/// removal is not a failure for that.
 fn remove_empty_folders(paths: &Paths, file: &Path) {
     let Ok(inner) = file.strip_prefix(&paths.models) else { return };
     for folder in inner.ancestors().skip(1).filter(|f| !f.as_os_str().is_empty()) {
         let folder = paths.models.join(folder);
+        if fs::symlink_metadata(&folder).map_or(true, |m| crate::models_dir::is_link(&m)) {
+            return;
+        }
         match fs::remove_dir(&folder) {
             Ok(()) => {}
             Err(e) if matches!(e.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound) => return,
@@ -235,6 +239,17 @@ fn install_from(paths: &Paths, base: &str, model: &str, engine: &str, stop: &Ato
             before += remote.size;
         } else {
             to_do.push((dest, remote));
+        }
+    }
+
+    // The start of each GGUF is asked for before any of them is downloaded: a file the engine can't load is not worth its bytes.
+    if let Some(known) = super::engine::architectures(paths, engine) {
+        for (dest, remote) in &to_do {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(super::Stopped.into());
+            }
+            let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            super::architecture::check(paths, &name, &remote.url, engine, &known)?;
         }
     }
 
@@ -585,6 +600,44 @@ mod tests {
         assert!(paths.models.join("a/notes.txt").is_file(), "a folder with something else in it stays");
     }
 
+    /// A folder of the models folder that is a junction (the user keeps that model on another disk) is not a folder the
+    /// removal left empty: whatever it points to, and whether or not that is empty now, the link stays and so does every
+    /// other file behind it.
+    #[test]
+    fn a_junction_in_the_models_folder_is_never_removed_with_the_model() {
+        use std::os::windows::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let hash = "0".repeat(64);
+        let catalog = format!(
+            r#"{{ "models": {{
+                "a": {{ "files": [ {{ "path": "A-GGUF/a.gguf", "size": 1, "sha256": "{hash}" }} ] }},
+                "b": {{ "files": [ {{ "path": "B-GGUF/b.gguf", "size": 1, "sha256": "{hash}" }} ] }}
+            }} }}"#
+        );
+        let paths = dist_with(tmp.path(), &catalog);
+        fs::create_dir_all(&paths.models).unwrap();
+        let link = |name: &str, files: &[&str]| {
+            let behind = tmp.path().join("behind").join(name);
+            fs::create_dir_all(&behind).unwrap();
+            files.iter().for_each(|f| fs::write(behind.join(f), b"x").unwrap());
+            let made = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(paths.models.join(name)).arg(&behind).creation_flags(crate::CREATE_NO_WINDOW).output().unwrap();
+            assert!(made.status.success());
+            behind
+        };
+        let with_more = link("A-GGUF", &["a.gguf", "other.gguf"]);
+        let alone = link("B-GGUF", &["b.gguf"]);
+
+        remove_model(&paths, "a", "llamacpp", &[]).unwrap();
+        remove_model(&paths, "b", "llamacpp", &[]).unwrap();
+
+        for (name, behind) in [("A-GGUF", &with_more), ("B-GGUF", &alone)] {
+            assert!(fs::symlink_metadata(paths.models.join(name)).is_ok_and(|m| crate::models_dir::is_link(&m)), "the junction {name} is still there");
+            assert!(behind.is_dir(), "{name}: what it points to is still there");
+        }
+        assert!(with_more.join("other.gguf").is_file(), "the other file behind the junction is untouched");
+        assert!(!with_more.join("a.gguf").exists() && !alone.join("b.gguf").exists(), "the model's own files went");
+    }
+
     /// A model of the user's that names with its absolute path (other separators, other case) a file of a catalog model
     /// inside the models folder: removing the catalog model leaves the file, which the other one reads.
     #[test]
@@ -906,5 +959,118 @@ mod tests {
         let err = format!("{:#}", install_from(&paths, &s.url, "m", "llamacpp", &AtomicBool::new(false), &mut |_, _| {}).unwrap_err());
         assert!(err.contains("404"), "{err}");
         assert!(!paths.models.join("m-GGUF/m.gguf").exists());
+    }
+
+    /// The start of a GGUF of architecture `arch` (its first key), `size` bytes in all.
+    fn gguf_of(arch: &str, size: usize) -> Vec<u8> {
+        let mut w = b"GGUF".to_vec();
+        w.extend(3u32.to_le_bytes());
+        w.extend(0u64.to_le_bytes());
+        w.extend(1u64.to_le_bytes());
+        w.extend(20u64.to_le_bytes());
+        w.extend(b"general.architecture");
+        w.extend(8u32.to_le_bytes());
+        w.extend((arch.len() as u64).to_le_bytes());
+        w.extend(arch.as_bytes());
+        w.resize(size, 7);
+        w
+    }
+
+    /// The engines of the distribution: `llamacpp` knows two architectures, `plain` lists none.
+    fn with_engines(paths: &Paths) {
+        let engines = r#"{
+            "llamacpp": { "version": "b1", "architectures": { "from": "test", "names": ["llama", "qwen35"] }, "build": {} },
+            "plain": { "version": "1", "build": {} }
+        }"#;
+        fs::write(paths.dist.join("mango-engines.json"), engines).unwrap();
+    }
+
+    fn only_ranges_from_the_start(s: &FakeServer) -> bool {
+        s.requests().iter().all(|r| r.range.as_deref().is_some_and(|r| r.starts_with("bytes=0-")))
+    }
+
+    /// A GGUF of an architecture the engine does not load is not downloaded: the start of the file is asked for, the
+    /// architecture is compared with the engine's list, and the sentence names both.
+    #[test]
+    fn a_file_of_an_architecture_the_engine_does_not_load_is_not_downloaded() {
+        let (g, mm) = (gguf_of("newarch", 300_000), gguf_of("clip", 100_000));
+        let s = server(&g, &mm);
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = dist(tmp.path(), &g, &mm);
+        with_engines(&paths);
+
+        let err = install_from(&paths, &s.url, "m", "llamacpp", &AtomicBool::new(false), &mut |_, _| {}).unwrap_err();
+
+        let unknown = err.downcast_ref::<super::super::UnknownArchitecture>().unwrap_or_else(|| panic!("{err:#}"));
+        assert_eq!((unknown.file.as_str(), unknown.architecture.as_str(), unknown.engine.as_str()), ("m.gguf", "newarch", "llamacpp"));
+        let text = err.to_string();
+        assert!(text.contains("newarch") && text.contains("llamacpp") && text.contains("m.gguf"), "{text}");
+        assert_eq!(s.requests().len(), 1, "only the start of the first file was asked for");
+        assert!(only_ranges_from_the_start(&s));
+        assert!(!paths.models.join("m-GGUF").exists() || fs::read_dir(paths.models.join("m-GGUF")).unwrap().next().is_none());
+    }
+
+    /// A known architecture downloads, and so does the image encoder (`clip`), which the engine does not read as a model.
+    #[test]
+    fn a_file_of_an_architecture_the_engine_loads_downloads_and_the_encoder_too() {
+        let (g, mm) = (gguf_of("qwen35", 300_000), gguf_of("clip", 100_000));
+        let s = server(&g, &mm);
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = dist(tmp.path(), &g, &mm);
+        with_engines(&paths);
+
+        install_from(&paths, &s.url, "m", "llamacpp", &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+
+        assert_eq!(fs::read(paths.models.join("m-GGUF/m.gguf")).unwrap(), g);
+        assert_eq!(fs::read(paths.models.join("other-GGUF/mm.gguf")).unwrap(), mm);
+        assert_eq!(s.requests().len(), 4, "the start of each file, then each file");
+
+        // whole and verified: nothing is asked again
+        install_from(&paths, &s.url, "m", "llamacpp", &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        assert_eq!(s.requests().len(), 4);
+    }
+
+    /// An engine without a list (the one for images), a file that is not a GGUF, and a server that cannot give the start
+    /// of the file: the download goes on as it did, and the last one says so in the log.
+    #[test]
+    fn a_download_stopped_before_its_check_asks_nothing_of_the_server() {
+        let (g, mm) = (gguf_of("llama", 300_000), gguf_of("clip", 100_000));
+        let s = server(&g, &mm);
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = dist(tmp.path(), &g, &mm);
+        with_engines(&paths);
+        let err = install_from(&paths, &s.url, "m", "llamacpp", &AtomicBool::new(true), &mut |_, _| {}).unwrap_err();
+        assert!(err.downcast_ref::<super::super::Stopped>().is_some(), "{err:#}");
+        assert!(s.requests().is_empty(), "{:?}", s.requests());
+    }
+
+    #[test]
+    fn what_the_check_cannot_decide_does_not_stop_the_download() {
+        let (g, mm) = (gguf_of("newarch", 300_000), data(100_000, 5));
+        let s = server(&g, &mm);
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = dist(tmp.path(), &g, &mm);
+        with_engines(&paths);
+        install_from(&paths, &s.url, "m", "plain", &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        assert_eq!(s.requests().len(), 2, "no list, nothing asked before the download");
+
+        let (g, mm) = (data(300_000, 1), data(100_000, 5));
+        let s = server(&g, &mm);
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = dist(tmp.path(), &g, &mm);
+        with_engines(&paths);
+        install_from(&paths, &s.url, "m", "llamacpp", &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(paths.models.join("m-GGUF/m.gguf")).unwrap(), g, "not a GGUF: nothing to compare");
+
+        let (g, mm) = (gguf_of("newarch", 300_000), gguf_of("clip", 100_000));
+        let s = server(&g, &mm);
+        s.set("/acme/m-GGUF/resolve/rev1/m.gguf", Route { range_refusal: Some(500), ..Route::file(g.clone()) });
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = dist(tmp.path(), &g, &mm);
+        with_engines(&paths);
+        install_from(&paths, &s.url, "m", "llamacpp", &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(paths.models.join("m-GGUF/m.gguf")).unwrap(), g);
+        let log = fs::read_to_string(paths.logs().join("startup.log")).unwrap();
+        assert!(log.contains("m.gguf") && log.contains("architecture"), "{log}");
     }
 }

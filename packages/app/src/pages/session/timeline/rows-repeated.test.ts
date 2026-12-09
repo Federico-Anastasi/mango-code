@@ -19,7 +19,6 @@ const keys = (input: { messages: AssistantMessage[]; parts: Part[]; status?: "id
     0,
     input.status ?? "idle",
     true,
-    true,
   ).map(TimelineRow.key)
 
 describe("an answer cut because it kept writing the same text", () => {

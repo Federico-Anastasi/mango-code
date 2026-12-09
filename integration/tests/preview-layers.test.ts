@@ -6,71 +6,51 @@
 //    back with no empty space between;
 //  - a dialog covers it with its dimmed backdrop: the picture is under the backdrop;
 //  - a capture that fails leaves the empty area and says so in the log.
-// Fake engine, no GPU. Own ports (47780-47782). With `MC_PHOTOS=<folder>` it saves a photo of the window there.
+// Fake engine, no GPU. With `MANGO_TEST_SCREENSHOTS=<folder>` it saves a photo of the window there.
 // `off-screen bun test --cwd integration tests/preview-layers.test.ts`, after `cargo build -p mango-code -p engine` in app/.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
-import { start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { b64, type Environment, mouseClick, photo, start, waitFor, waitUntil } from "./environment";
+import { windowPage, type Page } from "./cdp";
 import { resizeWindow } from "./window";
 
-const [AGENT, ENGINE, DEBUG] = [47780, 47781, 47782];
 
 let env: Environment;
 let mc: MangoCode;
 let p: Page;
 let id = "";
 
-const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 // A page that is all colors, so that a picture of it cannot be taken for an empty one.
 const PAGE = `<!doctype html><title>Layers</title><body style="margin:0;height:100vh;background:linear-gradient(135deg,#e8590c,#1c7ed6 50%,#2f9e44)"><h1 style="color:white">PANEL PAGE</h1>`;
 
 beforeAll(async () => {
   env = await start([{ text: "ok" }], {
-    window: true,
-    env: { MANGO_AGENT_PORT: String(AGENT), MANGO_ENGINE_PORT: String(ENGINE), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG}` },
+    window: true
   });
   mc = new MangoCode((await find(env.data))!);
-  p = await page(DEBUG, (t) => t.url.startsWith(env.agent));
+  p = await windowPage(env.cdp!, env.agent);
   id = await mc.createSession(env.project, { title: "livelli" });
   for await (const _ of mc.turn(id, env.project, "Hello", { model: "fake" }));
   const file = path.join(env.project, "layers.html");
   fs.writeFileSync(file, PAGE);
   await p.send("Page.navigate", { url: `${env.agent}/${b64(env.project)}/session/${id}` });
-  await waitFor(`document.querySelector('[data-action="titlebar-model"]')?.innerText.includes("Fake model")`, 60_000);
+  await waitFor(p, `document.querySelector('[data-action="titlebar-model"]')?.innerText.includes("Fake model")`, 60_000);
   await resizeWindow(env.app.pid!, p, 900, 760);
   // the agent opens a page with the panel closed: the interface opens the panel
   await p.evaluate(`window.__MANGO_DESKTOP__.preview.go(${JSON.stringify("file:///" + file.replace(/\\/g, "/"))}).then(() => "ok")`);
-  await waitFor(`document.querySelector('aside[aria-label="Anteprima"]') !== null`);
-  await waitFor(`window.__MANGO_DESKTOP__.preview.state().then((s) => s.visible && s.title === "Layers")`);
+  await waitFor(p, `document.querySelector('aside[aria-label="Anteprima"]') !== null`);
+  await waitFor(p, `window.__MANGO_DESKTOP__.preview.state().then((s) => s.visible && s.title === "Layers")`);
 }, 200_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
 }, 30_000);
 
-async function waitFor(condition: string, ms = 20_000) {
-  for (let t = 0; t < ms; t += 250) {
-    if (await p.evaluate(condition).catch(() => false)) return;
-    await Bun.sleep(250);
-  }
-  throw new Error(`did not happen: ${condition}`);
-}
-
 /** A real mouse click: the menus do not open on the DOM's `click()`. */
-async function mouseClick(selector: string, text?: string) {
-  const find = text
-    ? `[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.textContent.includes(${JSON.stringify(text)}))`
-    : `[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.getBoundingClientRect().width > 0)`;
-  const box = await p.evaluate(`(() => { const r = (${find}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await p.send("Input.dispatchMouseEvent", { type, x: box.x, y: box.y, button: "left", clickCount: 1 });
-}
-
 async function escape() {
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await p.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
@@ -84,41 +64,34 @@ const menuBox = () =>
 type Box = { left: number; top: number; right: number; bottom: number };
 const crosses = (a: Box, b: Box) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 
-async function photo(name: string) {
-  if (!process.env.MC_PHOTOS) return;
-  fs.mkdirSync(process.env.MC_PHOTOS, { recursive: true });
-  const shot = await p.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(process.env.MC_PHOTOS, `${name}.png`), Buffer.from(shot.result.data, "base64"));
-}
-
 /** Waits for the picture to be in the placeholder and the native panel to be out of the way. */
 async function stepsAside() {
-  await waitFor(`${still} !== null`);
-  await waitFor(`window.__MANGO_DESKTOP__.preview.state().then((s) => !s.visible)`);
+  await waitFor(p, `${still} !== null`);
+  await waitFor(p, `window.__MANGO_DESKTOP__.preview.state().then((s) => !s.visible)`);
 }
 
 /** Closes what is open and waits for the live page: no picture left and the native panel shown. */
 async function backLive() {
-  await waitFor(`${still} === null`);
-  await waitFor(`window.__MANGO_DESKTOP__.preview.state().then((s) => s.visible)`);
+  await waitFor(p, `${still} === null`);
+  await waitFor(p, `window.__MANGO_DESKTOP__.preview.state().then((s) => s.visible)`);
 }
 
 test("a menu that does not touch the panel leaves it live", async () => {
-  await mouseClick('[aria-label="Altre opzioni"]');
-  await waitFor(`document.querySelector('[role="menu"]') !== null`);
+  await mouseClick(p, '[aria-label="Altre opzioni"]');
+  await waitFor(p, `document.querySelector('[role="menu"]') !== null`);
   expect(crosses(await menuBox(), await panelBox()), "the menu must not reach the panel for this test").toBe(false);
   await Bun.sleep(1500);
   expect((await state()).visible).toBe(true);
   expect(await p.evaluate(`${still} === null`)).toBe(true);
-  await photo("menu-beside-the-panel");
+  await photo(p, "menu-beside-the-panel");
   await escape();
-  await waitFor(`!document.querySelector('[role="menu"]')`);
+  await waitFor(p, `!document.querySelector('[role="menu"]')`);
   expect((await state()).visible).toBe(true);
 }, 60_000);
 
 test("a menu over the panel puts a picture of the page in its place, and the live page comes back with no gap", async () => {
-  await mouseClick('[data-action="titlebar-model"]');
-  await waitFor(`document.querySelector('[role="menu"]') !== null`);
+  await mouseClick(p, '[data-action="titlebar-model"]');
+  await waitFor(p, `document.querySelector('[role="menu"]') !== null`);
   expect(crosses(await menuBox(), await panelBox()), "the menu must reach the panel for this test").toBe(true);
   await stepsAside();
   // a PNG of the panel's size, with the page's colors in it
@@ -141,7 +114,7 @@ test("a menu over the panel puts a picture of the page in its place, and the liv
   expect(Math.abs(picture.w - (box.right - box.left) * box.dpr)).toBeLessThanOrEqual(2);
   expect(Math.abs(picture.h - (box.bottom - box.top) * box.dpr)).toBeLessThanOrEqual(2);
   expect(picture.colors).toBeGreaterThan(8);
-  await photo("menu-over-the-panel");
+  await photo(p, "menu-over-the-panel");
 
   // closing: at no moment is the native panel hidden with no picture in its place
   await escape();
@@ -157,10 +130,10 @@ test("a menu over the panel puts a picture of the page in its place, and the liv
 }, 90_000);
 
 test("a dialog covers the panel with its dimmed backdrop, and the picture is under it", async () => {
-  await mouseClick('[aria-label="Altre opzioni"]');
-  await waitFor(`document.querySelector('[role="menu"]') !== null`);
-  await mouseClick('[role="menuitem"]', "Elimina");
-  await waitFor(`document.querySelector('[data-component="dialog-overlay"]') !== null`);
+  await mouseClick(p, '[aria-label="Altre opzioni"]');
+  await waitFor(p, `document.querySelector('[role="menu"]') !== null`);
+  await mouseClick(p, '[role="menuitem"]', "Elimina");
+  await waitFor(p, `document.querySelector('[data-component="dialog-overlay"]') !== null`);
   await stepsAside();
   // the backdrop is above the picture, at a point the dialog itself does not cover: it dims it with the rest of the page
   const above: boolean = await p.evaluate(`(() => {
@@ -169,9 +142,9 @@ test("a dialog covers the panel with its dimmed backdrop, and the picture is und
     return top?.matches('[data-component="dialog-overlay"]') ?? false;
   })()`);
   expect(above).toBe(true);
-  await photo("dialog-over-the-panel");
+  await photo(p, "dialog-over-the-panel");
   await escape();
-  await waitFor(`document.querySelector('[data-component="dialog-overlay"]') === null`);
+  await waitFor(p, `document.querySelector('[data-component="dialog-overlay"]') === null`);
   await backLive();
 }, 90_000);
 
@@ -189,13 +162,13 @@ test("a capture that fails leaves the empty area and says so in the log", async 
     }).catch(() => {});
   });
   try {
-    await mouseClick('[data-action="titlebar-model"]');
-    await waitFor(`document.querySelector('[role="menu"]') !== null`);
-    await waitFor(`window.__MANGO_DESKTOP__.preview.state().then((s) => !s.visible)`);
+    await mouseClick(p, '[data-action="titlebar-model"]');
+    await waitFor(p, `document.querySelector('[role="menu"]') !== null`);
+    await waitFor(p, `window.__MANGO_DESKTOP__.preview.state().then((s) => !s.visible)`);
     expect(refused).toBeGreaterThan(0);
     expect(await p.evaluate(`${still} === null`)).toBe(true);
     const log = path.join(env.data, "logs", "ui.log");
-    for (let t = 0; t < 10_000 && !(fs.existsSync(log) && fs.readFileSync(log, "utf8").includes("preview: no picture of the page")); t += 250) await Bun.sleep(250);
+    await waitUntil(() => fs.existsSync(log) && fs.readFileSync(log, "utf8").includes("preview: no picture of the page"), "the log line of the missing picture", 10_000);
     expect(fs.readFileSync(log, "utf8")).toContain("preview: no picture of the page");
     // it does not try again and again while the menu stays open
     const lines = fs.readFileSync(log, "utf8").split("\n").filter((l) => l.includes("preview: no picture of the page")).length;

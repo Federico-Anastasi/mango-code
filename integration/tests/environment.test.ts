@@ -5,9 +5,10 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { installedChrome, removeRoot, start } from "./environment";
+import { FAKE_COMPUTER, freePort, installedChrome, removeRoot, start, waitUntil } from "./environment";
 
 let scratch: string;
 /** What the environments left in the temporary folder (the app and its engine have temporary files of their own). */
@@ -33,24 +34,7 @@ test("a start that fails leaves no folder behind", async () => {
     }),
   ).rejects.toThrow("the script cannot be made");
   expect(leftovers()).toEqual([]);
-});
-
-test("closing the environment removes its folder", async () => {
-  const env = await start([{ text: "Done." }]);
-  env.close();
-  expect(fs.existsSync(env.root)).toBe(false);
-  expect(leftovers()).toEqual([]);
-}, 240_000);
-
-test("closing the environment removes the keys the app saved for it in the Credential Manager", async () => {
-  const env = await start([{ text: "Done." }]);
-  const target = `MANGO_SERVER_KEY_SERVER_1.MangoCode-test-${createHash("sha256").update(env.data).digest("hex").slice(0, 12)}`;
-  const listed = () => (spawnSync("cmdkey", ["/list"], { encoding: "utf8" }).stdout ?? "").includes(`target=${target}`);
-  spawnSync("cmdkey", [`/generic:${target}`, "/user:MANGO_SERVER_KEY_SERVER_1", "/pass:invented-key"], { windowsHide: true });
-  expect(listed()).toBe(true);
-  env.close();
-  expect(listed()).toBe(false);
-}, 240_000);
+}, 60_000);
 
 test("a folder that a process holds open fails the removal with what it could not remove, and goes once the process lets go", async () => {
   const folder = fs.mkdtempSync(path.join(scratch, "it's held-"));
@@ -85,8 +69,12 @@ test("a folder that a process holds open fails the removal with what it could no
   }
 }, 60_000);
 
-test("closing the environment also stops the apps launched in it by hand", async () => {
+test("closing the environment stops the apps launched in it by hand and removes the keys the app saved for it in the Credential Manager", async () => {
   const env = await start([{ text: "Done." }]);
+  const target = `MANGO_SERVER_KEY_SERVER_1.MangoCode-test-${createHash("sha256").update(env.data).digest("hex").slice(0, 12)}`;
+  const listed = () => (spawnSync("cmdkey", ["/list"], { encoding: "utf8" }).stdout ?? "").includes(`target=${target}`);
+  spawnSync("cmdkey", [`/generic:${target}`, "/user:MANGO_SERVER_KEY_SERVER_1", "/pass:invented-key"], { windowsHide: true });
+  expect(listed()).toBe(true);
   // A start while the app runs hands over to it and exits on its own: the one that stays is the start of an app that is not running.
   const first = env.app;
   const stopped = new Promise((resolve) => first.once("exit", resolve));
@@ -99,6 +87,7 @@ test("closing the environment also stops the apps launched in it by hand", async
   const closed = new Promise<void>((resolve) => second.once("exit", () => resolve()));
   env.close();
   await Promise.race([closed, Bun.sleep(10_000).then(() => Promise.reject(new Error("the app launched by hand was still running 10 s after the environment closed")))]);
+  expect(listed()).toBe(false);
   expect(leftovers()).toEqual([]);
 }, 240_000);
 
@@ -115,4 +104,39 @@ test("Chrome is found in whichever of its places Windows installed it, and missi
   } finally {
     Object.assign(process.env, before);
   }
+});
+
+test("a test with the window refuses to open it on the screen: it needs off-screen, unless it says it is on the screen", async () => {
+  const before = process.env.MANGO_OFF_SCREEN;
+  delete process.env.MANGO_OFF_SCREEN;
+  try {
+    await expect(start([{ text: "Done." }], { window: true })).rejects.toThrow("off-screen");
+    expect(leftovers()).toEqual([]);
+  } finally {
+    if (before !== undefined) process.env.MANGO_OFF_SCREEN = before;
+  }
+});
+
+test("the app runs on a made-up computer, the test holds the model's loading for as long as it needs, and closing the environment removes the folder", async () => {
+  const env = await start([{ text: "Done." }], { loadHeld: true });
+  try {
+    const computer = await (await fetch(`${env.engine}/control/computer`)).json();
+    expect(computer.gpus.map((g: { name: string }) => g.name)).toEqual(FAKE_COMPUTER.gpus.map((g) => g.name));
+    expect(computer.cpu).toBe(FAKE_COMPUTER.cpu.name);
+    const phase = async () => ((await (await fetch(`${env.engine}/engine`)).json()) as { phase: string }).phase;
+    await waitUntil(async () => (await phase()) === "starting", "the model loading");
+    env.loading.release();
+    await waitUntil(async () => (await phase()) === "running", "the model loaded once released");
+  } finally {
+    env.close();
+  }
+  expect(fs.existsSync(env.root)).toBe(false);
+  expect(leftovers()).toEqual([]);
+}, 240_000);
+
+test("a free port can be listened on", async () => {
+  const port = await freePort();
+  const server = net.createServer();
+  await new Promise<void>((ok, fail) => server.once("error", fail).listen(port, "127.0.0.1", ok));
+  server.close();
 });

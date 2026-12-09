@@ -21,31 +21,6 @@ const isRootVisibleSession = (session: Session, directory: string) =>
 export const roots = (store: SessionStore) =>
   (store.session ?? []).filter((session) => isRootVisibleSession(session, store.path.directory))
 
-export const sortedRootSessions = (store: SessionStore, _now: number) => roots(store).sort(compareSessionTime)
-
-export const latestRootSession = (stores: SessionStore[], _now: number) =>
-  stores.flatMap(roots).sort(compareSessionTime)[0]
-
-export function hasProjectPermissions<T>(
-  request: Record<string, T[] | undefined> | undefined,
-  include: (item: T) => boolean = () => true,
-) {
-  return Object.values(request ?? {}).some((list) => list?.some(include))
-}
-
-export const childSessionOnPath = (sessions: Session[] | undefined, rootID: string, activeID?: string) => {
-  if (!activeID || activeID === rootID) return
-  const map = new Map((sessions ?? []).map((session) => [session.id, session]))
-  let id = activeID
-
-  while (id) {
-    const session = map.get(id)
-    if (!session?.parentID) return
-    if (session.parentID === rootID) return session
-    id = session.parentID
-  }
-}
-
 export const displayName = (project: { name?: string; worktree: string }) =>
   project.name || getFilename(project.worktree) || project.worktree
 
@@ -89,18 +64,21 @@ export function getProjectAvatarSource(_id?: string, icon?: { color?: string; ur
   return icon?.override || undefined
 }
 
+/**
+ * The project a conversation is shown under. Its own folder first: projects whose folders lie in one git repository share
+ * an identity, which would give every one of them the conversations of the first. Then the identity (a conversation in a
+ * workspace of the project), then the workspace's folder.
+ */
 export function projectForSession<T extends { id?: string; worktree: string; sandboxes?: string[] }>(
   session: Session,
   projects: T[],
   byID: Map<string, T> = new Map(projects.flatMap((project) => (project.id ? [[project.id, project] as const] : []))),
 ) {
-  const direct = byID.get(session.projectID)
-  if (direct) return direct
   const directory = folderKey(session.directory)
-  return projects.find(
-    (project) =>
-      folderKey(project.worktree) === directory ||
-      project.sandboxes?.some((sandbox) => folderKey(sandbox) === directory),
+  return (
+    projects.find((project) => folderKey(project.worktree) === directory) ??
+    byID.get(session.projectID) ??
+    projects.find((project) => project.sandboxes?.some((sandbox) => folderKey(sandbox) === directory))
   )
 }
 
@@ -113,27 +91,3 @@ export const errorMessage = (err: unknown, fallback: string) => {
   return fallback
 }
 
-export const effectiveWorkspaceOrder = (local: string, dirs: string[], persisted?: string[]) => {
-  const root = folderKey(local)
-  const live = new Map<string, string>()
-
-  for (const dir of dirs) {
-    const key = folderKey(dir)
-    if (key === root) continue
-    if (!live.has(key)) live.set(key, dir)
-  }
-
-  if (!persisted?.length) return [local, ...live.values()]
-
-  const result = [local]
-  for (const dir of persisted) {
-    const key = folderKey(dir)
-    if (key === root) continue
-    const match = live.get(key)
-    if (!match) continue
-    result.push(match)
-    live.delete(key)
-  }
-
-  return [...result, ...live.values()]
-}

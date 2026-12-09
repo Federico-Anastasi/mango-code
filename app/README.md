@@ -32,10 +32,11 @@ the download and the service with a pretence of the same duration (tests and pic
 | where | what |
 |---|---|
 | `src-tauri/` | window, startup (`lib.rs`), process supervisor, native bridge for the web UI (`bridge.rs`), Preview panel (`preview.rs`), the folders served to it as sites (`sites.rs`), "Also in my Chrome" (`chrome.rs`), dictation (`dictation.rs`), the control server's routes (`control.rs`), the downloads in the background (`downloads.rs`), the user's choices about the models and the computer and taking a model off it (`model_choices.rs`), the models the agent knows, told again when they change (`agent_models.rs`), the engine of another PC (`engine_remote.rs`), the external servers ("Use a server", `servers.rs`), "Other models" (`other_models.rs`), the Team (`team.rs`), automatic updates (`updater.rs`), zoom of the window (`zoom.rs`), problem reports (`report.rs`), tray (`tray.rs`: "Open Mango Code", "Settings…", "Quit") |
-| `crates/engine` | the engine manager on 47080: starts the model the request asks for, adds to the chat requests that do not say them the style and the reasoning the user chose (and `preserve_thinking`, always), loads the running model again when the user's choices change its plan, remembers the model the conversations stay on while a request marked as a side one has the engine on another, keeps the official engine's slot files (the system prompt of a new conversation, read once; the last conversation, saved before stopping: `prefix.rs`), releases and resumes the GPUs (`/engine/*`), rejects web pages; `share.rs` shares it with the user's other PCs (below, "The engine for your other PCs") and `remote.rs` is the other side, the code of another PC checked and kept ("Using the engine of another PC"). Also `fake-engine` (the tests), `mango-bench` (the speeds of the catalog models), `mango-tune` (tuning: measures a tune, keeps the log, writes the profile; the `optimize/` skill uses it), `mango-launch` (`-p "request"`: one request from a script to the running app, `docs/INTEGRATION.md`) and `off-screen` (a command on a Windows desktop nobody sees: the integration tests without their windows on the screen) |
+| `crates/engine` | the engine manager on 47080: starts the model the request asks for, adds to the chat requests that do not say them the style and the reasoning the user chose (and `preserve_thinking`, always), loads the running model again when the user's choices change its plan, remembers the model the conversations stay on while a request marked as a side one has the engine on another, keeps the official engine's slot files and schedules its conversations (`slots.rs`: the engine runs one slot, which is its fastest, and takes several only while several conversations work at once, saving each one to its own file when it leaves a slot or the engine restarts; `prefix.rs`: the system prompt of a new conversation, read once), releases and resumes the GPUs (`/engine/*`), rejects web pages; `share.rs` shares it with the user's other PCs (below, "The engine for your other PCs") and `remote.rs` is the other side, the code of another PC checked and kept ("Using the engine of another PC"). Also `fake-engine` (the tests), `mango-bench` (the speeds of the catalog models), `mango-tune` (tuning: measures a tune, keeps the log, writes the profile; the `optimize/` skill uses it), `mango-launch` (`-p "request"`: one request from a script to the running app, `docs/INTEGRATION.md`) and `off-screen` (a command on a Windows desktop nobody sees: the integration tests without their windows on the screen) |
+| `crates/mango-mcp` | `mango-mcp.exe`, the MCP server with which Claude Code opens companions (sessions of Mango Code in a folder, in the Team dev's role), writes to them while they work and hears from them: the tools, the channel and `mango-mcp wait` (`docs/INTEGRATION.md`, "Companions for Claude Code"); it finds or starts the app with `engine::launch`, the code of `mango-launch` |
 | `crates/images` | the image manager: one picture at a time, drawn by a server of the image engine (`sd-server`, stable-diffusion.cpp) that stays on between the pictures of a conversation about images and is started and stopped for a single picture; it takes the card from the engine manager while it draws (a model that writes there is put aside and comes back), tells how far the picture is step by step with a small preview, and stops a picture on request. `jobs.rs` gives each picture a number to follow it by; `routes.rs` is the routes under `/control/image` on the engine manager's port (`docs/INTEGRATION.md`, "Pictures") |
-| `crates/mango-common` | paths (`Paths::discover`), data folder, service file, `Build` (the build of an engine: `cpu`, `vulkan`, `cuda-12`, `cuda-13`, and `cuda-12-gtx16` of our forks for the GTX 16 family), the app's language (`i18n`); `network` (the addresses of the home network and of Tailscale, for the phone and for the shared engine) and the key helpers (`random_hex`, `equal_ct`); `download`: download of engines (`mango-engines.json`: llama.cpp, our forks, and `sd` for the models that make images) and models (`mango-models.json`) with resume and sha256, plus Hugging Face (`download/hugging_face.rs`: search, links, GGUF files with hash); `credentials`: the keys in the Windows Credential Manager |
-| `crates/engine-cfg` | the PC's hardware (`hardware.rs`: GPUs of any vendor, CPU, RAM, build to use), the optimized profile if it applies (`profiles.rs`, `launcher/profiles/`) or the general plan with the official llama.cpp (`general.rs`), the recommended models (`recommended`), the split of layers across GPUs (`split.rs`), the plan of a model that makes images (`image.rs`: the image engine, the model's files, the card it draws on) |
+| `crates/mango-common` | paths (`Paths::discover`), data folder, service file, `Build` (the build of an engine: `cpu`, `vulkan`, `cuda-12`, `cuda-13`, and `cuda-12-gtx16` of our forks for the GTX 16 family), the app's language (`i18n`); `network` (the addresses of the home network and of Tailscale, for the phone and for the shared engine) and the key helpers (`random_hex`, `equal_ct`); `download`: download of engines (`mango-engines.json`: llama.cpp, our forks, and `sd` for the models that make images) and models (`mango-models.json`) with resume and sha256 (a GGUF whose architecture the engine does not load is refused before the first byte: `download/architecture.rs`), plus Hugging Face (`download/hugging_face.rs`: search, links, GGUF files with hash); `credentials`: the keys in the Windows Credential Manager |
+| `crates/engine-cfg` | the description of the computer (`inspect/`: one versioned structure, every field with where it comes from; see below) and the hardware the plans read from it (`hardware.rs`: GPUs of any vendor, CPU, RAM, build to use), the optimized profile if it applies (`profiles.rs`, `launcher/profiles/`) or the general plan with the official llama.cpp (`general.rs`), the recommended models (`recommended`), the split of layers across GPUs (`split.rs`), the plan of a model that makes images (`image.rs`: the image engine, the model's files, the card it draws on) |
 | `crates/agent-cfg` | the agent's config, generated from `launcher/opencode-home/opencode.template.json` (the test checks the generated config against a fixed file); `tools.rs`: the programs installed on this PC, which the agent receives as `MANGO_PC_PROGRAMS` and puts in its prompt; `team.rs`: the Team; `servers.rs`: the external servers (`servers.json`, the probe of a server) |
 | `crates/voice` | dictation: whisper in Rust, on the CPU |
 | `crates/phone` | the web UI on the phone: the network port, the key, the sessions, the forwarding to the agent, the links with the QR (below, "From your phone") |
@@ -102,14 +103,18 @@ installer (`bundle.windows.nsis.languages` in `tauri.conf.json`, `windows/hooks.
   state, from the GGUF header; `shape`: the layers, to split them across the GPUs before downloading), `requires_engine`
   if the weights cannot be read with the official llama.cpp. A file with `engine` serves only that engine, which opens it instead of
   `gguf`: each PC downloads the files of the engine the model runs with (Bonsai 2: `Q2_0` with the official llama.cpp,
-  `PQ2_0` with prism).
+  `PQ2_0` with prism). A file with `on_cpu` is a piece of a split model that the engine keeps on the processor and reads from the
+  disk as it needs it (the per-layer embedding table of Qwen4, a piece with that one tensor): it is downloaded and required on the
+  disk like the others, but the plan does not count it among the weights of the cards, and a model on the processor reads a row
+  of it for each token, not all of it. The app writes the flag when it analyzes a model, from the headers of its pieces
+  (`GgufHeader::stays_on_cpu`); the catalog carries it for its own.
 - `launcher/profiles/<family>/<model>.json` is a **profile**: model + hardware + engine + build + arguments +
   context + measured numbers (`measurements`). It applies if the PC's GPUs with more than 2 GiB are exactly the ones it asks for
   (`3060ti-1080-1660s/`), or on every PC with one of its builds (`general/`: TOQ on NVIDIA). Format in `launcher/profiles/README.md`.
 - Without a profile that applies, `plan()` uses the **general plan**: official llama.cpp
   (`<engines>\llamacpp\<version>-<build>\`) with the build from `choose_build` and the arguments computed from the hardware.
   The model runs **all on the GPUs or all on the CPU, never split**: on the GPUs (`-fit off -ngl all`, GPUs
-  visible with CUDA) if weights, image encoder and cache for at least 32K tokens fit; otherwise on the CPU
+  visible with CUDA) if weights (without the files the engine keeps on the processor), image encoder and cache for at least 32K tokens fit; otherwise on the CPU
   (`-dev none -t <cores>`, with official llama.cpp's processor-only build, `cpu`: the CUDA build used with no card in sight
   can close with an access violation while it reads a prompt; on a PC with cards that build is a download of 25 MB, which the app
   makes by itself because the PC already has the engine for its cards) if they fit in RAM; otherwise it does not fit, and
@@ -118,15 +123,55 @@ installer (`bundle.windows.nsis.languages` in `tauri.conf.json`, `windows/hooks.
   q8_0 if f16 is not enough. The context is computed on all the NVIDIA cards that are not
   loaned; the model then takes the fewest of them (among as many, the strongest: `split::by_power`) that give the same context with the
   same cache type (with Vulkan, all of them). `-fit` must be off because llama.cpp turns it on by itself and would move
-  layers to RAM. A loaned GPU (`/engine/release`) does not send a GPU model to the CPU. **How fast a model on the CPU
+  layers to RAM. That context is an estimate (`hardware.rs` counts one card and one model): on dedicated cards the plan carries llama.cpp's own
+  memory fit (`llama-fit-params`, next to `llama-server`: `EnginePlan::fit`), which the manager runs before every start with the plan's arguments
+  and cards, and the context the engine starts with is the smaller of the plan's and the one that fit leaves 256 MiB free for on every card
+  (`MARGIN_MIB`), in steps of 4096. The tool takes only the options that weigh on memory (it refuses `--mmproj`, `--no-mmap` and
+  `--kv-unified`): the image encoder, which official llama.cpp puts on the engine's first card, is part of that card's margin (the
+  projector's file size and 150 MiB of compute). With CUDA the cards are named to it (`-dev CUDA0,…`), so that a tool that sees none fails
+  instead of answering for the RAM. A plan with the f16 cache whose target the cards do not hold takes the q8_0 cache when that holds more
+  (and the slot files of the f16 cache are no longer its own). The state and the model's row say that context, and when it is less than
+  asked the state's `notice` says how much, why (another program on the card, named with what it uses, or the card itself) and what gives
+  more; the settings still offer the plan's contexts, and a model that got less starts again at the user's next choice, so the fit
+  measures again (`EngineManager::reload_if_changed`). Another program on a card refuses a start only when the model no longer stays on its cards (`view::crowded`): less
+  context is the fit's to give. With several cards the tool gives up as
+  soon as it has lowered the context (`-ngl` is set), so the manager asks about one context at a time (`engine::fit`); with one card its
+  refusal is final. If not even 32K fit the
+  cards, the start fails and says so (as a card taken, naming the card and what is in use, when another program holds it and the room check
+  says the model would stay on its cards without what that program holds; otherwise the sentence names no program); the model
+  never moves to the processor by itself. The same holds for a plan that «automatic» sent to the processor because a program holds
+  the cards: the room check refuses it (`room_for`), so the user chooses. Beside «Retry» the interface then offers «Use the
+  processor» (`models_run_on_processor`): «Where it runs» becomes the processor, the processor build of the engine is downloaded if the
+  disk has none (the Home, the line above the box and the bar show that download in place of the failure), and the model starts when
+  it arrives. A model whose files and engine are there stays on the computer (menus, conversations, the shared engine) while a
+  program holds its cards: the catalog and the Models page count the engine of the place it has with the cards free (`engine_on_disk`). A fit that cannot be had
+  (the tool missing, failing) fails the start too, with no estimate in its place. The tool's refusals are told as they are: the
+  reason or the closing line it writes (`failed to fit params…`, `failed to fit CLI arguments…`) is the model not fitting, a loader error
+  (`error loading model…`: a file truncated or a part missing) names the model's file and says to download it again, and only what the
+  tool does not say anything of is «I can't measure the memory». **The page and the start tell the same truth**: the estimate
+  (`general.rs`) cannot know the compute buffers that official llama.cpp gives a model that repeats layers (`looped` in the
+  model's `memory`, from the GGUF's `loop.*` keys) when it is split over several cards (Inkling 2 Mini at 32K: 39,887 MiB on the first
+  card), so for a plan on the general engine on two or more dedicated cards where the user pinned the cards («All», «I choose») or the
+  model is looped, the row does not say «It fits» before the engine's own projection (`llama-fit-params -fitp on`: model, context and
+  compute buffer on each card, whatever the cards have free) has been asked (`fit_check.rs`, `engine::fit::check`). It is asked in
+  a thread when the models are read (`control::ask_fits`, one at a time), at 32K and at the smaller of 262,144 and the model's maximum
+  (both at once, with the q8_0 cache, which holds the most), kept under the plan's fingerprint (model, cards, engine folder, file stamp) and
+  announced with the catalog's revision (the read of the models and of the computer answers from memory too: `readings.rs` gives the last
+  answer after two seconds of waiting for a new one and announces the new one when it comes, so the interface never waits for a time-out;
+  a read that took more than two seconds is in the startup log with its route); what other programs hold on the cards changes the verdict without asking again, because the
+  projection is compared with the room the cards have now. Meanwhile the row says it is asking and offers no context; when the engine
+  refuses, the row says which card is short by how much and what runs the model (one card, the processor, «Automatic»); when it holds less
+  context than the estimate, the contexts end there. A tool that cannot answer shows its own sentence. The start asks the tool again. Only official llama.cpp has it: the profiles and the forks keep the memory their measures count. A loaned GPU (`/engine/release`) does not send a GPU model to the CPU. **How fast a model on the CPU
   writes** (`speed.rs`) is told in a band, not in a number: tokens per second ≈ bandwidth ÷ bytes read for each token
   (`ModelCfg::read_per_token`), with one bandwidth (17 GiB/s) because the app does not know the PC's memory; the two PCs
   measured in `optimize/knowledge/general.md` sit at 13.5 and about 24 GiB/s, so a figure would be wrong by more
   than half for many PCs. The interface says the band (`ModelView.verdict.speed` and, for the models found online,
   `Proposal.speed`, which takes them as dense). Builds:
-  NVIDIA with CUDA 13.4 driver and Turing or later GPUs `cuda-13`; CUDA 12.4 driver `cuda-12`; AMD, Intel or NVIDIA
+  NVIDIA with CUDA 13.5 driver and Turing or later GPUs `cuda-13`; CUDA 12.4 driver `cuda-12`; AMD, Intel or NVIDIA
   with an older driver `vulkan`; no GPU with more than 2 GiB of its own `cpu`. The processor's integrated graphics (`Gpu::is_integrated`, read from the adapter's name; a name that does not say it for certain is a card) never counts beside a dedicated GPU that does; where it counts, pictures are made there too. Alone, it counts when it was given 8 GB or more, as on a Ryzen AI Max (`MIN_INTEGRATED_GPU_MEMORY_MIB`), or when the user turns it on in Settings › Computer (`choices.json`, `computer.integrated`): then a model counts on the PC's memory Windows lets it borrow, never more than the RAM less 4 GiB, less 1 GiB for the engine (`Hardware::borrows_ram`). Such a plan carries the same model on the processor with the same program (`-dev none`, `EnginePlan::fallback`): when the RAM the other programs leave free does not give the same plan, or the start does not hold, the model starts once on the processor and the state says so in one line. On a PC that has another build of the engine, turning it on queues the Vulkan one (`Setup::for_integrated`), and the models run on the processor until it arrives. Models with `requires_engine` do not run without a
-  profile of their own (for the GPUs or the build). Our forks (`prism`, `toq`) are compiled for AVX2 and cannot start on a
+  profile of their own (for the GPUs or the build), unless their engine takes the options of the official llama.cpp
+  (`general` in `mango-engines.json`, our fork `fusion`): then the general plan runs them with it, with every choice of
+  where they run, on the builds that engine has. Our forks (`prism`, `prism2`, `toq`, `fusion`) are compiled for AVX2 and cannot start on a
   processor without it (`avx2` in `mango-engines.json`); the official llama.cpp picks its code for the processor at run time and
   starts on any x64 one (checked in the zips of the catalog: `ggml-cpu-x64` up to `ggml-cpu-sapphirerapids`, also in the Vulkan and CUDA ones).
   On a processor without AVX2 a profile on a fork does not apply (the general plan does) and a model that requires a fork says so in
@@ -134,9 +179,136 @@ installer (`bundle.windows.nsis.languages` in `tauri.conf.json`, `windows/hooks.
 - `recommended(paths, hw)` says for each model where it runs (GPUs or CPU) with what context, or why it does not fit, and
   which of the recommended ones is probably the fastest: on the GPUs it beats the CPU, at equal placement the one that
   reads fewer weights per token wins (`active_permille` of the MoEs in the catalog).
-  The model proposed to whoever has none (`mark_recommended`) is the first in the catalog that fits and is not on the disk, on
-  the GPUs if one fits there; on the processor, the first that writes at the speed of reading or faster (band «fair»), or the
+  The recommended model (`mark_recommended`) is the first in the catalog that fits, on the disk or not (the mark does
+  not move once it is downloaded), on the GPUs if one fits there; on the processor, the first that writes at the speed of reading or faster (band «fair»), or the
   fastest if none does: a 27B dense model that merely fits in a laptop's 16 GB is not proposed.
+
+## The description of the computer
+
+`engine_cfg::inspect` (`crates/engine-cfg/src/inspect/`) reads the computer once into one structure with a version
+(`inspect::VERSION`, which changes with every change of a field's name, meaning or unit). Every measured value in it is a
+`{value, source}` pair: `read` (counted or listed by Windows or the processor), `inferred` (worked out by us: the brand from the
+vendor number, whether a card is integrated from its name, performance and efficiency cores from the efficiency classes
+Windows gives each core) or `declared` (stated by a driver or by the firmware and passed on: a card's memory, the CUDA
+version of the NVIDIA driver, the speed of a memory module). It holds no name of a person or of the PC, no path, no
+serial number and no text of a program other than `nvml_error`, the reason NVML gives when it fails; the LUID Windows
+gives an adapter at each boot is kept in memory only (`serde` skips it).
+
+- **Graphics.** `adapters`: Windows' adapters (DXGI) in its order, with the PCI numbers, the dedicated and the shared
+  memory the driver declares, the driver's four-part version, `integrated`, and the budget `QueryVideoMemoryInfo` gives for the
+  card's own memory and for the PC's memory it borrows. `nvidia`: NVML's cards in PCI order (the order of
+  `CUDA_VISIBLE_DEVICES`), with the compute capability, the CUDA version the driver supports, the driver version and the
+  widest PCIe link. `nvml_error`: why NVML did not answer when the NVIDIA driver is there.
+- **Processor.** Name, maker, family/model/stepping, physical cores and threads, the cores grouped by efficiency class,
+  `performance_cores` and `efficiency_cores` (the cores of the highest class, and the rest; all performance when the
+  cores are alike), the caches by level and kind, AVX2, FMA, AVX-512, its VNNI and BF16 and the VEX VNNI, and the clock
+  Windows records at start.
+- **Memory.** What Windows can use and the modules the firmware describes through WMI (capacity, DDR or LPDDR
+  generation, DIMM, SO-DIMM or soldered, rated and configured speed). WMI runs once, on a thread of its own, with a
+  limit of 10 seconds; without an answer `modules` says why (`timed_out`, `failed`), and a module whose capacity the
+  firmware leaves out has none.
+- **System.** The Windows version and revision, the power plan, whether there is a battery and whether the PC is on
+  the mains, and the neural processors Windows lists.
+- **Engine devices.** Only when an engine program is given: `<program> --list-devices` runs as a child process, stopped after 15
+  seconds, because a graphics driver may never answer (an old card's did). The devices come as backend, index, name, memory and
+  free memory, or the reason there are none (`not_installed`, `not_started`, `timed_out`, `failed`, `unreadable`).
+
+`inspect::read(engine)` gives it all; `mango-tune detect --engine
+<folder>` prints it as `inspection`. What the plans read, `Hardware` (`hardware.rs`), is derived from the same readings
+(`Hardware::from_parts`) and is read at every `detect` without WMI, the system, the engine, the adapters' driver version
+and their memory budget (which load the card's driver): the NVIDIA cards are
+NVML's, in PCI order, and the other adapters of Windows follow; the processor's cores are the physical ones, those of
+low efficiency included (`-t` takes that number). The memory in use of each card (`gpu_memory`) is a separate reading,
+made while no model of Mango Code is on the cards.
+
+## The measure of the computer
+
+`engine::measure` (`crates/engine/src/measure.rs`) tries the models the user chooses and `engine_cfg::measure` keeps the numbers
+and the advice; `src-tauri/src/measure.rs` gives the window its commands and the event `mango-measure` (docs/INTEGRATION.md, «The
+measure of the computer»). It starts only from a command and takes the engine manager on loan (`lend` / `give_back`): requests wait,
+and at the end, on a cancel, on an error and when the app closes no process of the measure is left; the model that was running starts
+again (not when the app is closing). Each model starts with its own plan (`plan_for`, or `plan_at` for a place the user did not
+choose) with no restore or save of a conversation, on a free port, and is timed with the fixed text of
+`engine/src/measure/text.txt` cut to the tokens of the point by the model's own tokenizer: tokens read per second at about 1,000
+tokens and, if the context holds it, 8,000, and tokens written per second over 128 tokens, from the engine's `timings`, temperature 0,
+no prompt cache. Each point is taken `REPEATS` (3) times, the median is kept with its spread, and the first point is taken once more at
+the end (`drifted` if it moved by more than the spread, or 3% at least). One request is made and thrown away before the points:
+it pays for what only the first request costs. The engine starts without the on-disk memory of the conversations
+(`EnginePlan::not_a_conversation`), after the memory the engine before it held on the cards had time to go back. The raw memory
+bandwidth is read in Rust with all the cores, with no model, and kept only to be read.
+
+It also starts by itself (`measure/again.rs`) when the sending of the measures is on and `Summary::again` has rows (the measured ones
+that are «to measure again» and whose place still runs the model; a try without numbers has no conditions to compare and is left to
+the user). A thread waits for the events of the manager (`EngineManager::add_change_observer`, told at every change of its state),
+of the summary and of the sending, and acts once the manager has been quiet for `QUIET` (60 s, arbitrary; the same wait ×10 before the rows of a
+measure that gave way are tried once more). It remembers the rows it tried with the conditions they would be taken under: the same
+row under the same conditions is not tried again (once more only after giving way), and a change of the conditions is. The measure takes the same loan as the user's
+and counts `EngineManager::demands()` (a request that had to wait, a model picked, a loan refused while the cards are held alone):
+one more and it stops (`End::Yielded`). It reads the memory's bandwidth again only if the file has none. In a development build
+`MANGO_MEASURE_AGAIN_QUIET_MS` sets the quiet and `MANGO_MEASURE_SEND_URL` (127.0.0.1 or localhost, http) the address the measures go
+to, for the integration tests.
+
+`<data>\measure.json` is read once and kept in memory (`measure::Store`), written whole with `write_durable` at every try:
+
+```json
+{ "version": 1,
+  "computer": { "app_version", "cpu", "cores", "performance_cores", "ram_mib", "power_plan", "on_ac_power" },
+  "bandwidth": { "gib_s", "spread" },
+  "rows": [ { "model", "place": { "cards": [card ids], "threads": 8 | null }, "at": "RFC 3339",
+              "conditions": { "cards": [{ "name", "memory_mib", "driver" }], "engine": "engine folder", "context", "args": [] },
+              "outcome": { "state": "measured", "read_1k": { "per_s", "spread" }, "read_8k": { ... } | null, "write": { ... }, "drifted" }
+                       | { "state": "skipped", "reason" } | { "state": "failed", "reason" },
+              "read_per_token": bytes | null } ],
+  "applied": [ { "id", "before": { "choice": "threads" | "small_models" | "model", ... }, "after": { ... } } ] }
+```
+
+A row counts while its cards (with their driver), its engine folder (version and build), its context and the arguments that shape
+the run are those the plan has today; otherwise it is «to measure again» and nothing reads it, and the other rows stay. Measuring a
+model again replaces only its rows, and a try that gave no numbers does not replace a row that has them.
+A file that cannot be read, or that a later version wrote, stops the measure with a sentence for the user and is not overwritten.
+What the file says today (`engine_cfg::measure::summary`: the rows with whether each holds, the speed of each model at its place
+today, the advice) is worked out in the background when the file or the choices change, never on a read. A model with a row for the
+place it runs at shows its numbers beside the speed band. The bands of the models on the processor are counted with the bandwidth
+the measured ones reached there with today's threads (`Hardware::cpu_bandwidth_mib_s`: writing speed times what each token reads),
+instead of a fixed one. The advice is the threads of the processor, one card or all for the small models, and a faster place for a
+model with the same context; it exists only when the writing gain is more than the noise (the repeats', 3% at least) and the
+proposal does not read slower beyond it, and says so when it is already the user's choice. Taking it writes `choices.json` like any choice (`computer.threads`, `computer.small_models`, a model's
+`where`); removing it puts back what was there, unless the user changed it since.
+
+## Sending the measures
+
+`engine_cfg::measure_send` (`crates/engine-cfg/src/measure_send.rs`) builds the objects that leave the computer from a list of fields
+written out (`Item` and the types under it: a field that is not there cannot be sent, and nothing is a filtered copy of a larger
+structure); `engine::measure_send` (`crates/engine/src/measure_send.rs`) keeps the queue and makes the requests, with a thread of its
+own; `src-tauri/src/measure_send.rs` gives the window its commands and the event `mango-measure-send`
+(docs/INTEGRATION.md, «What we send»: the fields, when they go, what the server does). The choice is `computer.measure_send` in
+`choices.json`, off until the user turns it on: off, no object is built and no request is made, not after a measure either.
+
+Two things send. The rows of the computer's measure (`Describer::rows`: the ones that were measured and hold under today's conditions,
+`measure::summary`), once each, at the start of the app, when the sending is turned on and when a measure ends. And a reply of a
+conversation: the engine manager tells its `ReplyObserver` (the sender) the engine's own `timings` of every reply it served to its end,
+only while the sending is on, and the first reply of a combination of cards, model, engine and context that reads at least 128 tokens
+and writes at least 16 becomes an object (`Timings::of`); the rest of the combinations' replies are dropped in memory, nothing is
+written for a reply. A combination (`Item::key`: the computer, model, engine, place and context, and for a measure its numbers) that was
+sent is not sent again.
+
+`<data>\measure-send.json` is read once and kept in memory (`measure_send_file::SendStore`), written whole with `write_durable` at
+every change:
+
+```json
+{ "version": 1,
+  "sent": [ "key of a combination the server has" ],
+  "pending": [ { "key", "item": { ... the object, as it is sent ... } } ],
+  "refused": [ "key of a combination the server answered 400 to: never offered again" ],
+  "last": "RFC 3339" | null }
+```
+
+A request carries at most 50 objects and 48 KiB, one request at a time, oldest first. No network, a server that does not answer or
+refuses (429, 5xx, anything but a 400): the queue stays in the file and is tried again after a wait that doubles from a minute to six
+hours (a `Retry-After` is obeyed within the same bounds); a line of `manager.log` tells it, nothing is shown to the user. A `400` names
+the object it does not take: it leaves the queue for good and the rest goes at once. A body of 413 is split. Turning the sending off
+empties the queue (what was sent stays sent). A file that cannot be read, or that a later version wrote, is not overwritten and the
+sending cannot be turned on until it is removed.
 
 ## The models on the computer
 
@@ -171,6 +343,13 @@ made by it, and taking that model off the computer gives the choice back to the 
 choices of the web UI itself, kept with its other settings (`images.rewrite`, `images.rewriter`): whether a model that
 writes rewrites the request before the picture (on by default), and which one (automatic: Ling if it is on the computer,
 otherwise the default model).
+
+**Attachments** («+» in the box, «Images and files», or «Files» for a model that does not see pictures). In the app the picker is
+the app's own (`pick_files` in `src-tauri/src/bridge.rs`, the bridge's `pickFiles`): the same Windows picker as the other
+pickers, centred over the window, with several files, the files the box takes listed first (pictures only for a model that
+sees them) and then all files, and a title that says what it picks. The files reach the page as one body (the length of a JSON
+header in 4 bytes, the header with each file's name and size, the bytes one after the other) that the page turns into the
+files the box takes as if they had been dropped on it. A page outside the app (the phone, a browser) keeps the web file input.
 
 **Pictures in the conversation** (`packages/app/src/components/prompt-picture.tsx`, `packages/session-ui/src/components/picture-tool.tsx`).
 The box a conversation is written in has a choice «Text / Picture», first of its controls, in a
@@ -211,7 +390,8 @@ the fake engine draw real PNGs.
 
 **Downloads in the background** (`src-tauri/src/downloads.rs`, the bridge's `models.download/pause/resume/cancel`): the
 models asked from the app's window download one at a time while the app is in use, the engine of a model included if
-it is missing. The queue is in `<data>\downloads.json`: closing the app leaves the partial file and the next start goes
+it is missing. An engine that a model already on the computer waits for has its own turn, beside the download of a
+model's files (one engine at a time, whoever brings it), and a download that waits says which one it waits for. The queue is in `<data>\downloads.json`: closing the app leaves the partial file and the next start goes
 on from there, a paused download stays paused, a cancelled one deletes what had arrived. A saved download that cannot
 go on at the next start stays, failed, with the reason; one whose model is already on the computer or left the catalog
 goes. A failed download says so in a sentence with the model's name; the addresses and the details go to
@@ -380,8 +560,8 @@ The other half: a PC that uses the engine another one shares, even a laptop with
   default is the one running there. `service.json` has `"engine": null` (and `control`, as always). A PC that does not answer is the startup error page,
   with "Retry" and "Back to the engine of this PC" (`ErrorInfo.remote`): it is the only way out at that point. Dictation and the rest start as always.
 - **The agent** (`agent-cfg`): `AgentInputs.engine_key` puts the key in the environment variable `MANGO_ENGINE_KEY` and the provider's
-  `apiKey` becomes `{env:MANGO_ENGINE_KEY}`: the key is never in `opencode.json`. The agent sends it on `/v1` and on its two reads of
-  the manager (`/engine`, `/slots`: "loading the model", the reading bar). `POST /tokenize` is not offered by the other PC's network
+  `apiKey` becomes `{env:MANGO_ENGINE_KEY}`: the key is never in `opencode.json`. The agent sends it on `/v1` and on its read of
+  the manager (`/engine`: "loading the model"). `POST /tokenize` is not offered by the other PC's network
   door, so the weights in "What the model reads" stay "not measured". A connection that drops is worded "the PC with the engine
   does not answer…" and tried again with growing waits (about a minute); then the next message tries again.
 - **While it is in use** the control server's state is `remote`, with that PC's address and models, and `reachable`: whether that
@@ -569,9 +749,10 @@ model wrote the Unix way (`/home/user/site/index.html`) names the file in the pr
 reloads the page by itself, once after the last of a series (`preview-panel.tsx`; the rule in
 `packages/app/src/utils/preview-reload.ts`): for a `file://` page, a file in its folder or below it; for a page of a server on this computer
 (`localhost`, `127.x`, `::1`, so also the sites of `sites.rs`), a file of the web (html, css, scripts, json, pictures). The
-agent says which files: its `write` and `edit` tools at once (`file.watcher.updated`), and what a command of
-its shell changed in the project at the end of the step (the step's `patch` part). A file changed by another program, or by
-a command outside the project, does not reload it: "Reload" does.
+agent says which files: its `write` and `edit` tools at once, the folder watcher of a project with git (every project the
+app makes one: a file another program changes in the project, outside the folders it ignores such as `node_modules`, `build`
+or `dist`) as it happens (`file.watcher.updated`), also when a command of its shell changed it. A file changed outside the project, or in a project without git, does not reload it:
+"Reload" does.
 
 **While a page loads.** The native panel stays hidden until the page it navigates to is the one it shows; the web UI puts its own message
 ("Loading the preview…") in the placeholder, so no blank rectangle appears. The WebView2 events (`on_navigation` at the start,
@@ -608,7 +789,9 @@ the distribution. One Team at a time: the ports are fixed (dev 4090, agents 4092
 - **The key** lives only in the Windows Credential Manager (service `MangoCode`, credential `OPENROUTER_API_KEY`, that is
   target `OPENROUTER_API_KEY.MangoCode`, `mango-common::credentials`). At startup the app reads it and puts it in the environment
   of the agent server (`MANGO_OPENROUTER_KEY`); the config reads it from there (`{env:MANGO_OPENROUTER_KEY}`) and dev and agents
-  inherit it: it is never in a file or a log. Without the key the Team does not start and the page says so. With
+  inherit it: it is never in a file or a log. Without a key of its own the Team uses the key given for the server at the
+  address of its manager's model (Settings, Connections, "Use a server": `team::key`), and the page says so and asks for nothing.
+  Without either the Team does not start and the page says so. With
   `MANGO_DATA` the service changes (it carries a hash of the folder): the tests do not touch the real credentials.
 - **What `agent-cfg::team` generates**: in the server config the `openrouter` provider with the manager and agent models,
   the `team` agent and the ban of the manager's tools (`ask_dev`, `launch_agent`, …) for the normal agent; in
@@ -645,7 +828,8 @@ What it brings compared to opencode:
   menu under the chat, one group per server; the agent talks to the server directly, so the engine manager's queue,
   sampling and memory on disk do not apply there. The contract is in `docs/INTEGRATION.md`, "External servers".
 - **Harnesses**: what a model reads and what it can do (prompt, tools, hooks, compaction texts, skills) is a harness, one
-  folder in `launcher/harness/` built into the agent, chosen for each model: the request is built from it
+  folder in `launcher/harness/` built into the agent, chosen for each model (a catalog model that declares `harness`, as
+  Mango Fusion does, always runs on that one and the choice is not offered): the request is built from it
   (`packages/opencode/src/session/harness.ts`), and Mango Harness 2 runs its own terminal and tools
   (`packages/opencode/src/mango-harness/`).
 - **Embedded, offline web UI**: the server never forwards it from `app.opencode.ai`; Mango Code brand, light or dark as Windows is until the user picks one,
@@ -659,7 +843,8 @@ What it brings compared to opencode:
   `timings`), documents and attachments read as text, titles from the user's words, history with
   "Archived", only the product's commands (`OPENCODE_DISABLE_BUILTIN_COMMANDS`).
 - **The model waits for the GPUs**: `/mango/engine/speed` asks the engine manager (`GET /engine`) why a
-  request has no answer yet, and the page writes it in the conversation.
+  request has no answer yet, and the page writes it in the conversation. The speed is announced on the event stream as
+  `mango.engine.speed`; the reading of the context comes from the chunks of the answer (`return_progress`).
 - **The same wrong call repeated is not executed** (`session/repeat-guard.ts`), for every tool.
 - **An answer may use all that is left of the context**: the request carries no `max_tokens`, so `llama-server` (context
   shift off) and the external servers each apply their own limit. An answer cut because the context is full ends the step
@@ -676,7 +861,8 @@ What it brings compared to opencode:
 - **Shorter descriptions of the base tools**, **the brand** (`logo.tsx`, favicon).
 - **The model, the models and the computer** (`shared/mango-control.ts`): `GET /mango/state`, `/mango/models`,
   `/mango/computer`, `POST /mango/model/use`, `/mango/model/retry` go to the app's control server (`MANGO_CONTROL_URL`,
-  always on this PC) and return its status and body; `503` if it does not answer within 10 s.
+  always on this PC) and return its status and body; `503` if it does not answer within 10 s. The agent also keeps
+  `GET /control/events` open (`shared/mango-state-feed.ts`) and republishes the state on its event stream as `mango.state`.
 - **The configuration read again** (`shared/mango-reload.ts`): after `agent_cfg::set_models` rewrote `opencode.json`,
   `POST /mango/reload` makes the agent read it again as soon as no conversation is answering (`200` done now, `202` it
   waits); until then the configuration before holds. The app does both (`src-tauri/src/agent_models.rs`) when what the agent
@@ -694,10 +880,9 @@ cd opencode-home;           npm ci
 cd ..\..\app
 node scripts\prepare-installer.mjs   # staging: also needed by cargo test (tauri-build wants the folder)
 cargo test --workspace
-cargo build -p mango-code -p engine -p images  # the app and the fake engines: the integration tests start them
+cargo build -p mango-code -p engine -p images -p mango-mcp  # the app and the fake engines: the integration tests start them
 cd ..
-bun test --cwd integration              # from the repo root; app windows open with the fake engine
-app\target\debug\off-screen bun test --cwd integration   # the same on a desktop nobody sees: no window reaches the screen
+app\target\debug\off-screen bun test --cwd integration --timeout 120000   # on a desktop nobody sees: a test with a window refuses to run without it
 bun test --cwd integration tests/zoom.test.ts            # the one test that needs the screen (it turns Windows' own wheel)
 powershell -File app\scripts\build.ps1   # staging + cargo tauri build -> app\target\release\bundle\nsis\*.exe
 ```
@@ -708,8 +893,8 @@ staging installs the plugin packages from; without it `npm install` there goes u
 `bun test integration` from the root does not start: opencode's `bunfig.toml` points the tests to a folder that does not exist,
 to prevent running them from the root. `--cwd integration` runs them from inside.
 
-The screenshots some integration tests take are kept in the folder of the environment they start, which goes away with it;
-`MANGO_TEST_SCREENSHOTS=<folder>` keeps them there to be looked at.
+The screenshots the integration tests take are kept only when `MANGO_TEST_SCREENSHOTS=<folder>` is set, there. The tests
+run on a made-up computer, never on the PC they run on; `integration/README.md` lists the files to run before a tag.
 
 ### The agent's requests and the chat templates
 
@@ -738,7 +923,7 @@ The staging takes the files named in `prepare-installer.mjs`, the folders only w
 packages that are really needed and `<opencode>\web\mango-code.exe`. It rejects secrets, generated configs, logs, weights, engines and
 NVIDIA libraries: the installer is a base one, the engines are downloaded at first run. Development from source does not change
 (`scripts\build-engines.ps1` builds an engine fork into the `llama` folder that `mango-paths.json` names). `mango-tune.exe`
-goes into `resources\optimize` and `mango-launch.exe` into `resources`, built by `build.ps1`.
+goes into `resources\optimize`, `mango-launch.exe` and `mango-mcp.exe` into `resources`, built by `build.ps1`.
 
 An installer built from a worktree can fail in `makensis` ("failed opening file") because of paths over 260
 characters: `subst W: <worktree>` and build from `W:\app\src-tauri`.
@@ -747,21 +932,39 @@ To install: close **all** instances of the app and delete the old setup, then
 `target\release\bundle\nsis\Mango Code_*_x64-setup.exe /S`. It installs in `%LOCALAPPDATA%\Mango Code`,
 the data goes in `%LOCALAPPDATA%\MangoCode` (logs in `logs\`).
 
-Uninstalling asks whether to free the space: if yes, it deletes `models\` (dictation included), `engine\`, `slots\`,
-`memory\` and `logs\`, and leaves the conversations (`agent\`) and the settings (the files next to the folders). The
-question says so and where they are, for whoever wants to delete them by hand. A models folder chosen in Settings, or a
-model put in a folder of its own, is outside the data folder and is not deleted. `windows/hooks.test.mjs` runs the
-deletion on a copy (`node --test app/src-tauri/windows/hooks.test.mjs`, needs the `makensis` that `tauri build` downloads).
+Uninstalling asks whether to free the space: if yes, it deletes `engine\`, `slots\`, `memory\` and `logs\`, what the app
+can make again, and leaves the models (the `models\` folder, dictation included, and any folder chosen in Settings), the
+conversations (`agent\`) and the settings (the files next to the folders). The question says so and where they are, for
+whoever wants to delete them by hand. Nothing is deleted through a link: a junction or a symbolic link in those folders
+(and in the `resources` folder the installer replaces) is removed as a link and what it points to stays whole; NSIS's own
+`RMDir /r` would empty it.
+
+The question is for the user uninstalling the app only. Tauri's template starts the installed version's uninstaller when
+the installer finds one: over the same version in passive mode, and over an older one when the installer's page offers
+to uninstall first (the default). When the installer window opens, this version's installer puts `MANGO_REINSTALL` in its
+environment, replaces the installed `uninstall.exe` with its own, and the install section clears the variable. The
+uninstaller then asks nothing and deletes nothing, as it does for `/UPDATE`, `/P` and `/S`. A silent installer starts no
+uninstaller at all (the template starts it from a page, and NSIS shows no page in silent mode). What this cannot cover:
+a version installed before this one still has its own uninstaller if it is uninstalled from Windows' Apps list (it asks
+and, on yes, also deletes `models\`), and a setup of such a version run over an installed one starts that uninstaller
+(the in-app updater passes `/UPDATE`, which that uninstaller already obeys).
+
+`windows/hooks.test.mjs` runs the deletion and the decision on a data folder in a temporary folder, and compiles Tauri's
+real `installer.nsi` (pinned, fetched and checked by hash) with the hooks to see that they are wired in
+(`node --test app/src-tauri/windows/hooks.test.mjs`; it downloads the NSIS that `tauri build` uses, checked by hash, unless `MAKENSIS` names a `makensis`).
+
+The installer asks whether the app is running before it removes anything: Tauri's template runs `NSIS_HOOK_PREINSTALL` first and its own check after it, so the hook makes the check itself, and an installer answered with Cancel leaves the installed app as it was.
 
 ### Tests on GitHub
 
 `.github/workflows/prove.yml` holds every test that needs neither a graphics card nor the network, in parallel jobs on
 a Windows runner: `cargo test --workspace`, the release scripts' tests, the document tools' tests, the typecheck of the
 whole monorepo, the tests of the agent (`packages/opencode`) and of the packages it ships (`packages/core`,
-`packages/app`, `packages/ui`, `packages/session-ui`, `packages/llm`, `packages/codemode`, `packages/client`,
+`packages/app`, `packages/ui`, `packages/session-ui`, `packages/llm`,
 `packages/http-recorder`, `packages/effect-drizzle-sqlite`), each with its own `test` script from its folder.
 `release.yml` calls it before anything is built, so a failing test stops a release before the key is read. It also runs
 on its own (Actions, "prove", Run workflow), on any branch and without a tag, to see the result before a tag is pushed.
+The Rust job reads a compile cache that only a run on the default branch saves (a cache saved on a tag is read by no other tag): start "prove" by hand there after `Cargo.lock` changes, or the tags build from scratch.
 Not in it: the engines' own tests (they need the models), the end-to-end tests of `integration/` (on the hosted runner the app's window shows no page to the debugger) and the packages that are not part of the product.
 
 ## Looking and measuring
@@ -841,7 +1044,9 @@ Testing an update before publishing it: build the old version with `scripts\buil
 it; build the new one with `-Version <higher>` and `update-manifest.mjs --notes "test" --url http://127.0.0.1:8765/<installer>`; serve
 `latest.json` and the installer on 127.0.0.1:8765 and start the old app with
 `MANGO_UPDATE_URL=http://127.0.0.1:8765/latest.json` (honoured only for 127.0.0.1 and localhost; an http address works
-only in a `-InsecureUpdates` build). The key is the maintainer's and is never in the repo: if it is lost, the installed apps can no
+only in a `-InsecureUpdates` build). A development build also reads `MANGO_UPDATE_PUBKEY`, the text of another public key
+(as `tauri.conf.json` has it), so that the integration tests can sign an update with a key of their own; a release build does not
+contain it (`app/scripts/debug-only.test.mjs`). The key is the maintainer's and is never in the repo: if it is lost, the installed apps can no
 longer update.
 
 ## Problem reports
@@ -877,6 +1082,6 @@ the button saves the same text on the Desktop and opens a GitHub issue already f
 - `SetForegroundWindow` fails if the caller is not in the foreground: `ui.ps1` presses a fake ALT
   first; the first key after the focus can be lost.
 - No pagination (`more`) in long commands: the terminal waits for keys.
-- The engines' command line: the official llama.cpp reads any path, the forks (`toq`, `prism`) read it in the ANSI code page and do not
+- The engines' command line: the official llama.cpp reads any path, the forks (`toq`, `prism`, `prism2`) read it in the ANSI code page and do not
   open a file under a user called `José`. The plan passes paths by their short names (`mango_common::engine_path`); tried with
   `llama-server` on folders with `è ñ`, `Ł`, Cyrillic and Chinese. On a volume without short names the engine's own error remains.

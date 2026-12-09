@@ -6,7 +6,6 @@
 import * as path from "path"
 import { Effect, Schema, Semaphore } from "effect"
 import * as Tool from "./tool"
-import { LSP } from "@/lsp/lsp"
 import { createTwoFilesPatch, diffArrays, diffLines } from "diff"
 import DESCRIPTION from "./edit.txt"
 import { FileSystem } from "@opencode-ai/core/filesystem"
@@ -14,7 +13,8 @@ import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Format } from "../format"
 import { InstanceState } from "@/effect/instance-state"
-import { Snapshot } from "@/snapshot"
+import { FileBackup } from "@/file-backup"
+import { FileDiff } from "@opencode-ai/schema/file-diff"
 import { assertExternalDirectoryEffect } from "./external-directory"
 import { ProjectPath } from "./project-path"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -90,10 +90,10 @@ export const Parameters = Schema.Struct({
 export const EditTool = Tool.define(
   "edit",
   Effect.gen(function* () {
-    const lsp = yield* LSP.Service
     const afs = yield* FSUtil.Service
     const format = yield* Format.Service
     const events = yield* EventV2Bridge.Service
+    const backups = yield* FileBackup.Service
 
     return {
       description: DESCRIPTION,
@@ -116,6 +116,7 @@ export const EditTool = Tool.define(
           let diff = ""
           let contentOld = ""
           let contentNew = ""
+          let backup: FileBackup.Entry | undefined
           yield* lock(filePath).withPermits(1)(
             Effect.gen(function* () {
               if (params.oldString === "") {
@@ -139,10 +140,13 @@ export const EditTool = Tool.define(
                     diff,
                   },
                 })
+                const kept = yield* backups.keep(filePath)
                 yield* afs.writeWithDirs(filePath, Bom.join(contentNew, desiredBom))
                 if (yield* format.file(filePath)) {
                   contentNew = yield* Bom.syncFile(afs, filePath, desiredBom)
                 }
+                backup = yield* backups.record(filePath, kept)
+                yield* ctx.metadata({ metadata: { backup } })
                 yield* events.publish(FileSystem.Event.Edited, { file: filePath })
                 yield* events.publish(Watcher.Event.Updated, {
                   file: filePath,
@@ -185,10 +189,13 @@ export const EditTool = Tool.define(
                 },
               })
 
+              const kept = yield* backups.keep(filePath)
               yield* afs.writeWithDirs(filePath, Bom.join(contentNew, desiredBom))
               if (yield* format.file(filePath)) {
                 contentNew = yield* Bom.syncFile(afs, filePath, desiredBom)
               }
+              backup = yield* backups.record(filePath, kept)
+              yield* ctx.metadata({ metadata: { backup } })
               yield* events.publish(FileSystem.Event.Edited, { file: filePath })
               yield* events.publish(Watcher.Event.Updated, {
                 file: filePath,
@@ -211,7 +218,7 @@ export const EditTool = Tool.define(
             if (change.added) additions += change.count || 0
             if (change.removed) deletions += change.count || 0
           }
-          const filediff: Snapshot.FileDiff = {
+          const filediff: FileDiff.Info = {
             file: filePath,
             patch: diff,
             additions,
@@ -222,7 +229,7 @@ export const EditTool = Tool.define(
             metadata: {
               diff,
               filediff,
-              diagnostics: {},
+              backup,
             },
           })
 
@@ -232,17 +239,11 @@ export const EditTool = Tool.define(
             ? `Edit applied successfully, outside the project folder: ${filePath}. The project folder is ${instance.directory}.`
             : "Edit applied successfully."
           if (located.note) output += `\n${located.note}`
-          yield* lsp.touchFile(filePath, "document")
-          const diagnostics = yield* lsp.diagnostics()
-          const normalizedFilePath = FSUtil.normalizePath(filePath)
-          const block = LSP.Diagnostic.report(filePath, diagnostics[normalizedFilePath] ?? [])
-          if (block) output += `\n\nLSP errors detected in this file, please fix:\n${block}`
-
           return {
             metadata: {
-              diagnostics,
               diff,
               filediff,
+              backup,
             },
             title: `${path.relative(instance.worktree, filePath)}`,
             output,

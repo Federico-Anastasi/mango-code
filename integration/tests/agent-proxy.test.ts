@@ -2,15 +2,13 @@
 // a proxy and the user has not named one. The proof, with a fake office proxy (a program that records the first line of every request):
 //  - the agent reaches the engine on this computer without the proxy (a conversation works, the proxy sees nothing of the engine);
 //  - an address outside the network does go through the proxy (the agent's web fetch arrives at the proxy).
-// The Windows proxy is given by `MANGO_WINDOWS_PROXY` (debug builds only). Fake engine, no GPU, own ports (47764-47767).
+// The Windows proxy is given by `MANGO_WINDOWS_PROXY` (debug builds only). Fake engine, no GPU.
 // `bun test --cwd integration tests/agent-proxy.test.ts`, after `cargo build -p mango-code -p engine` in app/.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import net from "node:net";
 import { MangoCode, find } from "../client/mango-code";
 import { start, type Environment } from "./environment";
-
-const [AGENT, ENGINE, PROXY] = [47764, 47765, 47766];
 
 let env: Environment;
 let proxy: net.Server;
@@ -25,16 +23,15 @@ beforeAll(async () => {
       socket.end(`HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
     });
   });
-  await new Promise<void>((ok) => proxy.listen(PROXY, "127.0.0.1", ok));
+  await new Promise<void>((ok) => proxy.listen(0, "127.0.0.1", ok));
   env = await start([{ tool: "webfetch", arguments: { url: "http://fetch.example.test/page", format: "text" } }, { text: "Done." }], {
-    env: { MANGO_AGENT_PORT: String(AGENT), MANGO_ENGINE_PORT: String(ENGINE), MANGO_WINDOWS_PROXY: `http://127.0.0.1:${PROXY}` },
+    env: { MANGO_WINDOWS_PROXY: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}` },
   });
 }, 200_000);
 
 afterAll(() => {
   env?.close();
   proxy?.close();
-  Bun.sleepSync(1500);
 });
 
 test("the agent reaches the engine directly and the web through the proxy", async () => {
@@ -49,5 +46,5 @@ test("the agent reaches the engine directly and the web through the proxy", asyn
   expect(tool?.name, JSON.stringify(steps)).toBe("webfetch");
   expect(seen.some((line) => line.startsWith("GET http://fetch.example.test/page"))).toBe(true);
   // the engine (127.0.0.1) and the app's own agent never went to the proxy
-  expect(seen.filter((line) => line.includes("127.0.0.1") || line.includes(`:${ENGINE}`) || line.includes(`:${AGENT}`))).toEqual([]);
+  expect(seen.filter((line) => line.includes("127.0.0.1") || line.includes(`:${new URL(env.engine).port}`) || line.includes(`:${new URL(env.agent).port}`))).toEqual([]);
 }, 120_000);

@@ -1,0 +1,22 @@
+{
+  "id": "3060ti-1080-1660s/qwen4",
+  "model": "qwen4",
+  "engine": "prism2",
+  "build": "cuda-12",
+  "hardware": {
+    "gpus": ["NVIDIA GeForce RTX 3060 Ti", "NVIDIA GeForce GTX 1080", "NVIDIA GeForce GTX 1660 SUPER"]
+  },
+  "env": {
+    "GGML_CUDA_CLOCK_KEEPER": "1"
+  },
+  "args": ["-ngl", "999", "-fa", "1", "-ctk", "q8_0", "-ctv", "q8_0", "--fit", "off", "--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "--spec-draft-n-ubatch", "32", "-ctkd", "f16", "-ctvd", "f16", "--no-mmproj-offload", "--image-min-tokens", "1024"],
+  "ctx": 131072,
+  "ub": 128,
+  "ts": "17,15,10",
+  "measurements": {
+    "date": "2026-12-06",
+    "decode_tok_s": 49.3,
+    "prefill_tok_s": 528,
+    "note": "[measurements] mango-tune on the three cards, temperature 0, 128 tokens, two repeats, nothing else running: decode 49.3 / 38.1 tok/s and prefill 528 / 508 tok/s at 1K / 32K tokens of context.\n[engine] prism2: llama.cpp b12986 with the prism patches (CUDA graphs below Ampere, the clock keeper GGML_CUDA_CLOCK_KEEPER, the mat-vec parameters for Pascal and Turing, built for the GTX 16 family without the tensor-core paths) and the two open upstream pull requests for Qwen4 (ggml-org/llama.cpp#33707 and #33682). It has no disk memory of the conversations: the manager keeps them.\n[table] The second file holds only the per-layer embedding table (11 GB). The engine keeps it on the processor and reads it from the disk as it needs it, never on a card, with -ngl 999 too: no -ot and no other argument are needed, and the cards are asked only for the first file (16 GiB).\n[ub] -ub 128: the compute buffers of this model grow with the context times the ubatch (the indexer): at 128K they are about 345 MiB per GPU with 128 and 560 with 512, and 128K only fits with 128.\n[mtp] The MTP head is inside the first file. n-max 1: n-max 2 gave only +1-9% and the CUDA crash of the MTP at depth 2 or more is open upstream (ggml-org/llama.cpp#33673). The draft's ubatch is 32 (--spec-draft-n-ubatch).\n[fit] --fit is on by default and would move weights to RAM without saying so: here an OOM must stay an OOM.\n[ts] In LAYERS. The middle layers of this quant are heavier (450 MiB against 350), so 17,15,10; the 1660 SUPER keeps the MTP block and the output."
+  }
+}

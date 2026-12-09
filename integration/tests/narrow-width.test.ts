@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { saveScreenshot, start, type Environment } from "./environment";
+import { photo, start, waitUntil, type Environment } from "./environment";
 import { resizeWindow } from "./window";
 
 setDefaultTimeout(180_000);
@@ -27,19 +27,10 @@ beforeAll(async () => {
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-async function waitUntil(condition: () => Promise<boolean>, what: string, ms = 30_000) {
-  const t0 = Date.now();
-  while (!(await condition().catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}\n${await p.evaluate("document.body.innerText.slice(-600)")}`);
-    await Bun.sleep(150);
-  }
-}
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
-const shot = async (name: string) => saveScreenshot(env, name, (await p.send("Page.captureScreenshot", { format: "png" })).result.data);
 
 const NAME = '[data-action="prompt-model"] .truncate';
 
@@ -61,7 +52,7 @@ test("a new conversation shows the model's name under the box at every width, wh
     expect(seen.text.length, `${width}px: the name`).toBeGreaterThan(0);
     expect(seen.width, `${width}px: the name is there to read, not a sliver (${seen.text})`).toBeGreaterThan(48);
     expect(seen.inside, `${width}px: the name is inside the box`).toBe(true);
-    if (width === 300 || width === 420) await shot(`01-new-conversation-${width}px`);
+    if (width === 300 || width === 420) await photo(p, `01-new-conversation-${width}px`);
   }
 });
 
@@ -71,7 +62,7 @@ test("the model can be changed from its name at 300 px, as the hint says", async
   const at = (await p.evaluate(`(() => { const r = document.querySelector('[data-action="prompt-model"]').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`)) as { x: number; y: number };
   for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
   await waitUntil(() => exists('[role="menu"], [role="listbox"], [data-component="model-selector-popover"]'), "the models menu");
-  await shot("02-model-menu-300px");
+  await photo(p, "02-model-menu-300px");
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await p.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
 });
@@ -87,6 +78,6 @@ test("the search box of the Home at 300 px: a placeholder that does not fit ends
     canvas.font = style.font;
     return { text: input.placeholder, needs: canvas.measureText(input.placeholder).width, has: input.clientWidth, overflow: style.textOverflow };
   })()`)) as { text: string; needs: number; has: number; overflow: string };
-  await shot("03-home-300px");
+  await photo(p, "03-home-300px");
   if (box.needs > box.has) expect(box.overflow, `«${box.text}» needs ${box.needs}px and has ${box.has}px`).toBe("ellipsis");
 });

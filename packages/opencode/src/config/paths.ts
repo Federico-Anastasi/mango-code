@@ -1,6 +1,5 @@
 export * as ConfigPaths from "./paths"
 
-import path from "path"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Global } from "@opencode-ai/core/global"
 import { unique } from "remeda"
@@ -39,7 +38,3 @@ export const directories = Effect.fn("ConfigPaths.directories")(function* (direc
     ...(Flag.OPENCODE_CONFIG_DIR ? [Flag.OPENCODE_CONFIG_DIR] : []),
   ])
 })
-
-export function fileInDirectory(dir: string, name: string) {
-  return [path.join(dir, `${name}.json`), path.join(dir, `${name}.jsonc`)]
-}

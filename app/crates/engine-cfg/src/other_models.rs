@@ -7,7 +7,7 @@ use crate::chat_template::{probe, Probe};
 use crate::catalog::{load_models, ModelCfg, ModelsFile, Origin};
 use crate::choices::Scope;
 use crate::general::{evaluate, Placement, AUTO_CTX};
-use crate::speed::{cpu_speed, Speed};
+use crate::speed::{cpu_speed_at, Speed};
 use crate::gguf::{active_permille, ends_too_early, model_memory, not_gguf, parse_header, parse_piece, read_header, GgufHeader, GgufMemory};
 use crate::hardware::{choose_build, Hardware};
 use crate::split::MIN_CTX;
@@ -321,6 +321,9 @@ impl Info {
     /// The entry's `memory`; an estimate keeps what the header lacked, for whoever reads the file.
     fn memory_json(&self) -> Value {
         let mut m = json!({ "kv_kib_token": self.memory.kv_kib_token, "state_mib": self.memory.state_mib });
+        if self.memory.looped {
+            m["looped"] = true.into();
+        }
         if let Some(missing) = &self.memory.estimated {
             m["estimated"] = missing.as_str().into();
         }
@@ -406,9 +409,10 @@ fn analyze_repo(paths: &Paths, hw: &Hardware, repo: &Repo, start: &dyn Fn(&HfFil
         );
     };
     let mut header = remote_header(paths, &sample.files[0], start, &STEPS, true)?;
-    for f in &sample.files[1..] {
-        header.add_piece(remote_header(paths, f, start, &PIECE_STEPS, false)?);
-    }
+    let later = sample.files[1..].iter().map(|f| remote_header(paths, f, start, &PIECE_STEPS, false)).collect::<Result<Vec<_>>>()?;
+    let on_cpu = join_pieces(&mut header, later);
+    // The other quantizations are made like the sample: with as many pieces, the same ones stay on the processor.
+    let on_cpu_of = |v: &Variant| if v.files.len() == on_cpu.len() { on_cpu.clone() } else { vec![false; v.files.len()] };
     let info = Info::from_header(&header);
     let encoder = image_encoder(&repo.files);
     let catalog = load_models(paths)?;
@@ -418,17 +422,19 @@ fn analyze_repo(paths: &Paths, hw: &Hardware, repo: &Repo, start: &dyn Fn(&HfFil
     let mut proposals = Vec::new();
     for v in &quantizations {
         let key = format!("hf-{}-{}", slug(&repo.id), slug(&v.name));
-        let entry = hf_entry(repo, &name, v, None, &info);
+        let on_cpu = on_cpu_of(v);
+        let read = v.files.iter().zip(&on_cpu).filter(|(_, &cpu)| !cpu).map(|(f, _)| f.size).sum();
+        let entry = hf_entry(repo, &name, v, &on_cpu, None, &info);
         let (placement, context, gpus, reason) = verdict(&catalog, hw, &scope, &entry)?;
         let with_images = match &encoder {
             None => None,
             Some(e) => {
-                let entry = hf_entry(repo, &name, v, Some(e), &info);
+                let entry = hf_entry(repo, &name, v, &on_cpu, Some(e), &info);
                 let (placement, context, gpus, reason) = verdict(&catalog, hw, &scope, &entry)?;
-                Some(WithImages { bytes: v.bytes() + e.size, placement, context, gpus, speed: speed_on(placement, v.bytes(), info.active_permille), reason, entry })
+                Some(WithImages { bytes: v.bytes() + e.size, placement, context, gpus, speed: speed_on(placement, read, info.active_permille, hw.cpu_bandwidth_mib_s), reason, entry })
             }
         };
-        proposals.push(Proposal { name: v.name.clone(), key, bytes: v.bytes(), placement, context, gpus, speed: speed_on(placement, v.bytes(), info.active_permille), reason, recommended: false, entry, with_images });
+        proposals.push(Proposal { name: v.name.clone(), key, bytes: v.bytes(), placement, context, gpus, speed: speed_on(placement, read, info.active_permille, hw.cpu_bandwidth_mib_s), reason, recommended: false, entry, with_images });
     }
     recommend(&mut proposals);
     Ok(Analysis { name, source: "hugging-face".into(), gated: repo.gated, estimated: info.memory.estimated.is_some(), variants: proposals, warnings: info.warnings() })
@@ -495,6 +501,21 @@ fn remote_header(paths: &Paths, file: &HfFile, start: &dyn Fn(&HfFile, Range<usi
     bail!("{}", tr!("Questo file è fatto in un modo che non riesco a leggere: «{}».", "This file is made in a way I can't read: «{}».", file.path))
 }
 
+/// Adds the tensors of the pieces after the first of a split model to its header, except those of a piece the engine keeps on
+/// the processor (`GgufHeader::stays_on_cpu`): they are not what the model reads for each token. Says which pieces stay on
+/// the processor, the first one included.
+fn join_pieces(header: &mut GgufHeader, later: Vec<GgufHeader>) -> Vec<bool> {
+    std::iter::once(false)
+        .chain(later.into_iter().map(|piece| {
+            let on_cpu = piece.stays_on_cpu();
+            if !on_cpu {
+                header.add_piece(piece);
+            }
+            on_cpu
+        }))
+        .collect()
+}
+
 /// A file whose header can't be read: not a GGUF at all, or a damaged one.
 fn unreadable(name: &str, e: anyhow::Error) -> anyhow::Error {
     let phrase = if not_gguf(&e) {
@@ -512,11 +533,13 @@ pub fn analyze_local(paths: &Paths, hw: &Hardware, path: &Path) -> Result<Analys
     let pieces = local_pieces(path)?;
     let (mut header, size) = read_local(&pieces[0], true)?;
     let mut sizes = vec![size];
+    let mut later = Vec::new();
     for p in &pieces[1..] {
         let (h, size) = read_local(p, false)?;
-        header.add_piece(h);
+        later.push(h);
         sizes.push(size);
     }
+    let on_cpu = join_pieces(&mut header, later);
     let file_name = shown_name(path);
     if header.arch == "clip" {
         bail!(
@@ -531,9 +554,21 @@ pub fn analyze_local(paths: &Paths, hw: &Hardware, path: &Path) -> Result<Analys
     let first = shown_name(&pieces[0]);
     let name = piece(&first).map_or_else(|| first.strip_suffix(".gguf").unwrap_or(&first).to_string(), |(base, _, _)| base.to_string());
     let bytes: u64 = sizes.iter().sum();
+    let read: u64 = sizes.iter().zip(&on_cpu).filter(|(_, &cpu)| !cpu).map(|(size, _)| size).sum();
     let key = format!("local-{}", slug(&name));
     let entry = |encoder: Option<&HfFile>| {
-        let mut files: Vec<Value> = pieces.iter().zip(&sizes).map(|(p, size)| json!({ "path": p.display().to_string(), "size": size })).collect();
+        let mut files: Vec<Value> = pieces
+            .iter()
+            .zip(&sizes)
+            .zip(&on_cpu)
+            .map(|((p, size), &cpu)| {
+                let mut file = json!({ "path": p.display().to_string(), "size": size });
+                if cpu {
+                    file["on_cpu"] = true.into();
+                }
+                file
+            })
+            .collect();
         let mut entry = json!({ "label": name, "kind": "File on this computer", "gguf": pieces[0].display().to_string(), "origin": "local", "memory": info.memory_json() });
         info.describe(&mut entry);
         if let Some(e) = encoder {
@@ -549,12 +584,12 @@ pub fn analyze_local(paths: &Paths, hw: &Hardware, path: &Path) -> Result<Analys
         Some(e) => {
             let entry = entry(Some(&e));
             let (placement, context, gpus, reason) = verdict(&catalog, hw, &scope, &entry)?;
-            Some(WithImages { bytes: bytes + e.size, placement, context, gpus, speed: speed_on(placement, bytes, info.active_permille), reason, entry })
+            Some(WithImages { bytes: bytes + e.size, placement, context, gpus, speed: speed_on(placement, read, info.active_permille, hw.cpu_bandwidth_mib_s), reason, entry })
         }
     };
     let entry = entry(None);
     let (placement, context, gpus, reason) = verdict(&catalog, hw, &scope, &entry)?;
-    let proposal = Proposal { name: name.clone(), key, bytes, placement, context, gpus, speed: speed_on(placement, bytes, info.active_permille), reason, recommended: true, entry, with_images };
+    let proposal = Proposal { name: name.clone(), key, bytes, placement, context, gpus, speed: speed_on(placement, read, info.active_permille, hw.cpu_bandwidth_mib_s), reason, recommended: true, entry, with_images };
     Ok(Analysis { name, source: "local".into(), gated: false, estimated: info.memory.estimated.is_some(), variants: vec![proposal], warnings: info.warnings() })
 }
 
@@ -697,8 +732,9 @@ pub fn add(paths: &Paths, key: &str, mut entry: Value) -> Result<Added> {
 }
 
 /// The band of a model of `weights` bytes, if it runs on the processor; a MoE reads only `active_permille` of them.
-fn speed_on(placement: Option<Placement>, weights: u64, active_permille: Option<u64>) -> Option<Speed> {
-    (placement == Some(Placement::Cpu)).then(|| cpu_speed(weights * active_permille.unwrap_or(1000) / 1000))
+/// `bandwidth_mib_s`: the one measured on this processor, if any (`Hardware::cpu_bandwidth_mib_s`).
+fn speed_on(placement: Option<Placement>, weights: u64, active_permille: Option<u64>, bandwidth_mib_s: Option<u64>) -> Option<Speed> {
+    (placement == Some(Placement::Cpu)).then(|| cpu_speed_at(weights * active_permille.unwrap_or(1000) / 1000, bandwidth_mib_s))
 }
 
 /// Whether the model `entry` fits `hw` (without the cards the user leaves out, which `scope` names), where, with what
@@ -711,7 +747,7 @@ fn verdict(catalog: &ModelsFile, hw: &Hardware, scope: &Scope, entry: &Value) ->
 }
 
 /// A Hugging Face model's entry: where it is downloaded from (repo, revision, files with hash) and what it asks of memory.
-fn hf_entry(repo: &Repo, name: &str, v: &Variant, images: Option<&HfFile>, info: &Info) -> Value {
+fn hf_entry(repo: &Repo, name: &str, v: &Variant, on_cpu: &[bool], images: Option<&HfFile>, info: &Info) -> Value {
     // On disk the files live in `<owner>/<repo>/`; in the repo they may be in a folder.
     let file = |f: &HfFile| {
         let mut o = json!({ "path": format!("{}/{}", repo.id, f.path), "size": f.size, "sha256": f.sha256 });
@@ -720,7 +756,12 @@ fn hf_entry(repo: &Repo, name: &str, v: &Variant, images: Option<&HfFile>, info:
         }
         o
     };
-    let mut files: Vec<Value> = v.files.iter().map(file).collect();
+    let mut files: Vec<Value> = v.files.iter().map(file).zip(on_cpu).map(|(mut f, &cpu)| {
+        if cpu {
+            f["on_cpu"] = true.into();
+        }
+        f
+    }).collect();
     let mut entry = json!({
         "label": format!("{name} · {}", v.name), "quant": v.name, "kind": "Hugging Face", "origin": "hugging-face",
         "gguf": files[0]["path"], "repo": repo.id, "revision": repo.revision, "memory": info.memory_json(),
@@ -1030,10 +1071,10 @@ mod tests {
         let t = Fake::small();
         t.save();
         let g = write_gguf(&t.paths.models, "example.gguf", None);
-        let a = analyze_test(&t, &pc(vec![], 9728), &test_repo(), &g);
+        let a = analyze_test(&t, &pc(vec![], 9238), &test_repo(), &g);
         let v = &a.variants[0];
         assert_eq!((v.context, v.with_images.as_ref().unwrap().context), (Some(40960), Some(32768)));
-        let a = analyze_test(&t, &pc(vec![], 9216), &test_repo(), &g);
+        let a = analyze_test(&t, &pc(vec![], 8726), &test_repo(), &g);
         let im = a.variants[0].with_images.as_ref().unwrap();
         assert_eq!((im.placement, im.context), (None, None), "with images it does not fit");
     }
@@ -1097,8 +1138,8 @@ mod tests {
         let (cpu, small) = (pc(vec![], 32_768), pc(vec![], 1024));
         let contexts: Vec<_> = analyze_test(&t, &card, &test_repo(), &g).variants.iter().map(|v| v.context).collect();
         // the test model holds 40,960 tokens, less than 64,000: that is the context «Automatic» wants of it
-        assert_eq!(contexts, [Some(40_960), Some(32_768), Some(40_960)]);
-        assert_eq!(proposed(&card, test_repo().files), ["Q4_K_M"], "Q8_0 fits the 8 GB card too, but with less context");
+        assert_eq!(contexts, [Some(40_960), Some(40_960), Some(40_960)]);
+        assert_eq!(proposed(&card, test_repo().files), ["Q8_0"], "BF16 fits the 8 GB card too, but is never proposed");
         let big = pc(vec![crate::hardware::fixture::nvidia(0, "NVIDIA GeForce RTX 4090", 24_564, (8, 9), (12, 6))], 32_768);
         assert_eq!(proposed(&big, test_repo().files), ["Q8_0"], "BF16 fits the card too, but is never proposed");
         assert_eq!(proposed(&cpu, test_repo().files), ["Q4_K_M"], "Q8_0 and BF16 fit too, but are slower");
@@ -1246,6 +1287,32 @@ mod tests {
         assert_eq!(a.variants[0].bytes, 2 * GIB);
     }
 
+    /// The piece that holds only the per-layer embedding table is the one the engine keeps on the processor: the entry says so,
+    /// and the cards are asked only for the rest. A quantization with as many pieces has its second marked too, without
+    /// reading its header.
+    #[test]
+    fn the_piece_the_engine_keeps_on_the_processor_is_marked_and_takes_no_card_memory() {
+        let t = Fake::small();
+        t.save();
+        let d = tempfile::tempdir().unwrap();
+        let first = write_gguf(d.path(), "1.gguf", None);
+        let table = d.path().join("2.gguf");
+        test_util::write_with(&table, "", &[("split.no", 1)], &[], &[], &[("per_layer_token_embd.weight", 4096)]);
+        let data = [std::fs::read(&first).unwrap(), std::fs::read(&table).unwrap()];
+        let mut repo = test_repo();
+        repo.files = ["Q3", "Q4"].into_iter().flat_map(|q| [f(&format!("{q}/m-{q}-00001-of-00002.gguf"), 1.0), f(&format!("{q}/m-{q}-00002-of-00002.gguf"), 8.0)]).collect();
+        let card = pc(vec![crate::hardware::fixture::nvidia(0, "NVIDIA GeForce RTX 3060 Ti", 5000, (8, 6), (12, 6))], 32_768);
+        let a = analyze_repo(&t.paths, &card, &repo, &|file, r| Ok(part(&data[usize::from(file.path.contains("00002-of"))], r))).unwrap();
+        for v in &a.variants {
+            assert_eq!(v.entry["files"][1]["on_cpu"], true, "{}", v.name);
+            assert!(v.entry["files"][0].get("on_cpu").is_none(), "{}", v.name);
+            assert_eq!(v.bytes, 9 * GIB);
+            assert_eq!(v.placement, Some(Placement::Gpu), "{}: {}", v.name, v.reason);
+        }
+        // the table adds nothing to the memory the model asks: 36 layers of 2.5 KiB of cache
+        assert_eq!(a.variants[0].entry["memory"], json!({ "kv_kib_token": 90, "state_mib": 0 }));
+    }
+
     #[test]
     fn an_added_model_appears_among_the_users_with_the_memory_verdict() {
         let t = Fake::small();
@@ -1378,6 +1445,24 @@ mod tests {
         // like the whole hybrid: 2 attention layers (8 KiB), 2 recurrent ones (7 MiB)
         assert_eq!(v.entry["memory"], json!({ "kv_kib_token": 8, "state_mib": 7 }));
         assert!(!a.estimated && a.warnings.is_empty(), "{a:?}");
+    }
+
+    /// The piece of a split model on the computer that holds only the per-layer embedding table is marked in the entry.
+    #[test]
+    fn a_piece_on_the_computer_that_the_engine_keeps_on_the_processor_is_marked() {
+        let t = Fake::small();
+        t.save();
+        let d = tempfile::tempdir().unwrap();
+        let first = d.path().join("Table-Q4_K_M-00001-of-00002.gguf");
+        test_util::write_with(&first, "qwen35", &HYBRID, &[], &[], &[("blk.0.ssm_out.weight", 300), ("blk.1.attn_k.weight", 500), ("blk.2.ssm_out.weight", 400), ("blk.3.attn_k.weight", 600)]);
+        let second = d.path().join("Table-Q4_K_M-00002-of-00002.gguf");
+        test_util::write_with(&second, "", &[("split.no", 1)], &[], &[], &[("per_layer_token_embd.weight", 4096)]);
+
+        let v = &analyze_local(&t.paths, &pc(vec![], 8192), &first).unwrap().variants[0];
+
+        assert_eq!(v.entry["files"][1]["on_cpu"], true);
+        assert!(v.entry["files"][0].get("on_cpu").is_none());
+        assert_eq!(v.entry["memory"], json!({ "kv_kib_token": 8, "state_mib": 7 }));
     }
 
     /// An image encoder (`clip`) written for the tests.
@@ -1709,9 +1794,9 @@ mod tests {
     #[test]
     fn a_moe_on_the_processor_is_as_fast_as_what_it_reads() {
         let cpu = Some(Placement::Cpu);
-        assert_eq!(speed_on(cpu, 6 * GIB, None), Some(Speed::Slow), "dense: all the weights are read");
-        assert_eq!(speed_on(cpu, 6 * GIB, Some(625)), Some(Speed::Fair));
-        assert_eq!(speed_on(None, 6 * GIB, Some(625)), None);
+        assert_eq!(speed_on(cpu, 6 * GIB, None, None), Some(Speed::Slow), "dense: all the weights are read");
+        assert_eq!(speed_on(cpu, 6 * GIB, Some(625), None), Some(Speed::Fair));
+        assert_eq!(speed_on(None, 6 * GIB, Some(625), None), None);
     }
 
     #[test]

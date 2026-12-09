@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { photo, start, waitUntil, type Environment } from "./environment";
 
 setDefaultTimeout(240_000);
 
@@ -20,16 +20,6 @@ fs.writeFileSync(path.join(site, "a.txt"), "x");
 let env: Environment;
 let p: Page;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 10_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) {
-      const page = await p.evaluate("document.body.innerText.slice(-900)").catch(() => "");
-      throw new Error(["waited too long for: " + what, "--- the page ---", page, "--- console ---", ...p.console.slice(-4)].join("\n"));
-    }
-    await Bun.sleep(150);
-  }
-}
 const body = () => p.evaluate("document.body.textContent") as Promise<string>;
 const rows = () => p.evaluate(`[...document.querySelectorAll('[data-component="home-session-row"]')].map((r) => r.textContent.trim())`) as Promise<string[]>;
 const listed = (title: string) => async () => (await rows()).some((row) => row.includes(title));
@@ -39,14 +29,6 @@ const json = { "content-type": "application/json" };
 const create = async (title: string) => ((await (await fetch(url(), { method: "POST", headers: json, body: JSON.stringify({ title }) })).json()) as { id: string }).id;
 const patch = (id: string, change: object) => fetch(url(`/${id}`), { method: "PATCH", headers: json, body: JSON.stringify(change) });
 
-/** A picture of the window in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set. */
-async function shot(name: string) {
-  const folder = process.env.MANGO_TEST_SCREENSHOTS;
-  if (!folder) return;
-  fs.mkdirSync(folder, { recursive: true });
-  const taken = await p.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(folder, `${name}.png`), Buffer.from(taken.result.data, "base64"));
-}
 
 beforeAll(async () => {
   env = await start([{ text: "Here I am." }], { window: true, args: [`${site}\\.`] });
@@ -63,12 +45,12 @@ afterAll(() => {
 test("a conversation made, renamed, archived, restored and deleted by another client follows in the Home without a reload", async () => {
   await p.send("Page.navigate", { url: `${env.agent}/` });
   await waitUntil(async () => (await body()).includes("Nessuna conversazione ancora"), "the Home with no conversation");
-  await shot("01-home-empty");
+  await photo(p, "01-home-empty");
 
   const id = await create("Made by the phone");
   await waitUntil(listed("Made by the phone"), "the conversation made by another client in the Home");
   expect(await body(), "the empty line is gone").not.toContain("Nessuna conversazione ancora");
-  await shot("02-home-conversation-from-another-client");
+  await photo(p, "02-home-conversation-from-another-client");
 
   await patch(id, { title: "Renamed by the phone" });
   await waitUntil(listed("Renamed by the phone"), "the new name in the Home");
@@ -96,6 +78,6 @@ test("the title of a conversation open in a tab follows a rename by another clie
   await waitUntil(tabTitle("Open in a tab"), "the conversation open");
   await patch(id, { title: "Renamed while open" });
   await waitUntil(tabTitle("Renamed while open"), "the new title where the conversation is open");
-  await shot("03-open-conversation-renamed-by-another-client");
+  await photo(p, "03-open-conversation-renamed-by-another-client");
   expect(p.console.filter((c) => c.startsWith("EXCEPTION"))).toEqual([]);
 });

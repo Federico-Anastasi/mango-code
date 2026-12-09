@@ -313,7 +313,7 @@ describe("session HttpApi", () => {
           data: { message: `Message not found: ${missingMessage}` },
         })
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -385,7 +385,7 @@ describe("session HttpApi", () => {
           })).data,
         ).toMatchObject([{ type: "assistant" }])
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.live("uses the persisted session directory for prompt requests", () =>
@@ -518,7 +518,7 @@ describe("session HttpApi", () => {
           message: "Invalid cursor",
         })
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -558,7 +558,7 @@ describe("session HttpApi", () => {
         expect(prompt.status).toBe(404)
         expect(yield* responseJson(prompt)).toEqual(expected)
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -633,7 +633,7 @@ describe("session HttpApi", () => {
         )
         expect(message).toMatchObject({ id: wakeID, type: "user" })
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -660,7 +660,7 @@ describe("session HttpApi", () => {
           service: "session.wait",
         })
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -695,7 +695,7 @@ describe("session HttpApi", () => {
         expect((contextBody as { ref?: unknown }).ref).toMatch(/^err_[0-9a-f-]{8}$/)
         expect(JSON.stringify(contextBody)).not.toContain("assistant")
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -713,7 +713,7 @@ describe("session HttpApi", () => {
         expect(response.status).toBe(200)
         expect((yield* json<Session.Info>(response)).summary?.diffs).toEqual([{ additions: 1, deletions: 0 }])
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   // mango-code: a picture is asked in the person's words; what cannot be drawn is refused before a turn is written.
@@ -744,7 +744,7 @@ describe("session HttpApi", () => {
         for (const body of refused) expect((yield* ask(body)).status).toBe(400)
         expect(yield* Session.use.messages({ sessionID: session.id })).toHaveLength(0)
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   // mango-code: in the app a folder too broad to be a project (here, the OneDrive folder) gets no conversation.
@@ -770,7 +770,30 @@ describe("session HttpApi", () => {
           }
         }
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
+  )
+
+  // The folder that holds the projects is broad too, but conversations already made in it keep working.
+  it.instance(
+    "creates a session in the folder that holds the projects",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const before = { git: process.env.MANGO_PROJECTS_GIT, folder: process.env.MANGO_PROJECTS_FOLDER }
+        process.env.MANGO_PROJECTS_GIT = "1"
+        process.env.MANGO_PROJECTS_FOLDER = test.directory
+        try {
+          const allowed = yield* request(SessionPaths.create, { method: "POST", headers })
+          expect(allowed.status).toBe(200)
+        } finally {
+          for (const [name, value] of [["MANGO_PROJECTS_GIT", before.git], ["MANGO_PROJECTS_FOLDER", before.folder]] as const) {
+            if (value === undefined) delete process.env[name]
+            else process.env[name] = value
+          }
+        }
+      }),
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -846,7 +869,7 @@ describe("session HttpApi", () => {
           }),
         ).toBe(true)
       }),
-    { git: true, config: { formatter: false, lsp: false, share: "disabled" } },
+    { git: true, config: { formatter: false, share: "disabled" } },
   )
 
   it.instance(
@@ -878,7 +901,7 @@ describe("session HttpApi", () => {
         expect(messages.status).toBe(200)
         expect(yield* getWorkspaceID(created.id)).toEqual({ workspaceID: workspace.id })
       }),
-    { git: true, config: { formatter: false, lsp: false, share: "disabled" } },
+    { git: true, config: { formatter: false, share: "disabled" } },
   )
 
   it.instance(
@@ -898,7 +921,7 @@ describe("session HttpApi", () => {
         expect(response.status).toBe(200)
         expect((yield* json<Session.Info>(response)).time.archived).toBe(-1)
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -934,7 +957,7 @@ describe("session HttpApi", () => {
         expect(sessions).toContain(pathSession.id)
         expect(sessions).not.toContain(pathlessSession.id)
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -958,7 +981,7 @@ describe("session HttpApi", () => {
         const global = yield* requestJson<Session.Info[]>(`${ExperimentalPaths.session}?${globalQuery}`, { headers })
         expect(global.map((item) => item.id)).toContain(created.id)
       }),
-    { git: true, config: { formatter: false, lsp: false, share: "disabled" } },
+    { git: true, config: { formatter: false, share: "disabled" } },
   )
 
   it.instance(
@@ -983,7 +1006,7 @@ describe("session HttpApi", () => {
           expect({ spelling, ids: listed.map((item) => item.id) }).toEqual({ spelling, ids: [created.id] })
         }
       }),
-    { git: true, config: { formatter: false, lsp: false, share: "disabled" } },
+    { git: true, config: { formatter: false, share: "disabled" } },
     { timeout: 15000 },
   )
 
@@ -1005,7 +1028,7 @@ describe("session HttpApi", () => {
         const listed = yield* requestJson<Session.Info[]>(`${SessionPaths.list}?${query}`, { headers })
         expect(listed.map((item) => item.id)).toContain(driveRootSession.id)
       }),
-    { git: true, config: { formatter: false, lsp: false, share: "disabled" } },
+    { git: true, config: { formatter: false, share: "disabled" } },
     { timeout: 15000 },
   )
 
@@ -1026,7 +1049,7 @@ describe("session HttpApi", () => {
         expect(response.headers["link"]).toContain("limit=1")
         expect(response.headers["access-control-expose-headers"]?.toLowerCase()).toContain("x-next-cursor")
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -1071,7 +1094,7 @@ describe("session HttpApi", () => {
           ),
         ).toBe(true)
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -1097,7 +1120,7 @@ describe("session HttpApi", () => {
 
         expect(response.status).toBe(400)
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 
   it.instance(
@@ -1142,6 +1165,6 @@ describe("session HttpApi", () => {
           message: `Permission request not found: ${permissionID}`,
         })
       }),
-    { git: true, config: { formatter: false, lsp: false } },
+    { git: true, config: { formatter: false } },
   )
 })

@@ -4,9 +4,9 @@
 //! someone holds it.
 
 use std::net::SocketAddr;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS};
-use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
 
 const AF_INET: u32 = 2;
 
@@ -36,6 +36,20 @@ impl Drop for Process {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.h) };
     }
+}
+
+/// When the process `pid` started (Windows' own count, in 100 ns), if it is still running: the number alone is reused, the number
+/// with this moment is one process.
+pub fn running_since(pid: u32) -> Option<u64> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let (mut created, mut other) = (FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }, FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 });
+    let times = unsafe { GetProcessTimes(h, &mut created, &mut other, &mut other, &mut other) };
+    let running = unsafe { WaitForSingleObject(h, 0) } != WAIT_OBJECT_0;
+    unsafe { CloseHandle(h) };
+    (times != 0 && running).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 /// The process that holds the `client` end of the connection to `server` (both on 127.0.0.1).
@@ -84,5 +98,22 @@ mod tests {
         child.kill().unwrap();
         let _ = child.wait();
         assert!(!p.alive());
+    }
+
+    #[test]
+    fn a_process_is_known_by_its_number_and_the_moment_it_started() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0000_0008)
+            .spawn().unwrap();
+        let started = running_since(child.id()).unwrap();
+        assert_eq!(running_since(child.id()), Some(started));
+        assert_ne!(running_since(std::process::id()), Some(started));
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert_eq!(running_since(child.id()), None);
     }
 }

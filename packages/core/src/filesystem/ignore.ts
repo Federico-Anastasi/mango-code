@@ -47,6 +47,9 @@ const FILES = [
 
 export const PATTERNS = [...FILES, ...FOLDERS]
 
+/** The same, as globs for ripgrep: a bare folder name matches a folder of that name at any depth, as in a gitignore. */
+export const GLOBS = [...FILES, ...[...FOLDERS].map((folder) => `**/${folder}`)]
+
 export function match(filepath: string, opts?: { extra?: string[]; whitelist?: string[] }) {
   for (const pattern of opts?.whitelist || []) {
     if (Glob.match(pattern, filepath)) return false

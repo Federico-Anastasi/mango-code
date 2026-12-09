@@ -4,13 +4,13 @@
 import { Tag } from "@opencode-ai/ui/v2/badge-v2"
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { ProgressBarV2 } from "@opencode-ai/ui/v2/progress-bar-v2"
-import { formatFileSize } from "@opencode-ai/session-ui/project-file"
 import { type Component, createMemo, createSignal, For, Match, Show, Switch } from "solid-js"
 import { useLanguage } from "@/context/language"
 import type { MangoMovePreview, MangoPlacePreview } from "@/utils/mango-desktop"
-import { diskDrive, type CatalogEntry, type Computer } from "@/utils/mango-state"
+import type { CatalogEntry, Computer } from "@/utils/mango-state"
 import { SettingsRowV2 } from "../settings-v2/parts/row"
 import { createCommands, useControl } from "./control"
+import { diskSpace } from "./lines"
 import { folderAsk, modelAsk, moveOf, moveProgress, pathParts, type MoveAsk } from "./move"
 
 /** A sentence with its paths in the code font. */
@@ -112,7 +112,10 @@ export const ModelsFolder: Component<{ disk: Computer["disk"] }> = (props) => {
 
   const choose = () =>
     commands.run("folder", async () => {
-      const picked = await window.__MANGO_DESKTOP__?.pickDirectories({ title: language.t("settings.computer.modelsFolder") })
+      const picked = await window.__MANGO_DESKTOP__?.pickDirectories({
+        title: language.t("settings.computer.modelsFolder"),
+        directory: path(),
+      })
       const folder = picked?.[0]
       if (!folder) return
       const preview = await api()?.preview(folder)
@@ -153,10 +156,7 @@ export const ModelsFolder: Component<{ disk: Computer["disk"] }> = (props) => {
                       <>
                         <WithPaths text={path()} paths={[path()]} />
                         {" · "}
-                        {language.t("settings.computer.modelsFolder.size", {
-                          size: formatFileSize(props.disk.used_bytes, language.intl()),
-                          drive: diskDrive(props.disk.path),
-                        })}
+                        {diskSpace(props.disk, language.t, language.intl())}
                       </>
                     }
                   >
@@ -216,7 +216,7 @@ export const ModelsFolder: Component<{ disk: Computer["disk"] }> = (props) => {
               {language.t("settings.move.restart")}
             </ButtonV2>
           </Match>
-          <Match when={mine()?.status !== "restarting" && !dir.state()?.pinned}>
+          <Match when={mine()?.status !== "restarting" && dir.changeable()}>
             <ButtonV2
               variant="neutral"
               disabled={!api() || commands.busy("folder") || dir.busy()}
@@ -289,6 +289,7 @@ export function createModelMove(model: () => CatalogEntry, run: <T>(command: () 
           : (
               await window.__MANGO_DESKTOP__?.pickDirectories({
                 title: language.t("settings.move.model.pick", { name: model().label }),
+                directory: model().placedIn ?? home(),
               })
             )?.[0]
         if (!folder) return

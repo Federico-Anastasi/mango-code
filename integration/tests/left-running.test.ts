@@ -12,8 +12,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { MangoCode, find } from "../client/mango-code";
-import { start, type Environment } from "./environment";
-import { page } from "./cdp";
+import { b64, type Environment, start, waitUntil } from "./environment";
+import { windowPage } from "./cdp";
 
 type Running = { pid: number; started: number; name: string; command: string; asked: string };
 const list = async (env: Environment, sessionID: string): Promise<Running[]> =>
@@ -38,10 +38,6 @@ function environment(script: unknown[], prepare?: (project: string) => void, opt
   }, 200_000);
   afterAll(() => {
     box.env?.close();
-    Bun.sleepSync(1500);
-    try {
-      if (box.env) fs.rmSync(box.env.root, { recursive: true, force: true });
-    } catch {}
   });
   return box;
 }
@@ -81,9 +77,12 @@ describe("PowerShell", () => {
 
 const GIT_BASH = "C:\\Program Files\\Git\\bin\\bash.exe";
 
+const shellFolder = fs.mkdtempSync(path.join(os.tmpdir(), "left-running-"));
+afterAll(() => fs.rmSync(shellFolder, { recursive: true, force: true }));
+
 /** A config file of the agent's that chooses Git Bash, in a temporary folder of this test. */
 function shellConfig() {
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "left-running-")), "opencode.json");
+  const file = path.join(shellFolder, "opencode.json");
   fs.writeFileSync(file, JSON.stringify({ shell: GIT_BASH }));
   return file;
 }
@@ -140,16 +139,12 @@ describe("in the window", () => {
   test("the side panel of the conversation lists the program it left running, and «Ferma» ends it", async () => {
     const env = box.env!;
     const mc = box.mc!;
-    const p = await page(env.cdp!, (t) => t.url.startsWith(env.agent), 120_000);
+    const p = await windowPage(env.cdp!, env.agent, 120_000);
     const id = await mc.createSession(env.project, { title: "left running" });
     const click = async (selector: string) => {
       const at = await p.evaluate(`(() => { const q = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect(); return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 }; })()`);
       if (!at) throw new Error(`not on the page: ${selector}`);
       for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-    };
-    const until = async (what: string, condition: () => Promise<boolean>, ms = 30_000) => {
-      for (let t = 0; t < ms && !(await condition().catch(() => false)); t += 250) await Bun.sleep(250);
-      expect(await condition(), what).toBe(true);
     };
     let left: Running[] = [];
     try {
@@ -157,19 +152,18 @@ describe("in the window", () => {
       }
       left = await list(env, id);
       expect(left.map((item) => item.name.toLowerCase())).toEqual(["ping.exe"]);
-      const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(env.project))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-      await p.send("Page.navigate", { url: `${env.agent}/${b64}/session/${id}` });
-      await until("the conversation", async () => (await p.evaluate(`document.body.innerText`)).includes("Started."));
+      await p.send("Page.navigate", { url: `${env.agent}/${b64(env.project)}/session/${id}` });
+      await waitUntil(async () => (await p.evaluate(`document.body.innerText`)).includes("Started."), "the conversation", 30_000);
       // the list is in the side panel, which the user opens from the top bar
       await click('[aria-controls="review-panel"]');
-      await until("the list of the programs", async () => (await p.evaluate(`!!document.querySelector('[data-component="running-programs"] [data-slot="running-program"]')`)) as boolean);
+      await waitUntil(async () => (await p.evaluate(`!!document.querySelector('[data-component="running-programs"] [data-slot="running-program"]')`)) as boolean, "the list of the programs", 30_000);
       expect(await p.evaluate(`document.querySelector('[data-component="running-programs"]').innerText`)).toContain("PING.EXE");
       expect(await p.evaluate(`document.querySelector('[data-component="running-programs"]').innerText`)).toContain("Ferma");
       expect(alive(left[0].pid)).toBe(true);
 
       await click('[data-component="running-programs"] [data-slot="running-program"] button');
-      await until("the program ended", async () => !alive(left[0].pid));
-      await until("the list empty", async () => !(await p.evaluate(`!!document.querySelector('[data-component="running-programs"]')`)));
+      await waitUntil(async () => !alive(left[0].pid), "the program ended", 30_000);
+      await waitUntil(async () => !(await p.evaluate(`!!document.querySelector('[data-component="running-programs"]')`)), "the list empty", 30_000);
       expect(await list(env, id)).toEqual([]);
     } finally {
       cleanup(left);

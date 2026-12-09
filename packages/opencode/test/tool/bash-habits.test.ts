@@ -80,6 +80,12 @@ describe("BashHabits.notes", () => {
     expect(notes("echo head; git grep tail; Get-Command which")).toEqual([])
   })
 
+  test("explains a heredoc that was not rewritten, whatever its text holds", () => {
+    expect(notes("cat > x.sh << EOF\necho don't $HOME\nEOF")[0]).toContain("no heredoc")
+    expect(notes("cat > a.txt << 'EOF'\nfirst\n'@ then\nEOF")[0]).toContain("no heredoc")
+    expect(notes("echo \"a << b\"\nWrite-Output 'x'")).toEqual([])
+  })
+
   test("explains a heredoc", () => {
     const list = notes("cat > test-import.mjs << 'EOF'\nconsole.log(1)\nEOF", "pwsh", ["cat"])
     expect(list).toHaveLength(1)
@@ -129,6 +135,74 @@ describe("BashHabits.adapt", () => {
     expect(run("python3 -m http.server")).toBe("python -m http.server")
     expect(run("python3 x.py", ["python", "python3"])).toBe("python3 x.py")
     expect(run("python3 x.py", [])).toBe("python3 x.py")
+  })
+
+  const write = (target: string, text: string, how = "Write") =>
+    `[IO.File]::${how}AllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(${target}), @'\n${text}\n'@)`
+
+  test("writes a heredoc to the file as a here-string, with every form of the redirection", () => {
+    const body = "<p>don't</p>\n\nend"
+    const text = `${body}\n`
+    const expected = `${write("'index.html'", text)}\n`
+    expect(adapt(`cat > index.html << 'EOF'\n${body}\nEOF`)).toEqual({ command: expected, notes: [] })
+    for (const head of ["cat << 'EOF' > index.html", "cat <<'EOF' >index.html", "cat >index.html <<EOF", 'cat << "EOF" > index.html', "cat <<\\EOF > index.html"])
+      expect(run(`${head}\n${body}\nEOF`)).toBe(expected)
+    expect(run(`cat >> "my notes.md" << 'EOF'\nmore\nEOF`)).toBe(`${write('"my notes.md"', "more\n", "Append")}\n`)
+    expect(run("cat > a.txt << 'EOF'\nEOF")).toBe(`${write("'a.txt'", "")}\n`)
+  })
+
+  test("a file name with a separator in it stays whole", () => {
+    expect(run(`cat > "a;b && c.txt" << 'EOF'\nx\nEOF`)).toBe(`${write('"a;b && c.txt"', "x\n")}\n`)
+  })
+
+  test("takes the tabs off the lines of a heredoc that starts with `<<-`", () => {
+    expect(run("cat <<- EOF > a.txt\n\tone\n\t\ttwo\n\tEOF")).toBe(`${write("'a.txt'", "one\ntwo\n")}\n`)
+  })
+
+  test("leaves what follows the heredoc, and the statements around it, in place", () => {
+    expect(run("cd site && cat > a.txt << 'EOF'\nx\nEOF\nls -la")).toBe(`cd site && ${write("'a.txt'", "x\n")}\nGet-ChildItem -Force`)
+    expect(run("echo before; cat > a.txt << 'EOF'\nx && y; z\nEOF\necho after")).toBe(`echo before; ${write("'a.txt'", "x && y; z\n")}\necho after`)
+    expect(run("cat > a.txt << 'ONE'\n1\nONE\ncat > b.txt << 'TWO'\n2\nTWO")).toBe(`${write("'a.txt'", "1\n")}\n${write("'b.txt'", "2\n")}\n`)
+  })
+
+  test("pipes a heredoc into the program that reads it, or into what follows", () => {
+    expect(run("python3 - << 'PY'\nprint(1)\nPY")).toBe("@'\nprint(1)\n'@ | python -\n")
+    expect(run("cat << 'EOF' | grep -i b\nA\nB\nEOF")).toBe("@'\nA\nB\n'@ | Select-String -Pattern b\n")
+    expect(run("cat << 'EOF'\nA\nEOF")).toBe("@'\nA\n'@\n")
+  })
+
+  test("takes a Unix path of the head line, not the text of the heredoc", () => {
+    const got = adapt("cat > /tmp/out.txt << 'EOF'\nsee /home/user/bike-shop/a and /tmp/b\nEOF")
+    expect(got.command).toBe(`${write("'C:/Users/name/Desktop/bike-shop/out.txt'", "see /home/user/bike-shop/a and /tmp/b\n")}\n`)
+    expect(got.notes[0]).toContain("`/tmp/out.txt` is not a path here")
+  })
+
+  test("a project folder with a space stays one path in the file a heredoc writes", () => {
+    const spaced = BashHabits.adapt({ command: "cat > /tmp/out.txt << 'EOF'\nhi\nEOF", directory: "C:\\Users\\John Doe\\Desktop\\shop", missing: () => true })
+    expect(spaced.command).toBe(`${write('"C:/Users/John Doe/Desktop/shop/out.txt"', "hi\n")}\n`)
+  })
+
+  test("leaves a heredoc inside a compound statement of bash, and a here-string of bash, to the note", () => {
+    for (const command of [
+      "for f in a b; do cat > $f.txt << 'EOF'\nx\nEOF\ndone",
+      "if true; then cat > a.txt << 'EOF'\nx\nEOF\nfi",
+      "x=$(cat << 'EOF'\nhello\nEOF\n)",
+    ]) {
+      expect(adapt(command).command).toBe(command)
+      expect(BashHabits.notes({ command, shell: "powershell", missing: () => true })[0]).toContain("no heredoc")
+    }
+    expect(run('grep foo <<< "bar"\nls')).toBe('grep foo <<< "bar"\nls')
+  })
+
+  test("leaves a heredoc that bash would expand, or that PowerShell cannot hold, as it is", () => {
+    for (const command of [
+      "cat > a.sh << EOF\necho $HOME\nEOF",
+      "cat > a.sh << EOF\nback`tick\nEOF",
+      "cat > a.txt << 'EOF'\nfirst\n'@ then\nEOF",
+      "cat file.txt << EOF\ntext\nEOF",
+      "cat << A > a.txt; cat << B > b.txt\n1\nA\n2\nB",
+    ])
+      expect(adapt(command)).toEqual({ command, notes: [] })
   })
 
   test("takes a Unix path from the project folder, and says so", () => {

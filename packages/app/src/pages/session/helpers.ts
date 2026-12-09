@@ -22,8 +22,6 @@ type TabsInput = {
   fileBrowser?: Accessor<boolean>
 }
 
-export const getSessionKey = (dir: string | undefined, id: string | undefined) => `${dir ?? ""}${id ? `/${id}` : ""}`
-
 export function shouldShowFileTree(input: { visible: boolean; opened: boolean }) {
   return input.opened && input.visible
 }
@@ -129,13 +127,6 @@ export const createOpenSessionFileTab = (input: {
     input.openReviewPanel()
     input.setActive(next)
   }
-}
-
-export const getTabReorderIndex = (tabs: readonly string[], from: string, to: string) => {
-  const fromIndex = tabs.indexOf(from)
-  const toIndex = tabs.indexOf(to)
-  if (fromIndex === -1 || toIndex === -1 || fromIndex === toIndex) return undefined
-  return toIndex
 }
 
 export const createSizing = () => {

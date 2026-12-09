@@ -20,6 +20,7 @@ import type {
   PromptInputV2Suggestion,
 } from "./types"
 import type { PromptInputV2Interaction, PromptInputV2SelectControl } from "./interaction"
+import { acceptedAttachments } from "./attachments"
 import "./attachments.css"
 
 export type {
@@ -60,6 +61,7 @@ export function PromptInputV2(props: PromptInputV2Props) {
   }
   const mode = createMemo(() => state.mode)
   const picture = () => view.picture?.() === true
+  const images = view.images
   const buttons = createMemo(() => ({
     opacity: mode() === "normal" ? 1 : 0,
     "pointer-events": mode() === "normal" ? ("auto" as const) : ("none" as const),
@@ -82,7 +84,7 @@ export function PromptInputV2(props: PromptInputV2Props) {
         ref={props.controller.setFileInput}
         type="file"
         multiple
-        accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/*,application/json,application/ld+json,application/toml,application/x-toml,application/x-yaml,application/xml,application/yaml,.c,.cc,.cjs,.conf,.cpp,.css,.csv,.cts,.docx,.env,.go,.gql,.graphql,.h,.hh,.hpp,.htm,.html,.ini,.java,.js,.json,.jsx,.log,.md,.mdx,.mjs,.mts,.pptx,.py,.rb,.rs,.sass,.scss,.sh,.sql,.toml,.ts,.tsx,.txt,.xlsx,.xml,.yaml,.yml,.zsh"
+        accept={acceptedAttachments(images()).join(",")}
         class="hidden"
         onChange={(event) => {
           const list = event.currentTarget.files
@@ -139,7 +141,6 @@ export function PromptInputV2(props: PromptInputV2Props) {
             comments={props.controller.comments()}
             activeCommentID={state.activeContextID}
             removeLabel={i18n.t("ui.promptInput.removeAttachment")}
-            imageNote={view.attachmentNote?.()}
             onAttachmentClick={props.controller.openAttachment}
             onAttachmentRemove={(attachment) => props.controller.removeAttachment(attachment.id)}
             onCommentClick={(comment) => props.controller.toggleContext(comment.key)}
@@ -215,8 +216,8 @@ export function PromptInputV2(props: PromptInputV2Props) {
             <Show when={!picture()}>
               <PromptInputV2AddMenu
                 disabled={state.mode === "shell"}
-                title={i18n.t("ui.promptInput.add")}
-                attachLabel={i18n.t("ui.promptInput.attachments")}
+                title={i18n.t(images() ? "ui.promptInput.add" : "ui.promptInput.addNoImages")}
+                attachLabel={i18n.t(images() ? "ui.promptInput.attachments" : "ui.promptInput.attachmentsNoImages")}
                 commandsLabel={i18n.t("ui.promptInput.commands")}
                 contextLabel={i18n.t("ui.promptInput.context")}
                 shellLabel={i18n.t("ui.promptInput.shell")}
@@ -393,8 +394,6 @@ export function PromptInputV2Attachments(props: {
   comments?: PromptInputV2Comment[]
   activeCommentID?: string
   removeLabel: string
-  /** Notice under the thumbnails (the model cannot see images): shown only if there is at least one image. */
-  imageNote?: string
   onAttachmentClick?: (attachment: PromptInputV2Attachment) => void
   onAttachmentRemove: (attachment: PromptInputV2Attachment) => void
   onCommentClick?: (comment: PromptInputV2Comment) => void
@@ -469,11 +468,6 @@ export function PromptInputV2Attachments(props: {
             )}
           </For>
         </div>
-        <Show when={props.imageNote && props.attachments.some((attachment) => attachment.mime.startsWith("image/"))}>
-          <div data-slot="prompt-attachments-note" class="px-3 pb-1 text-12-regular text-v2-text-text-muted">
-            {props.imageNote}
-          </div>
-        </Show>
         <div
           data-slot="prompt-attachments-fade-left"
           class="pointer-events-none absolute inset-y-0 start-0 z-10 w-6 bg-[linear-gradient(to_right,var(--v2-background-bg-base),transparent)] rtl:bg-[linear-gradient(to_left,var(--v2-background-bg-base),transparent)]"

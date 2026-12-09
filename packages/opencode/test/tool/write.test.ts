@@ -4,10 +4,12 @@ import { Effect } from "effect"
 import path from "path"
 import fs from "fs/promises"
 import { WriteTool } from "../../src/tool/write"
-import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { Hash } from "@opencode-ai/core/util/hash"
+import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { Format } from "../../src/format"
+import { FileBackup } from "../../src/file-backup"
 import { Truncate } from "@/tool/truncate"
 import { Tool } from "@/tool/tool"
 import { Agent } from "../../src/agent/agent"
@@ -34,13 +36,13 @@ afterEach(async () => {
 const it = testEffect(
   LayerNode.compile(
     LayerNode.group([
-      LSP.node,
       FSUtil.node,
       EventV2Bridge.node,
       Format.node,
       CrossSpawnSpawner.node,
       Truncate.node,
       Agent.node,
+      FileBackup.node,
     ]),
   ),
 )
@@ -59,6 +61,62 @@ const run = Effect.fn("WriteToolTest.run")(function* (
 })
 
 describe("tool.write", () => {
+  describe("the copies for the undo", () => {
+    const sha = (text: string) => Hash.sha256(new TextEncoder().encode(text))
+
+    it.instance("a new file has no before", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "made", "new.txt")
+
+        const result = yield* run({ filePath: filepath, content: "fresh" })
+
+        expect(result.metadata.backup).toEqual({ file: filepath, before: null, after: sha("fresh") })
+      }),
+    )
+
+    it.instance("a file that is written over keeps the bytes it had, even when they are not text", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const backups = yield* FileBackup.Service
+        const filepath = path.join(test.directory, "old.bin")
+        const old = new Uint8Array([0, 159, 146, 150, 13, 10])
+        yield* Effect.promise(() => fs.writeFile(filepath, old))
+        const told: unknown[] = []
+
+        const result = yield* run(
+          { filePath: filepath, content: "text now" },
+          { ...ctx, metadata: (input) => Effect.sync(() => void told.push(input.metadata?.backup)) },
+        )
+
+        const before = Hash.sha256(old)
+        expect(result.metadata.backup).toEqual({ file: filepath, before, after: sha("text now") })
+        expect(told[0]).toEqual(result.metadata.backup)
+        expect(yield* backups.read(before)).toEqual(old)
+      }),
+    )
+
+    it.instance("a write the user refuses keeps nothing", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "refused.txt")
+        const told: unknown[] = []
+
+        yield* run(
+          { filePath: filepath, content: "no" },
+          {
+            ...ctx,
+            ask: () => Effect.die(new Error("refused")),
+            metadata: (input) => Effect.sync(() => void told.push(input.metadata?.backup)),
+          },
+        ).pipe(Effect.exit)
+
+        expect(told).toEqual([])
+        expect(yield* Effect.promise(() => fs.access(filepath).then(() => true, () => false))).toBe(false)
+      }),
+    )
+  })
+
   describe("new file creation", () => {
     it.instance("writes content to new file", () =>
       Effect.gen(function* () {
@@ -71,6 +129,24 @@ describe("tool.write", () => {
 
         const content = yield* Effect.promise(() => fs.readFile(filepath, "utf-8"))
         expect(content).toBe("Hello, World!")
+      }),
+    )
+
+    it.instance("announces the new file for the folder it was written in", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const events = yield* EventV2Bridge.Service
+        const seen: { file: string; event: string; directory?: string }[] = []
+        const unsubscribe = yield* events.listen((event) => {
+          if (event.type === Watcher.Event.Updated.type)
+            seen.push({ ...(event.data as { file: string; event: string }), directory: event.location?.directory })
+          return Effect.void
+        })
+        const filepath = path.join(test.directory, "cena-di-pesce.md")
+        yield* run({ filePath: filepath, content: "pesce" })
+        yield* unsubscribe
+
+        expect(seen).toEqual([{ file: filepath, event: "add", directory: test.directory }])
       }),
     )
 

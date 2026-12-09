@@ -13,6 +13,7 @@ import { useLanguage } from "@/context/language"
 import { usePlatform } from "@/context/platform"
 import { updateSentence } from "@/updater"
 import { mangoDesktopError } from "@/utils/mango-desktop"
+import { quiet } from "@/utils/quiet-resource"
 import { mangoVersion } from "@/utils/mango-version"
 import { reportTarget } from "@/utils/report"
 import { SettingsListV2 } from "../settings-v2/parts/list"
@@ -137,7 +138,8 @@ const Site: Component = () => {
 /** The row that opens the form. It exists only where a report can go: the app's bridge, or the phone port. */
 const Report: Component = () => {
   const language = useLanguage()
-  const [target] = createResource(reportTarget)
+  const [targetRead] = createResource(reportTarget, { initialValue: undefined })
+  const target = quiet(targetRead)
   const [store, setStore] = createStore({
     open: false,
     note: "",

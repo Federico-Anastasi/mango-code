@@ -11,7 +11,6 @@ const content: Record<string, string> = {
   "ui/src/components/logo.tsx": "the gradient of the mango mark",
   "ui/src/v2/components/project-fruits.tsx": "the drawings of the fruits that mark a project",
   "ui/src/context/marked-theme.tsx": "the code-highlighting theme of formatted text",
-  "app/src/components/help-button.tsx": "a veil and its text laid over a video frame",
 }
 
 // Places where colours are defined once, and from which the rest takes them.

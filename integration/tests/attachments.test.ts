@@ -1,9 +1,11 @@
 // The user attaches files to a message, in the app's real window, with the real mouse: «Immagini e file» in the box's «+» menu
-// opens the file chooser (the test answers it the way the dialog would, with the paths), or a file is dropped on the box; a picture,
+// opens the app's own file picker, centred over the window (the test answers the real dialog with the paths), or a file is dropped on the box; a picture,
 // a text file and a PDF each show as a chip, a chip can be removed before sending, a file the app cannot take says so and adds
 // no chip, the same file twice is one chip. What leaves with the message reaches the engine: for a model that sees pictures the
-// picture itself, for one that does not a sentence with the place of the saved copy in the project (and the box says so as soon as
-// the picture is attached); the text file's words and the PDF's text are in the request; what was removed is nowhere in it.
+// picture itself; for one that does not the box offers no pictures (the menu says «File», a picture chosen, pasted or dropped is not
+// attached and a line names the model) and none is sent; the text file's words and the PDF's text are in the request; what was
+// removed is nowhere in it. A picture already in the box leaves it, with a line, when the conversation moves to a model that does not see
+// pictures.
 // The conversation shows the chips again after the page is loaded anew. Fake engine, window driven over CDP.
 // `off-screen bun test --cwd integration tests/attachments.test.ts`.
 
@@ -12,7 +14,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { answer } from "./dialog";
+import { photo, start, waitUntil, type Environment } from "./environment";
 
 setDefaultTimeout(120_000);
 
@@ -61,16 +64,6 @@ for (const sees of [true, false]) {
     let p: Page;
     let site: string;
 
-    async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 30_000) {
-      const t0 = Date.now();
-      while (!(await Promise.resolve(condition()).catch(() => false))) {
-        if (Date.now() - t0 > ms) {
-          const seen = await p.evaluate("document.body.innerText.slice(-600)").catch(() => "");
-          throw new Error(["waited too long for: " + what, "--- the page ---", seen, "--- console ---", ...p.console.slice(-4)].join("\n"));
-        }
-        await Bun.sleep(150);
-      }
-    }
     const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
     const body = () => p.evaluate("document.body.innerText") as Promise<string>;
     const centre = (find: string) =>
@@ -81,37 +74,25 @@ for (const sees of [true, false]) {
       for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
     }
     const q = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`;
-    /** A picture of the window in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set. */
-    async function shot(name: string) {
-      const folder = process.env.MANGO_TEST_SCREENSHOTS;
-      if (!folder) return;
-      fs.mkdirSync(folder, { recursive: true });
-      const taken = await p.send("Page.captureScreenshot", { format: "png" });
-      fs.writeFileSync(path.join(folder, `${name}.png`), Buffer.from(taken.result.data, "base64"));
-    }
+    /** The attach item of the «+» menu, and the line a picture left out gets. */
+    const attachItem = sees ? "Immagini e file" : "File";
+    const refusal = "non vede le immagini";
 
     /** What the box shows as attached: the file names of its chips, in order. */
     const chips = () =>
       p.evaluate(`[...document.querySelectorAll('[data-component="prompt-input-v2-attachments"] [data-slot="prompt-attachments-scroll"] > div')].map((c) => c.querySelector("img")?.alt ?? c.querySelector('[data-slot="attachment-card-v2-title"]')?.textContent ?? "?")`) as Promise<string[]>;
 
-    /** «+» then «Immagini e file», as a person does; the file chooser the page opens is answered with `paths`, as the dialog would. */
-    let chooser: { backendNodeId: number } | undefined;
-    let listening = false;
+    /** The title of the picker the last `attach` opened. */
+    let pickerTitle = "";
+    /** «+» then «Immagini e file», as a person does; the Windows picker the app opens is answered with `paths`, as a person would type them. */
     async function attach(...paths: string[]) {
-      if (!listening) {
-        p.on("Page.fileChooserOpened", (e) => (chooser = e));
-        listening = true;
-      }
-      await p.send("Page.enable");
-      // a page loaded again forgets that the chooser is answered here
-      await p.send("Page.setInterceptFileChooserDialog", { enabled: true });
-      chooser = undefined;
       await click(q('[data-action="prompt-attach"]'), "the + button");
       await waitUntil(() => exists('[role="menuitem"]'), "the menu of the + button");
-      await click(`[...document.querySelectorAll('[role="menuitem"]')].find((e) => e.textContent.includes("Immagini e file"))`, "Immagini e file");
-      await waitUntil(() => chooser !== undefined, "the file chooser");
-      await p.send("DOM.setFileInputFiles", { files: paths, backendNodeId: chooser!.backendNodeId });
-      chooser = undefined;
+      await click(`[...document.querySelectorAll('[role="menuitem"]')].find((e) => e.textContent.trim() === ${JSON.stringify(attachItem)})`, attachItem);
+      const pid = JSON.parse(fs.readFileSync(path.join(env.data, "service.json"), "utf8")).pid as number;
+      const picked = await answer(pid, "-Path", paths.map((one) => `"${one}"`).join(" "));
+      expect(picked.code, picked.output).toBe(0);
+      pickerTitle = /^picker: (.*)$/m.exec(picked.output)?.[1]?.trim() ?? "";
     }
 
     /** A drop of real files on the box, as the pointer does it. */
@@ -152,12 +133,14 @@ for (const sees of [true, false]) {
     }
     /** The toast the page shows, by its words. */
     const toast = (words: string) => waitUntil(async () => (await body()).includes(words), `the notice «${words}»`, 10_000);
+    /** A notice still on the page from an earlier test would answer for the next one: it is waited out first. */
+    const noToast = (words: string) => waitUntil(async () => !(await body()).includes(words), `the notice «${words}» gone`, 30_000);
 
     beforeAll(async () => {
       site = path.join(root, `my-site-${sees ? "eyes" : "text"}`);
       fs.mkdirSync(site, { recursive: true });
       fs.writeFileSync(path.join(site, "a.txt"), "x");
-      env = await start([{ text: "Got your files." }], { window: true, vision: sees, args: [`${site}\\.`] });
+      env = await start([{ text: "Got your files." }], { window: true, vision: sees, otherModels: sees ? ["plain"] : [], args: [`${site}\\.`] });
       p = await windowPage(env.cdp!, env.agent, 120_000);
       await newConversation();
     }, 240_000);
@@ -167,21 +150,26 @@ for (const sees of [true, false]) {
       env?.close();
     });
 
-    test("«Immagini e file» opens the chooser and the chosen files show as chips; a picture shows as itself, the others as cards with their kind", async () => {
+    test(`«${attachItem}» opens the picker and the chosen files show as chips; a picture shows as itself, the others as cards with their kind; a model that does not see pictures takes none and says so`, async () => {
       await attach(file("dot.png"), file("note.txt"), file("figures.pdf"));
-      await waitUntil(async () => (await chips()).length === 3, "three chips");
-      expect(await chips()).toEqual(["dot.png", "note.txt", "figures.pdf"]);
-      await shot(sees ? "02-attachments-chips-model-sees-pictures" : "03-attachments-chips-model-text-only-note");
+      expect(pickerTitle, "the picker says what it picks").toBe(sees ? "Scegli immagini e file" : "Scegli i file");
+      if (sees) {
+        await waitUntil(async () => (await chips()).length === 3, "three chips");
+        expect(await chips()).toEqual(["dot.png", "note.txt", "figures.pdf"]);
+      } else {
+        await waitUntil(async () => (await chips()).length === 2, "two chips, without the picture");
+        expect(await chips()).toEqual(["note.txt", "figures.pdf"]);
+        await toast(refusal);
+      }
+      await photo(p, sees ? "02-attachments-chips-model-sees-pictures" : "03-attachments-chips-model-text-only-no-pictures");
       const cards = await p.evaluate(`[...document.querySelectorAll('[data-component="attachment-card-v2"]')].map((c) => c.textContent)`);
       expect(cards).toEqual(["note.txtTXT", "figures.pdfPDF"]);
       // the picture is drawn: its blob loaded
-      expect(await p.evaluate(`(() => { const i = document.querySelector('[data-slot="prompt-attachments"] img'); return i.complete && i.naturalWidth > 0; })()`)).toBe(true);
+      if (sees) expect(await p.evaluate(`(() => { const i = document.querySelector('[data-slot="prompt-attachments"] img'); return i.complete && i.naturalWidth > 0; })()`)).toBe(true);
       // with only attachments in the box, there is something to send
       expect(await sendOn()).toBe(true);
-      // the box tells a model that does not see pictures, as soon as one is attached, and says nothing to one that does
-      const note = await p.evaluate(`${q('[data-slot="prompt-attachments-note"]')}?.textContent ?? ""`);
-      if (sees) expect(note).toBe("");
-      else expect(note).toBe("Questo modello non vede le immagini. Il file resta nel progetto e Mango Code può comunque usarlo.");
+      // nothing is said under the chips: a model that does not see pictures was never given one
+      expect(await exists('[data-slot="prompt-attachments-note"]')).toBe(false);
     });
 
     test("a chip is removed with its own button, before sending; the others stay", async () => {
@@ -190,14 +178,13 @@ for (const sees of [true, false]) {
       const at = (await centre(chip))!;
       await p.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
       await click(`${chip}.querySelector('button[aria-label="Rimuovi allegato"]')`, "the remove button of the PDF");
-      await waitUntil(async () => (await chips()).length === 2, "two chips");
-      expect(await chips()).toEqual(["dot.png", "note.txt"]);
-      if (!sees) expect(await exists('[data-slot="prompt-attachments-note"]')).toBe(true);
-      // the last picture removed takes the note with it, and the same file comes back when attached again
+      await waitUntil(async () => (await chips()).length === (sees ? 2 : 1), "the chips after the PDF is removed");
+      expect(await chips()).toEqual(sees ? ["dot.png", "note.txt"] : ["note.txt"]);
+      // the same file comes back when attached again
       await attach(file("figures.pdf"));
-      await waitUntil(async () => (await chips()).length === 3, "the PDF attached again");
+      await waitUntil(async () => (await chips()).length === (sees ? 3 : 2), "the PDF attached again");
       await click(`[...document.querySelectorAll('[data-slot="prompt-attachments-scroll"] > div')].find((c) => c.textContent.includes("figures.pdf")).querySelector('button[aria-label="Rimuovi allegato"]')`, "the remove button of the PDF");
-      await waitUntil(async () => (await chips()).length === 2, "the PDF removed again");
+      await waitUntil(async () => (await chips()).length === (sees ? 2 : 1), "the PDF removed again");
     });
 
     test("what is sent reaches the engine, what was removed does not, and the box is empty afterwards", async () => {
@@ -216,14 +203,16 @@ for (const sees of [true, false]) {
         expect(images.map((i) => i.image_url!.url)).toEqual([`data:image/png;base64,${PNG.toString("base64")}`]);
       } else {
         expect(images).toEqual([]);
-        // the model is told where the copy of the picture is
-        const told = parts.map((part) => part.text ?? "").find((t) => t.includes("«dot.png»") && t.includes("saved in"));
-        expect(told, "a sentence that names dot.png and where it was saved").toBeTruthy();
-        expect(told).toContain(path.join(site, "Attachments", "dot.png"));
+        // the picture was never attached: the model hears nothing of it
+        expect(text).not.toContain("dot.png");
       }
-      // the copy in the project is the file, byte for byte
-      await waitUntil(() => fs.existsSync(path.join(site, "Attachments", "dot.png")), "the copy of the picture in the project");
-      expect(fs.readFileSync(path.join(site, "Attachments", "dot.png")).equals(PNG)).toBe(true);
+      if (sees) {
+        // the copy in the project is the file, byte for byte
+        await waitUntil(() => fs.existsSync(path.join(site, "Attachments", "dot.png")), "the copy of the picture in the project");
+        expect(fs.readFileSync(path.join(site, "Attachments", "dot.png")).equals(PNG)).toBe(true);
+      } else {
+        expect(fs.existsSync(path.join(site, "Attachments", "dot.png"))).toBe(false);
+      }
       // the box is clean and the conversation shows what was sent
       expect(await chips()).toEqual([]);
       await waitUntil(async () => (await body()).includes("Got your files."), "the answer");
@@ -235,7 +224,7 @@ for (const sees of [true, false]) {
       await p.send("Page.navigate", { url });
       await waitUntil(async () => (await body()).includes("Please look at the files DOTNOTE"), "the conversation");
       await waitUntil(async () => (await body()).includes("note.txt"), "the text file among the files of the message");
-      expect(await p.evaluate(`[...document.querySelectorAll('img')].some((i) => i.alt === "dot.png")`)).toBe(true);
+      expect(await p.evaluate(`[...document.querySelectorAll('img')].some((i) => i.alt === "dot.png")`)).toBe(sees);
       expect(await body()).not.toContain("figures.pdf");
     });
 
@@ -259,17 +248,19 @@ for (const sees of [true, false]) {
       await send();
       const request = await requestWith("PDFASK2");
       const told = (lastUser(request).content as { text?: string }[]).map((part) => part.text ?? "").filter((t) => t.includes("scan.pdf") || t.includes("broken.pdf"));
-      await shot("04-scanned-pdf-sent-conversation");
+      await photo(p, "04-scanned-pdf-sent-conversation");
       expect(told.join("\n")).toContain("no selectable text");
       for (const sentence of told) expect(sentence, "no internal error text of the reader").not.toContain("Effect.tryPromise");
       expect(told.find((t) => t.includes("«broken.pdf» (saved in")), "a sentence for the PDF that cannot be opened").toBeTruthy();
     });
 
-    test("files dropped on the box become chips, a picture and a text file alike", async () => {
+    test("files dropped on the box become chips, a picture and a text file alike; a model that does not see pictures takes the text file only", async () => {
       await freshBox();
+      if (!sees) await noToast(refusal);
       await drop(file("dot.png"), file("note.txt"));
-      await waitUntil(async () => (await chips()).length === 2, "two chips from the drop");
-      expect(await chips()).toEqual(["dot.png", "note.txt"]);
+      await waitUntil(async () => (await chips()).length === (sees ? 2 : 1), "the chips from the drop");
+      expect(await chips()).toEqual(sees ? ["dot.png", "note.txt"] : ["note.txt"]);
+      if (!sees) await toast(refusal);
       await write("A dropped message DROPASK");
       await send();
       const request = await requestWith("DROPASK");
@@ -281,7 +272,11 @@ for (const sees of [true, false]) {
       await freshBox();
       await attach(file("blob.bin"));
       await toast("Allegato non supportato");
-      expect(await body()).toContain("Qui è possibile allegare solo immagini, PDF, Word, Excel, PowerPoint o file di testo.");
+      expect(await body()).toContain(
+        sees
+          ? "Qui è possibile allegare solo immagini, PDF, Word, Excel, PowerPoint o file di testo."
+          : "Qui è possibile allegare solo PDF, Word, Excel, PowerPoint o file di testo.",
+      );
       expect(await chips()).toEqual([]);
       expect(await sendOn()).toBe(false);
     });
@@ -293,5 +288,18 @@ for (const sees of [true, false]) {
       await toast("Questo file è già stato caricato");
       expect(await chips()).toEqual(["note.txt"]);
     });
+
+    if (sees)
+      test("a picture in the box, then a model that cannot see pictures: the picture leaves the box and a line says so; the text file stays", async () => {
+        await freshBox();
+        await attach(file("dot.png"), file("note.txt"));
+        await waitUntil(async () => (await chips()).length === 2, "two chips");
+        await click(q('[data-action="prompt-model"]'), "the model button");
+        await waitUntil(() => exists('[role="menu"] [data-option-key="mango:plain"]'), "the model without vision in the menu");
+        await click(q('[role="menu"] [data-option-key="mango:plain"]'), "Model plain");
+        await waitUntil(async () => (await chips()).length === 1, "the picture taken out");
+        expect(await chips()).toEqual(["note.txt"]);
+        await toast("Model plain non vede le immagini: le ho tolte dal messaggio.");
+      });
   });
 }

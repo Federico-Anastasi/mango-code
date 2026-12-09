@@ -5,8 +5,7 @@
 // from loading at start; removing the server brings the local default back. A second server, without a key and without
 // `/props`, is added from Settings › Connections: the card asks for the context, proposing 32.768, and saves the number
 // given; «Refresh the list» reads its models again after it changed, without a restart, and a default on a model that is
-// gone goes back to the local one. The photos are kept in the environment's folder, or in the one `MANGO_TEST_SCREENSHOTS`
-// names.
+// gone goes back to the local one. The photos are kept in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -16,37 +15,13 @@ import os from "node:os";
 import path from "node:path";
 import { MangoCode, find, type Step } from "../client/mango-code";
 import { windowPage, type Page } from "./cdp";
-import { FAKE_ENGINE_EXE, removeRoot, saveScreenshot, start, type Environment } from "./environment";
+import { b64, FAKE_ENGINE_EXE, freePort, mouseClick, photo, removeRoot, start, waitUntil, type Environment } from "./environment";
 
 const KEY = "sk-test-server-key-0123456789";
 const SAID = "Hello from the server.";
 const MODEL = "server-model";
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(300);
-  }
-}
-
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
-
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8"));
-
-/** A click with the mouse, like a person: the menus open on the pointer, not on a click event alone. */
-async function mouseClick(selector: string) {
-  const at = await p.evaluate(`(() => { const q = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect(); return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 }; })()`);
-  if (!at) throw new Error(`not on the page: ${selector}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-}
-const b64 = (t: string) => btoa(String.fromCharCode(...new TextEncoder().encode(t))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 
 let env: Environment;
 let p: Page;
@@ -117,13 +92,12 @@ beforeAll(async () => {
   p = await windowPage(env.cdp!, env.agent, 120_000);
 }, 200_000);
 
-afterAll(async () => {
+afterAll(() => {
   p?.close();
   env?.close();
   for (const child of [server, plain]) if (child?.pid) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
-  await Bun.sleep(1500);
-  if (env) removeRoot(env.root);
-  fs.rmSync(serverDir, { recursive: true, force: true });
+  // the server that was stopped may hold its folder for a moment
+  removeRoot(serverDir);
 }, 60_000);
 
 test("a wrong key and an address that does not answer each say what is wrong, and nothing is saved", async () => {
@@ -185,16 +159,14 @@ test("the right key saves the server, the app starts again, and a conversation o
 
   // the conversation in the window, and the menu under the chat: this PC's group and the server's
   await p.send("Page.navigate", { url: `${service().agent}/${b64(env.project)}/session/${id}` });
-  await waitUntil(() => p.evaluate(`!!document.querySelector('[data-action="prompt-model"]')`), "the model button", 60_000);
-  await Bun.sleep(1500);
-  await mouseClick('[data-action="prompt-model"]');
+  await waitUntil(() => p.evaluate(`(document.querySelector('[data-action="prompt-model"]')?.innerText.trim() ?? "") !== ""`), "the model button with its model", 60_000);
+  await mouseClick(p, '[data-action="prompt-model"]');
   await waitUntil(() => p.evaluate(`!!document.querySelector('[role="menu"] [data-option-key="server-1:${MODEL}"]')`), "the server's model in the menu", 20_000);
   expect(await p.evaluate(`!!document.querySelector('[role="menu"] [data-option-key="mango:fake"]')`)).toBe(true);
-  const menu: string = await p.evaluate(`document.querySelector('[role="menu"]').innerText`);
+  const menu: string = await p.evaluate(`document.querySelector('[role="menu"]').textContent`);
   expect(menu).toContain("Questo PC");
   expect(menu).toContain(`127.0.0.1:${serverPort}`);
-  const shot = await p.send("Page.captureScreenshot", { format: "png" });
-  saveScreenshot(env, "mango-servers-menu", shot.result.data);
+  await photo(p, "mango-servers-menu");
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
 }, 240_000);
 
@@ -236,8 +208,7 @@ test("a server that does not say the context: Connections asks for it, proposing
   await waitUntil(() => p.evaluate(`document.querySelector('${context}')?.value === "32768"`), "the context proposed", 60_000);
   expect(await p.evaluate(`document.querySelector('[data-slot="settings-servers-status"]').textContent`)).toContain("non dice quanto contesto");
   expect(readJson(serversFile()).list).toEqual([]);
-  const shot = await p.send("Page.captureScreenshot", { format: "png" });
-  saveScreenshot(env, "mango-servers-context", shot.result.data);
+  await photo(p, "mango-servers-context");
 
   const before = serviceWritten();
   await type(context, "40000");

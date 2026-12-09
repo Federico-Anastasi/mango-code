@@ -18,6 +18,7 @@ import { createStore } from "solid-js/store"
 import { useLanguage } from "@/context/language"
 import { useMango } from "@/context/mango"
 import { mangoDesktopError } from "@/utils/mango-desktop"
+import { quiet } from "@/utils/quiet-resource"
 import {
   groupCount,
   itemLabel,
@@ -115,35 +116,43 @@ export const SettingsAgent: Component<{ focus?: string }> = (props) => {
   const [list, { refetch: refetchList, failed: listFailed }] = createHarnessList()
   const [chosen, setChosen] = createSignal<string>()
   const harness = createMemo(() => chosen() ?? list()?.default)
-  // a harness that cannot be read (its harness.json broken, the agent restarting) says why above the page; a rejected
-  // resource would throw where it is read and take the page down
-  const [detail, { refetch: refetchDetail }] = createResource(harness, async (id) => {
+  // a harness that cannot be read (its harness.json broken, the agent restarting) says why above the page and leaves what was
+  // shown; a rejected resource would throw where it is read and take the page down
+  const [detailRead, { refetch: refetchDetail }] = createResource(harness, async (id, shown): Promise<HarnessShown | undefined> => {
     try {
-      const shown = parseHarness(await call("/mango/harness", { id }))
-      if (!shown) throw new Error(language.t("settings.prompt.unexpectedResponse"))
-      return shown
+      const read = parseHarness(await call("/mango/harness", { id }))
+      if (!read) throw new Error(language.t("settings.prompt.unexpectedResponse"))
+      return read
     } catch (cause) {
       setUi("error", language.t("settings.prompt.loadError", { message: reason(cause) }))
+      return shown.value
     }
-  })
+  }, { initialValue: undefined })
+  // what was read of another harness is not shown, or its switches and «Save» would write to the one now chosen
+  const detail = () => (detailRead.latest?.id === harness() ? detailRead.latest : undefined)
 
-  const [settings, { mutate, refetch: refetchSettings }] = createResource(
+  const [settingsRead, { mutate, refetch: refetchSettings }] = createResource(
     () => {
       const folder = directory()
       const id = harness()
       return folder && id ? { folder, id } : undefined
     },
-    async ({ folder, id }): Promise<PromptSettings | undefined> => {
+    async ({ folder, id }, shown): Promise<(PromptSettings & { of: string }) | undefined> => {
       setUi("error", undefined)
       try {
         const parsed = parsePromptSettings(await call("/mango/settings", { directory: folder, harness: id }))
         if (!parsed) throw new Error(language.t("settings.prompt.unexpectedResponse"))
-        return parsed
+        return { ...parsed, of: `${folder}\n${id}` }
       } catch (cause) {
         setUi("error", language.t("settings.prompt.loadError", { message: reason(cause) }))
+        return shown.value
       }
     },
+    { initialValue: undefined },
   )
+  // the same for the folder and the harness the lines were read for
+  const settings = () =>
+    settingsRead.latest?.of === `${directory()}\n${harness()}` ? settingsRead.latest : undefined
 
   async function toggle(item: PromptItem, enabled: boolean) {
     const folder = directory()
@@ -226,10 +235,10 @@ export const SettingsAgent: Component<{ focus?: string }> = (props) => {
     }),
   )
 
-  // The models on the computer that use each harness: a model without a choice uses the default one.
+  // The models on the computer that use each harness: the catalog's own, else the one chosen, else the default one.
   const usedBy = (id: string) =>
     (mango.catalog() ?? [])
-      .filter((model) => model.present && (model.choices.harness ?? list()?.default) === id)
+      .filter((model) => model.present && (model.harness ?? model.choices.harness ?? list()?.default) === id)
       .map((model) => model.label)
 
   const tokens = (item: PromptItem) =>
@@ -434,7 +443,7 @@ export const SettingsAgent: Component<{ focus?: string }> = (props) => {
             </>
           )}
         </Show>
-        <Show when={settings.loading}>
+        <Show when={settingsRead.loading}>
           <p class="settings-page-note">
             {language.t("common.loading")}
             {language.t("common.loading.ellipsis")}
@@ -898,12 +907,14 @@ const BrowserSection: Component = () => {
   const language = useLanguage()
   const chrome = () => window.__MANGO_DESKTOP__?.chrome
   // without an answer about Chrome the section is not shown, and the log says why
-  const [info, { refetch }] = createResource(
+  const [infoRead, { refetch }] = createResource(
     async () =>
       (await chrome()
         ?.info()
         .catch((cause: unknown) => console.error("Chrome not read", mangoDesktopError(cause).message))) ?? undefined,
+    { initialValue: undefined },
   )
+  const info = quiet(infoRead)
   const [state, setState] = createStore<{ busy: boolean; error?: string }>({ busy: false })
 
   const choose = async (next: boolean) => {

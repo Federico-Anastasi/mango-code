@@ -3,6 +3,7 @@
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { SelectV2 } from "@opencode-ai/ui/v2/select-v2"
 import { SegmentedControlItemV2, SegmentedControlV2 } from "@opencode-ai/ui/v2/segmented-control-v2"
+import { Switch } from "@opencode-ai/ui/v2/switch-v2"
 import { TextInputV2 } from "@opencode-ai/ui/v2/text-input-v2"
 import { type Component, createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
 import { createStore } from "solid-js/store"
@@ -35,6 +36,98 @@ const SAMPLING = {
   repeat_penalty: "settings.models.sampling.repeat_penalty",
 } as const
 
+const WHERE_LABELS = {
+  auto: "settings.models.where.auto",
+  one: "settings.models.where.one",
+  all: "settings.models.where.all",
+  cpu: "settings.models.where.cpu",
+  pick: "settings.models.where.pick",
+} as const
+
+/**
+ * Where the model runs: the choice, then, for «I choose», a switch for each card, and last the sentence that says whether
+ * it fits. The switches stay in their place when the sentence changes (a «does not fit» of three lines, a «fits» of two),
+ * and each one answers at once: what the user asked shows while it is being saved, and a click made meanwhile is kept
+ * and applied after it, to the choices that one left.
+ */
+export const WhereField: Component<{
+  model: CatalogEntry
+  /** The cards the models use now, by name. */
+  gpus: string[]
+  disabled: boolean
+  busy: boolean
+  choose: (patch: Partial<MangoModelChoices> | ((current: MangoModelChoices) => Partial<MangoModelChoices>)) => unknown
+}> = (props) => {
+  const language = useLanguage()
+  const [wanted, setWanted] = createStore<Record<string, boolean | undefined>>({})
+  // the cards in use, and one chosen before it was left out in Computer, to take it off the choice
+  const cards = () => [...props.gpus, ...props.model.choices.gpus.filter((name) => !props.gpus.includes(name))]
+  const picked = (gpu: string) => wanted[gpu] ?? props.model.choices.gpus.includes(gpu)
+  // the last card chosen stays: a choice of no card is not valid
+  const last = (gpu: string) => picked(gpu) && cards().filter(picked).length === 1
+  const toggle = (gpu: string, checked: boolean) => {
+    setWanted(gpu, checked)
+    const done = props.choose((current) => ({
+      gpus: checked
+        ? [...current.gpus.filter((name) => name !== gpu), gpu]
+        : current.gpus.length === 1 && current.gpus[0] === gpu
+          ? current.gpus
+          : current.gpus.filter((name) => name !== gpu),
+    }))
+    const settled = () => {
+      if (wanted[gpu] === checked) setWanted(gpu, undefined)
+    }
+    void Promise.resolve(done).then(settled, settled)
+  }
+
+  return (
+    <div class="settings-page-field">
+      <b data-slot="settings-field-title">{language.t("settings.models.where.title")}</b>
+      <SegmentedControlV2
+        value={props.model.choices.where}
+        disabled={props.disabled || props.busy}
+        onChange={(value) => {
+          if (!value) return
+          const where = value as MangoModelChoices["where"]
+          // «I choose» starts from the cards it uses now, or all of them: a choice of no card is not valid
+          const gpus =
+            where !== "pick"
+              ? []
+              : props.model.verdict.where?.gpus.length
+                ? props.model.verdict.where.gpus
+                : props.gpus
+          void props.choose({ where, gpus })
+        }}
+        data-action="settings-model-where"
+        aria-label={language.t("settings.models.where.title")}
+      >
+        <For each={props.model.limits.where}>
+          {(where) => <SegmentedControlItemV2 value={where}>{language.t(WHERE_LABELS[where])}</SegmentedControlItemV2>}
+        </For>
+      </SegmentedControlV2>
+      <Show when={props.model.choices.where === "pick"}>
+        <div class="settings-page-cards">
+          <For each={cards()}>
+            {(gpu) => (
+              <label class="settings-page-card">
+                <Switch
+                  checked={picked(gpu)}
+                  disabled={props.disabled || last(gpu)}
+                  onChange={(checked) => toggle(gpu, checked)}
+                />
+                <span>{gpu}</span>
+              </label>
+            )}
+          </For>
+        </div>
+      </Show>
+      <small data-slot="settings-model-where-reason">
+        {props.busy ? language.t("settings.models.where.checking") : props.model.verdict.reason}
+      </small>
+    </div>
+  )
+}
+
 type FieldProps = {
   model: CatalogEntry
   disabled: boolean
@@ -44,14 +137,33 @@ type FieldProps = {
 /**
  * The steps the computer offers up to the largest that fits, and «Custom»: the plus and the minus in steps of 4096
  * tokens, or the number typed, from the smallest step to the largest. A choice the computer cannot carry (a larger
- * computer's, kept) is shown as it was chosen, with what the model starts with.
+ * computer's, kept) is shown as it was chosen, with what the model starts with. With no step offered (the model fits
+ * nowhere with this choice) the row stays and says so: the reason is the one written under «Where».
  */
-export const ContextField: Component<FieldProps> = (props) => (
-  // A model that fits nowhere with the cards in use offers no context: nothing to show, and no number to start from.
-  <Show when={props.model.limits.context.length}>
-    <ContextSteps {...props} />
-  </Show>
-)
+export const ContextField: Component<FieldProps & { checking: boolean }> = (props) => {
+  const language = useLanguage()
+  return (
+    <Show
+      when={props.model.limits.context.length}
+      fallback={
+        <div class="settings-page-field">
+          <b data-slot="settings-field-title">{language.t("settings.models.context.title")}</b>
+          <small data-slot="settings-model-context-none">
+            {language.t(
+              props.checking
+                ? "settings.models.where.checking"
+                : ["one", "all", "pick"].includes(props.model.choices.where)
+                  ? "settings.models.context.none.where"
+                  : "settings.models.context.none",
+            )}
+          </small>
+        </div>
+      }
+    >
+      <ContextSteps {...props} />
+    </Show>
+  )
+}
 
 const ContextSteps: Component<FieldProps> = (props) => {
   const language = useLanguage()
@@ -67,6 +179,18 @@ const ContextSteps: Component<FieldProps> = (props) => {
   createEffect(on(current, (tokens) => setText(format(tokens))))
   const custom = () => open() || (chosen() !== null && !steps().includes(chosen()!))
   const started = () => props.model.verdict.where?.context
+  // The largest context follows the choices around it: when the largest changes under a choice that has not named a number, the row says so
+  const [moved, setMoved] = createSignal<{ from: number; to: number }>()
+  createEffect(
+    on(
+      max,
+      (now, before) => {
+        if (before !== undefined && now !== before && chosen() === null) setMoved({ from: before, to: now })
+      },
+      { defer: true },
+    ),
+  )
+  createEffect(on(chosen, (value) => value !== null && setMoved(undefined), { defer: true }))
 
   const set = (tokens: number) => {
     setIssue(undefined)
@@ -152,6 +276,13 @@ const ContextSteps: Component<FieldProps> = (props) => {
             ? language.t("settings.models.context.max", { max: contextLabel(max()) })
             : language.t("settings.models.context.description")}
       </small>
+      <Show when={moved()}>
+        {(change) => (
+          <small data-slot="settings-model-context-moved">
+            {language.t("settings.models.context.moved", { from: format(change().from), to: format(change().to) })}
+          </small>
+        )}
+      </Show>
       <Show when={chosen() !== null && started() !== undefined && started() !== chosen()}>
         <small data-slot="settings-model-context-effective">
           {language.t("settings.models.context.effective", { tokens: format(started()!) })}
@@ -166,7 +297,7 @@ export const HarnessField: Component<FieldProps> = (props) => {
   const language = useLanguage()
   const open = useOpenSettings()
   const [list, { failed }] = createHarnessList()
-  const chosen = () => props.model.choices.harness ?? list()?.default
+  const chosen = () => props.model.harness ?? props.model.choices.harness ?? list()?.default
   return (
     <Show
       when={list()}
@@ -185,21 +316,30 @@ export const HarnessField: Component<FieldProps> = (props) => {
       {(current) => (
         <div class="settings-page-field">
           <b data-slot="settings-field-title">{language.t("settings.models.harness.title")}</b>
-          <SelectV2
-            appearance="inline"
-            data-action="settings-model-harness"
-            options={current.harnesses.filter((harness) => !harness.error)}
-            current={current.harnesses.find((harness) => harness.id === chosen())}
-            placement="bottom-end"
-            gutter={6}
-            disabled={props.disabled}
-            value={(harness) => harness.id}
-            label={(harness) => harness.name}
-            onSelect={(harness) => {
-              if (!harness || harness.id === chosen()) return
-              void props.choose({ harness: harness.id === current.default ? null : harness.id })
-            }}
-          />
+          <Show
+            when={!props.model.harness}
+            fallback={
+              <span data-slot="settings-model-harness-fixed">
+                {current.harnesses.find((harness) => harness.id === props.model.harness)?.name ?? props.model.harness}
+              </span>
+            }
+          >
+            <SelectV2
+              appearance="inline"
+              data-action="settings-model-harness"
+              options={current.harnesses.filter((harness) => !harness.error)}
+              current={current.harnesses.find((harness) => harness.id === chosen())}
+              placement="bottom-end"
+              gutter={6}
+              disabled={props.disabled}
+              value={(harness) => harness.id}
+              label={(harness) => harness.name}
+              onSelect={(harness) => {
+                if (!harness || harness.id === chosen()) return
+                void props.choose({ harness: harness.id === current.default ? null : harness.id })
+              }}
+            />
+          </Show>
           {/* the harness chosen, its folder deleted or its harness.json broken: the agent stops with its name */}
           <Show when={!current.harnesses.some((harness) => harness.id === chosen() && !harness.error) && chosen()}>
             {(id) => (

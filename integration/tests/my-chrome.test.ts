@@ -12,14 +12,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
-import { installedChrome, start, type Environment } from "./environment";
+import { type Environment, freePort, installedChrome, removeRoot, start, waitUntil } from "./environment";
 
 let env: Environment;
 let mc: MangoCode;
 let chrome: ChildProcess;
 let port: number;
 let fakeRoot: string;
-const SITE = 48243;
+const SITE = await freePort();
 const TEST_URL = `http://myapp.test:${SITE}/`;
 let site: ReturnType<typeof Bun.serve>;
 
@@ -32,7 +32,7 @@ beforeAll(async () => {
   // With port 0 Chrome picks one and writes it in the profile's DevToolsActivePort: the same file Chrome
   // writes in the default profile when debugging is turned on from chrome://inspect.
   const active = path.join(profile, "DevToolsActivePort");
-  for (let i = 0; i < 100 && !fs.existsSync(active); i++) await Bun.sleep(100);
+  await waitUntil(() => fs.existsSync(active), "Chrome's DevToolsActivePort", 10_000);
   const lines = fs.readFileSync(active, "utf8");
   port = Number(lines.split("\n")[0]);
   const userData = path.join(fakeRoot, "local", "Google", "Chrome", "User Data");
@@ -52,12 +52,8 @@ afterAll(() => {
   try {
     chrome?.kill();
   } catch {}
-  Bun.sleepSync(1500);
-  for (const d of [env?.root, fakeRoot]) {
-    try {
-      if (d) fs.rmSync(d, { recursive: true, force: true });
-    } catch {}
-  }
+  // Chrome's files stay locked for a moment after it is killed: removeRoot waits for them
+  if (fakeRoot) removeRoot(fakeRoot);
 });
 
 test("with \"Also in my Chrome\" the agent opens a page in the user's Chrome when it asks for it", async () => {

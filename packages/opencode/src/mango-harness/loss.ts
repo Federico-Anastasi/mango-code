@@ -2,12 +2,17 @@
 // over so that some of its lines are gone. The harness keeps the project as it was given, and before a command that
 // may lose something keeps it as it is; when the command lost lines of the user's own, it puts the project back.
 // The folders of a repository and of packages are not walked, and a file over 1 MB is not kept: what happens to it
-// is not seen, and it is never put back nor taken away.
+// is not seen, and it is never put back nor taken away. The walk stops at a fixed number of files and of bytes, so that
+// its cost does not grow with the folder; a project that did not fit is not covered (`over`).
 import fs from "node:fs/promises"
 import path from "node:path"
 import { SKIPPED } from "./files"
 
 const LARGEST = 1 << 20
+// Arbitrary: a project of a person's own work is far under both; a virtual environment or a model folder is far over.
+// Entries are files and folders both: a tree of many empty folders would otherwise cost unbounded walking.
+export const MOST_ENTRIES = 5000
+export const MOST_BYTES = 64 << 20
 
 /** The files of a project by their path from it in lower case (Windows does not tell `A.txt` from `a.txt`), with
  *  the path as it is written and the bytes; its folders, the same way; the files too large to keep. */
@@ -15,28 +20,38 @@ export type Kept = {
   files: Map<string, { shown: string; bytes: Buffer }>
   folders: Map<string, string>
   large: Set<string>
+  /** The project had more than the walk takes: what is kept is only a part of it. */
+  over: boolean
 }
 export type Lost = { shown: string; removed: boolean; lines: string[] }
 
 export async function keep(project: string): Promise<Kept> {
-  const kept: Kept = { files: new Map(), folders: new Map(), large: new Set() }
+  const kept: Kept = { files: new Map(), folders: new Map(), large: new Set(), over: false }
+  let seen = 0
+  let read = 0
   // A program the model left running may make and take away files while they are read: one gone is not there.
   const gone = () => undefined
   const walk = async (folder: string): Promise<void> => {
+    if (kept.over) return
     const entries = (await fs.readdir(path.join(project, folder), { withFileTypes: true }).catch(gone)) ?? []
     await Promise.all(
       entries.map(async (entry) => {
         const shown = folder ? `${folder}/${entry.name}` : entry.name
+        if (kept.over) return
         if (entry.isDirectory()) {
           if (SKIPPED.has(entry.name)) return
+          if (++seen > MOST_ENTRIES) return void (kept.over = true)
           kept.folders.set(shown.toLowerCase(), shown)
           return walk(shown)
         }
         if (!entry.isFile()) return
+        if (++seen > MOST_ENTRIES) return void (kept.over = true)
         const whole = path.join(project, shown)
         const size = (await fs.stat(whole).catch(gone))?.size
         if (size === undefined) return
         if (size > LARGEST) return void kept.large.add(shown.toLowerCase())
+        if (read + size > MOST_BYTES) return void (kept.over = true)
+        read += size
         const bytes = await fs.readFile(whole).catch(gone)
         if (bytes) kept.files.set(shown.toLowerCase(), { shown, bytes })
       }),

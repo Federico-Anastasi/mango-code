@@ -1,4 +1,3 @@
-import { useNavigate } from "@solidjs/router"
 import { useCommand } from "@/context/command"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { useLanguage } from "@/context/language"
@@ -9,7 +8,7 @@ import { useSettings } from "@/context/settings"
 import { useSync } from "@/context/sync"
 import { showToast } from "@/utils/toast"
 import { downloadSessionExport, fetchSessionExport, sessionExportFilename } from "@/utils/session-export"
-import { extractPromptFromParts } from "@/utils/prompt"
+import { extractCommentsFromParts, extractPromptFromParts } from "@/utils/prompt"
 import { UserMessage } from "@opencode-ai/sdk/v2"
 import { useSessionLayout } from "@/pages/session/session-layout"
 import { createSessionOwnership } from "./session-ownership"
@@ -30,7 +29,6 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
   const sync = useSync()
   const layout = useLayout()
   const local = useLocal()
-  const navigate = useNavigate()
   const { params, sessionKey, view } = useSessionLayout()
   const sessionOwnership = createSessionOwnership(sessionKey)
   const openDialog = async <T,>(load: () => Promise<T>, show: (value: T) => void) => {
@@ -133,7 +131,9 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       prompt: promptSession,
       request: () => session.revert.stage({ sessionID, messageID: message.id }),
       updatePrompt: (promptSession) => {
-        if (parts) promptSession.set(extractPromptFromParts(parts, { directory }))
+        if (!parts) return
+        promptSession.set(extractPromptFromParts(parts, { directory }))
+        promptSession.context.replaceComments(extractCommentsFromParts(parts))
       },
       updateViewport: () => setActiveMessage(messages[boundary - 2]),
     })
@@ -158,7 +158,10 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
         owner,
         prompt: promptSession,
         request: () => session.revert.clear({ sessionID }),
-        updatePrompt: (promptSession) => promptSession.reset(),
+        updatePrompt: (promptSession) => {
+          promptSession.reset()
+          promptSession.context.replaceComments([])
+        },
         updateViewport: () => setActiveMessage(messages.at(-1)),
       })
       return
@@ -204,13 +207,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       id: "session.new",
       title: language.t("command.session.new"),
       slash: "new",
-      onSelect: (source) => {
-        if (settings.general.newLayoutDesigns()) {
-          command.trigger("tab.new", source)
-          return
-        }
-        navigate(`/${params.dir}/session`)
-      },
+      onSelect: (source) => command.trigger("tab.new", source),
     },
     {
       id: "session.undo",

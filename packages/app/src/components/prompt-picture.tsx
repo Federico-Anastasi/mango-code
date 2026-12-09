@@ -14,7 +14,7 @@ import { useModels } from "@/context/models"
 import { type PicturePick, type usePrompt } from "@/context/prompt"
 import { useSettings } from "@/context/settings"
 import { useSync } from "@/context/sync"
-import { offered } from "@/utils/mango-state"
+import { startable } from "@/utils/mango-state"
 import { PICTURE_FORMATS, PICTURE_SIZES } from "@opencode-ai/session-ui/picture-state"
 import {
   lastTurnWasPicture,
@@ -82,7 +82,7 @@ export function createPromptPicture(input: {
         rewriter: settings.images.rewriter(),
         offered: offeredWriters(models.list(), {
           visible: models.visible,
-          onDisk: (id) => offered(mango.state(), mango.catalog(), id),
+          onDisk: (id) => startable(mango.state(), mango.catalog(), id),
         }).map((model) => ({ providerID: model.provider.id, modelID: model.id })),
       }),
     chooseModel: () => openPictureModels(mango),

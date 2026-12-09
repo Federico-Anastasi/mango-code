@@ -118,8 +118,13 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
 
   const requestHeaders: Prepared["headers"] = {
     ...(input.model.providerID === "mango"
-      ? // the engine keeps the system prompt read up to here for the new conversations of every folder and day
-        { "X-Mango-Stable-Prompt": String(input.commands?.stable ?? Buffer.byteLength(stable)) }
+      ? // the engine keeps the system prompt read up to here for the new conversations of every folder and day, and the
+        // conversation in a slot of its own: the session's. A request that is not a turn of the conversation (a title, a
+        // rewrite: `small`) is not its own, and does not take its place.
+        {
+          "X-Mango-Stable-Prompt": String(input.commands?.stable ?? Buffer.byteLength(stable)),
+          ...(input.small ? {} : { "X-Mango-Conversation": input.sessionID }),
+        }
       : {
           "x-opencode-session-id": input.sessionID,
           ...(input.parentSessionID ? { "x-opencode-parent-session-id": input.parentSessionID } : {}),

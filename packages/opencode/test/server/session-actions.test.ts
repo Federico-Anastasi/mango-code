@@ -2,6 +2,9 @@ import { afterEach, describe, expect, mock } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer } from "effect"
 import { Session as SessionNs } from "@/session/session"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { MessageID, PartID } from "@/session/schema"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { httpApiLayer, requestInDirectory } from "./httpapi-layer"
@@ -85,6 +88,41 @@ describe("session action routes", () => {
 
         expect(res.status).toBe(200)
         expect(yield* res.json).toBe(true)
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "take-back route returns the messages the model had not read and removes them from the conversation",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const session = yield* Effect.acquireRelease(SessionNs.use.create({}), (created) =>
+          SessionNs.use.remove(created.id).pipe(Effect.ignore),
+        )
+        const message = yield* SessionNs.use.updateMessage({
+          id: MessageID.ascending(),
+          role: "user",
+          sessionID: session.id,
+          agent: "build",
+          model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test-model") },
+          time: { created: Date.now() },
+        })
+        yield* SessionNs.use.updatePart({
+          id: PartID.ascending(),
+          messageID: message.id,
+          sessionID: session.id,
+          type: "text",
+          text: "never read",
+        })
+
+        const res = yield* requestInDirectory(`/session/${session.id}/take-back`, test.directory, { method: "POST" })
+
+        expect(res.status).toBe(200)
+        const back = (yield* res.json) as { info: { id: string }; parts: { type: string; text?: string }[] }[]
+        expect(back.map((item) => [item.info.id, item.parts.map((part) => part.text)])).toEqual([[message.id, ["never read"]]])
+        expect(yield* SessionNs.use.messages({ sessionID: session.id })).toEqual([])
+        expect(yield* (yield* requestInDirectory(`/session/${session.id}/take-back`, test.directory, { method: "POST" })).json).toEqual([])
       }),
     { git: true },
   )

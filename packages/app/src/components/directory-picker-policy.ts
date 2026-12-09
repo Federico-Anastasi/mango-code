@@ -6,3 +6,8 @@ export function directoryPickerKind(platform: Platform["platform"], server: Serv
   if ((platform === "desktop" || bridge) && ServerConnection.local(server)) return "native" as const
   return "server" as const
 }
+
+/** The folder a native picker opens in: the one asked for, otherwise where the projects are; left alone it opens where another picker was last (a models folder). */
+export async function pickerStart(directory: string | undefined, projects?: () => Promise<string>) {
+  return directory ?? (await projects?.().catch(() => undefined))
+}

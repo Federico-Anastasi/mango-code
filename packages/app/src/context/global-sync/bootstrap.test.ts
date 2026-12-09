@@ -65,8 +65,6 @@ function directoryState() {
     mcp_ready: true,
     mcp: {},
     mcp_resource: {},
-    lsp_ready: true,
-    lsp: [],
     vcs: undefined,
     limit: 5,
     message: {},

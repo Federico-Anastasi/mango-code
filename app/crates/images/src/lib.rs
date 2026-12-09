@@ -571,6 +571,13 @@ impl Server {
     /// An error if the server's process has ended, with the last lines of its log.
     fn still_running(&mut self) -> Result<()> {
         let Ok(Some(status)) = self.child.try_wait() else { return Ok(()) };
+        if let Some(code) = mango_common::load_failure::library_failure(&status) {
+            return Err(user_error(
+                &tr!("Al motore delle immagini manca un file, o un suo file non è quello giusto: non può partire. Apri i log di Mango Code per i dettagli.", "The image engine is missing a file, or one of its files is not the right one: it cannot start. Open the Mango Code logs for details."),
+                format!("the image engine could not load a library (code {:#x}).
+{}", code, tail(&self.log, 12)),
+            ));
+        }
         let code = status.code().map_or("?".into(), |c| c.to_string());
         Err(user_error(
             &tr!(

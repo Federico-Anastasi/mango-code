@@ -25,6 +25,8 @@ serde_json.workspace = true
 tauri = { version = "2", features = ["unstable", "tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
+# The pickers are shown by `dialogs.rs` on a thread of its own; the same crate and features as the plugin's.
+rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
 ureq.workspace = true
@@ -37,9 +39,10 @@ regex = "1"
 uuid = { version = "1", features = ["v4"] }
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Graphics_Dwm", "Win32_System_Threading", "Wdk_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Ioctl", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Graphics_Dwm", "Win32_System_Threading", "Wdk_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Ioctl", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_WinRT", "UI_Notifications", "Data_Xml_Dom", "Foundation"] }
 
 [dev-dependencies]
 # To play the company filter in the tests (`mango_common::internet::fake_proxy`)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tempfile = "3.27.0"
+mango-common = { workspace = true, features = ["test-proxy"] }

@@ -1,7 +1,7 @@
 import type { SnapshotFileDiff } from "@opencode-ai/sdk/v2"
 import type { PartGroup } from "@opencode-ai/session-ui/message-part"
 import { Data, Equal } from "effect"
-import type { TeamNoticeKind } from "./team-notice"
+import type { TeamLeft, TeamNoticeKind } from "./team-notice"
 
 export type SummaryDiff = SnapshotFileDiff & { file: string }
 
@@ -9,12 +9,8 @@ export namespace TimelineRow {
   export class TurnGap extends Data.TaggedClass("TurnGap")<{
     userMessageID: string
   }> {}
-  export class CommentStrip extends Data.TaggedClass("CommentStrip")<{
-    userMessageID: string
-  }> {}
   export class UserMessage extends Data.TaggedClass("UserMessage")<{
     userMessageID: string
-    anchor: boolean
   }> {}
   /** What the Team put in the conversation (it was stopped, or the dev or an agent wrote to the manager): a line, not a message of the user's. */
   export class TeamNotice extends Data.TaggedClass("TeamNotice")<{
@@ -23,15 +19,20 @@ export namespace TimelineRow {
     agent: string | undefined
     text: string
     excerpt: string
+    left: TeamLeft[]
   }> {}
   export class TurnDivider extends Data.TaggedClass("TurnDivider")<{
     userMessageID: string
     label: "compaction" | "interrupted"
+    /** The context, in tokens, the model was lowered to when that is why the conversation is summarized. */
+    loweredTo: number | undefined
   }> {}
-  /** Where the conversation was summarized in the middle of a turn. */
+  /** Where the conversation was summarized. */
   export class Summarized extends Data.TaggedClass("Summarized")<{
     userMessageID: string
     messageID: string
+    /** The context, in tokens, the model was lowered to when that is why the conversation was summarized. */
+    loweredTo: number | undefined
   }> {}
   export class AssistantPart extends Data.TaggedClass("AssistantPart")<{
     userMessageID: string
@@ -54,6 +55,8 @@ export namespace TimelineRow {
     userMessageID: string
     /** The conversation does not fit the model: the row shows a translated text, not the server's. */
     overflow: boolean
+    /** What the message that did not fit weighs and the context of the model, in tokens, when the agent says. */
+    size?: { tokens: number; context: number }
     /** The turn can be sent again from the row: the model closed in the middle of the answer. */
     retry: boolean
     text: string
@@ -88,7 +91,6 @@ export namespace TimelineRow {
 
   export type TimelineRow =
     | TurnGap
-    | CommentStrip
     | UserMessage
     | TeamNotice
     | TurnDivider
@@ -108,8 +110,6 @@ export namespace TimelineRow {
     switch (row._tag) {
       case "TurnGap":
         return `turn-gap:${row.userMessageID}`
-      case "CommentStrip":
-        return `comment-strip:${row.userMessageID}`
       case "UserMessage":
         return `user-message:${row.userMessageID}`
       case "TeamNotice":

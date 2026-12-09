@@ -38,17 +38,32 @@ export function createCommands(after?: () => Promise<unknown>) {
     busy: {},
     errors: {},
   })
-  async function run<T>(row: string, command: () => Promise<T> | undefined): Promise<T | undefined> {
+  // The commands of a lane (by default the row's own) go one after another: a choice made while the one before is still
+  // being saved waits for it, and then starts from the view that one left.
+  const turns = new Map<string, Promise<unknown>>()
+  async function once<T>(row: string, command: () => Promise<T> | undefined): Promise<T | undefined> {
     setUi("busy", row, true)
-    setUi("errors", row, undefined)
     try {
       return await command()
     } catch (cause) {
       setUi("errors", row, mangoDesktopError(cause).message)
     } finally {
-      await after?.()
-      setUi("busy", row, false)
+      try {
+        await after?.()
+      } catch (cause) {
+        // the command went through; what cannot be said is the state after it
+        setUi("errors", row, (found) => found ?? mangoDesktopError(cause).message)
+      } finally {
+        setUi("busy", row, false)
+      }
     }
+  }
+  /** A new action of the user clears the refusal of the one before; the refusal of a command still waiting stays. */
+  function run<T>(row: string, command: () => Promise<T> | undefined, lane = row): Promise<T | undefined> {
+    setUi("errors", row, undefined)
+    const turn = (turns.get(lane) ?? Promise.resolve()).then(() => once(row, command))
+    turns.set(lane, turn)
+    return turn
   }
   return {
     run,

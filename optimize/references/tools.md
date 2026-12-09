@@ -11,7 +11,7 @@ request is thrown away before the points. It fixes `-np 1 --jinja --host 127.0.0
 you can override them in the arguments.
 
 ```
-mango-tune detect [--engine <folder>]            # hardware, engines and models found, what the engine sees
+mango-tune detect [--engine <folder>]            # hardware (the whole `inspection`, with what the engine sees), engines and models found
 mango-tune trial --engine <folder> --model <gguf> --name base --points 1k,8k,32k --token 128 -- -c 40000 -ngl 99 -fa on
 mango-tune trial --base 1 --name kv-f16 --change "-ctk f16" --change "-ctv f16"   # one change to trial 1
 mango-tune trial --base 1 --name repeat                                           # the base repeated: measures the noise

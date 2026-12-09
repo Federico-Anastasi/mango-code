@@ -1,44 +1,98 @@
 {
   "llamacpp": {
-    "_note": "Official llama.cpp builds (b12110) for Windows x64. Hash and size are of these files, computed after downloading them. The CUDA builds are 12.4 and 13.4; 'runtime' is their libraries (cudart, cuBLAS), added only if the PC lacks them. Changing version = recomputing every line.",
-    "version": "b12110",
+    "_note": "Official llama.cpp builds (b12986) for Windows x64. Hash and size are of these files, computed after downloading them. The CUDA builds are 12.4 and 13.5; 'runtime' is their libraries (cudart, cuBLAS), added only if the PC lacks them. Changing version = recomputing every line. Its `architectures` are those its source names at that tag (app/scripts/engine-architectures.mjs, to run again when the version changes).",
+    "version": "b12986",
+    "no_mmap": ["-lm", "none"],
+    "architectures": {
+      "from": "ggml-org/llama.cpp@b12986",
+      "names": [
+        "afmoe", "apertus", "arcee", "arctic", "arwkv7", "baichuan", "bailingmoe", "bailingmoe2",
+        "bailingmoe3", "beam", "bert", "bitnet", "bloom", "chameleon", "chatglm", "clef", "clef-omni",
+        "clover_moe", "codeshell", "cogvlm", "cohere2", "cohere2moe", "command-r", "dbrx", "deci", "deepseek",
+        "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "dflash", "domynedge", "dots1",
+        "dots3note", "dream", "eagle3", "ergo", "ernie4_5", "ernie4_5-moe", "eurobert", "exaone",
+        "exaone-moe", "exaone4", "falcon", "falcon-h1", "flint", "gemma", "gemma-embedding",
+        "gemma-embedding2", "gemma2", "gemma3", "gemma3n", "gemma4", "gemma4-assistant", "glm-dsa", "glm4",
+        "glm4moe", "glm5-next", "gpt-oss", "gpt2", "gptj", "gptneox", "granite", "granite_swa",
+        "granitehybrid", "granitemoe", "graniteswitch", "grok", "grovemoe", "hrm_text", "hunyuan-dense",
+        "hunyuan-moe", "hunyuan_vl", "hy_v3", "hy_v4", "hy_v4_flash", "inkling2", "inkling2_loop",
+        "internlm2", "jais", "jais2", "jamba", "jina-bert-v2", "jina-bert-v3", "k2-horizon", "kimi-k3",
+        "kimi-k31", "kimi-linear", "kokoro", "kolibri1", "laguna", "lfm2", "lfm2moe", "lfm3", "limite",
+        "llada", "llada-moe", "llama", "llama-embed", "llama4", "maincoder", "maion-coder", "mamba", "mamba2",
+        "maple", "mellum", "metis16", "mimo2", "minicpm", "minicpm3", "minicpm5_moe", "minimax-01",
+        "minimax-m2", "minimax-m3", "mistral-large4", "mistral3", "mistral4", "modern-bert", "moshi", "mpt",
+        "muse-glimmer", "muse-spark", "nanbeige", "nemotron", "nemotron_h", "nemotron_h_moe", "neo-bert",
+        "nomic-bert", "nomic-bert-moe", "olmo", "olmo2", "olmoe", "openelm", "orion", "paddleocr",
+        "pangu-embedded", "phi2", "phi3", "phimoe", "plamo", "plamo2", "plamo3", "plm", "pockettts", "qwen",
+        "qwen2", "qwen2moe", "qwen2vl", "qwen3", "qwen35", "qwen35moe", "qwen3moe", "qwen3next", "qwen3tts",
+        "qwen3vl", "qwen3vlmoe", "qwen4exp", "raon1", "refact", "ricursive", "rnd1", "rwkv6", "rwkv6qwen2",
+        "rwkv7", "seed_oss", "sensenova_u1", "smallthinker", "smollm3", "spark2_5", "stablelm", "starcoder",
+        "starcoder2", "step35", "t5", "t5encoder", "talkie", "tiny-voca", "vllm-decision2",
+        "wavtokenizer-dec", "xing4_0", "xverse", "zaya1", "zonos3"
+      ]
+    },
     "build": {
       "cpu": {
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-cpu-x64.zip",
-        "size": 24708445,
-        "sha256": "98901e327c252875accaf2d1bf364e10e868843b0b63468baad1aa945cdc5da2"
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12986/llama-b12986-bin-win-cpu-x64.zip",
+        "size": 25599455,
+        "sha256": "f31318a01f23932bfd2bb401e38ad47049c3956d22f43c6fdd5bb7fc7c6ff9d2"
       },
       "vulkan": {
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-vulkan-x64.zip",
-        "size": 37661146,
-        "sha256": "9732a5e48887ca54d0bfe4af4324dc85fd56cd8cda19b52df3542fa6ebe6874f"
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12986/llama-b12986-bin-win-vulkan-x64.zip",
+        "size": 38600195,
+        "sha256": "2ed5c3ed6c322f96a9e928b1967301f48673348005474dffde32c9e6e52f96e7"
       },
       "cuda-12": {
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-cuda-12.4-x64.zip",
-        "size": 287014657,
-        "sha256": "1ce755bc3a061889234048f88e33328e17971eaad73c4666cfeb26026b317fee",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12986/llama-b12986-bin-win-cuda-12.4-x64.zip",
+        "size": 375588565,
+        "sha256": "da5f7324409b0903e39debef6b05652d1a13815cf4fb07a1bb30a957ffc26d2f",
         "runtime": {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12986/cudart-llama-bin-win-cuda-12.4-x64.zip",
           "size": 391443627,
           "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
         }
       },
       "cuda-13": {
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-cuda-13.4-x64.zip",
-        "size": 169175655,
-        "sha256": "dc910a969190b5d42e189afd73117f6bbdd8dd8ed6586342c5e0b82cab62c673",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12986/llama-b12986-bin-win-cuda-13.5-x64.zip",
+        "size": 234787949,
+        "sha256": "60b2c51d1076a4daf6fb2eae03c33c7aa16fc44a581bd28fa86f907684a03b93",
         "runtime": {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/cudart-llama-bin-win-cuda-13.4-x64.zip",
-          "size": 423535356,
-          "sha256": "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668"
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12986/cudart-llama-bin-win-cuda-13.5-x64.zip",
+          "size": 426314199,
+          "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
         }
       }
     }
   },
   "prism": {
-    "_note": "Our fork mango-prism (PrismML's llama.cpp plus the mango branch), built by the fork's workflow with mango-ci/build.ps1: the release of tag 'prism-<version>' carries the zips 'prism-<version>-win-<build>.zip' (cpu, vulkan, cuda-12, cuda-12-gtx16), with size and sha256 in its notes. 'cuda-12-gtx16' is cuda-12 built without the tensor-core kernels for compute capability 7.5: for the PCs whose Turing cards are of the GTX 16 family, which declare that capability without having them (the app picks it, engine-cfg profiles.rs). The version is the upstream build and commit the branch starts from; '-r3' is our third release from the same upstream commit. The CUDA runtime is llama.cpp's. app/scripts/build-engines.ps1 prism builds the same tag from source.",
+    "_note": "Our fork mango-prism (PrismML's llama.cpp plus the mango branch), built by the fork's workflow with mango-ci/build.ps1: the release of tag 'prism-<version>' carries the zips 'prism-<version>-win-<build>.zip' (cpu, vulkan, cuda-12, cuda-12-gtx16), with size and sha256 in its notes. 'cuda-12-gtx16' is cuda-12 built without the tensor-core kernels for compute capability 7.5: for the PCs whose Turing cards are of the GTX 16 family, which declare that capability without having them (the app picks it, engine-cfg profiles.rs). The version is the upstream build and commit the branch starts from; '-r3' is our third release from the same upstream commit. The CUDA runtime is llama.cpp's. app/scripts/build-engines.ps1 prism builds the same tag from source. Its `architectures` are those its source names at that tag (app/scripts/engine-architectures.mjs, to run again when the version changes).",
     "version": "b10709-9a9394a-r3",
+    "no_mmap": ["-lm", "none"],
     "avx2": true,
+    "disk_memory": true,
+    "architectures": {
+      "from": "Federico-Anastasi/mango-prism@prism-b10709-9a9394a-r3",
+      "names": [
+        "afmoe", "apertus", "arcee", "arctic", "arwkv7", "baichuan", "bailingmoe", "bailingmoe2",
+        "bailingmoe3", "bert", "bitnet", "bloom", "chameleon", "chatglm", "codeshell", "cogvlm", "cohere2",
+        "cohere2moe", "command-r", "dbrx", "deci", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32",
+        "deepseek4", "dflash", "dots1", "dots3note", "dream", "dspark", "eagle3", "ernie4_5", "ernie4_5-moe",
+        "eurobert", "exaone", "exaone-moe", "exaone4", "falcon", "falcon-h1", "gemma", "gemma-embedding",
+        "gemma2", "gemma3", "gemma3n", "gemma4", "gemma4-assistant", "glm-dsa", "glm4", "glm4moe", "gpt-oss",
+        "gpt2", "gptj", "gptneox", "granite", "granite_swa", "granitehybrid", "granitemoe", "graniteswitch",
+        "grok", "grovemoe", "hunyuan-dense", "hunyuan-moe", "hunyuan_vl", "hy_v3", "internlm2", "jais",
+        "jais2", "jamba", "jina-bert-v2", "jina-bert-v3", "kimi-k3", "kimi-linear", "laguna", "lfm2",
+        "lfm2moe", "llada", "llada-moe", "llama", "llama-embed", "llama4", "maincoder", "mamba", "mamba2",
+        "mellum", "mimo2", "minicpm", "minicpm3", "minimax-01", "minimax-m2", "minimax-m3", "mistral3",
+        "mistral4", "modern-bert", "mpt", "muse-glimmer", "nanbeige", "nemotron", "nemotron_h",
+        "nemotron_h_moe", "neo-bert", "nomic-bert", "nomic-bert-moe", "olmo", "olmo2", "olmoe", "openelm",
+        "orion", "paddleocr", "pangu-embedded", "phi2", "phi3", "phimoe", "plamo", "plamo2", "plamo3", "plm",
+        "pockettts", "qwen", "qwen2", "qwen2moe", "qwen2vl", "qwen3", "qwen35", "qwen35moe", "qwen3moe",
+        "qwen3next", "qwen3tts", "qwen3vl", "qwen3vlmoe", "refact", "rnd1", "rwkv6", "rwkv6qwen2", "rwkv7",
+        "seed_oss", "smallthinker", "smollm3", "stablelm", "starcoder", "starcoder2", "step35", "t5",
+        "t5encoder", "talkie", "wavtokenizer-dec", "xverse"
+      ]
+    },
     "build": {
       "cpu": {
         "url": "https://github.com/Federico-Anastasi/mango-prism/releases/download/prism-b10709-9a9394a-r3/prism-b10709-9a9394a-r3-win-cpu.zip",
@@ -72,11 +126,95 @@
       }
     }
   },
-  "toq": {
-    "_note": "Our fork mango-toq (ik_llama.cpp plus the mango branch), built like prism: the release of tag 'toq-<version>' carries 'toq-<version>-win-<build>.zip' with size and sha256 in its notes. The engine has no --list-devices (it exits with an error): 'gpu_check' false, for CUDA the app only checks that it starts.",
-    "version": "35e7256",
+  "prism2": {
+    "_note": "Our fork mango-prism at its 'prism2' line (llama.cpp b12986, upstream commit 78ab1ed, plus the prism patches: CUDA graphs below Ampere, the clock keeper, the mat-vec parameters for Pascal and Turing; the two open upstream pull requests for Qwen4, ggml-org/llama.cpp#33707 and #33682; looped models split by physical layer with LLAMA_LAYER_DEVICES; graph reuse for K-only caches), built by the fork's workflow like prism: the release of tag 'prism2-<version>' carries the zips 'prism2-<version>-win-<build>.zip' (cpu, vulkan, cuda-12, cuda-12-gtx16), with size and sha256 in its notes. 'cuda-12-gtx16' is cuda-12 without the tensor-core kernels for compute capability 7.5, for the PCs whose Turing cards are of the GTX 16 family (the app picks it for a 'cuda-12' profile, engine-cfg profiles.rs). It has no disk memory of the conversations (`disk_memory`): the manager keeps them, as with official llama.cpp. The version is the upstream build and commit the branch starts from; '-r2' is our second release from the same upstream commit. The CUDA runtime is llama.cpp's. Its `architectures` are those of the upstream build it starts from (app/scripts/engine-architectures.mjs, to run again when the version changes).",
+    "version": "b12986-78ab1ed-r2",
+    "no_mmap": ["-lm", "none"],
     "avx2": true,
+    "architectures": {
+      "from": "Federico-Anastasi/mango-prism@prism2-b12986-78ab1ed-r2",
+      "names": [
+        "afmoe", "apertus", "arcee", "arctic", "arwkv7", "baichuan", "bailingmoe", "bailingmoe2",
+        "bailingmoe3", "beam", "bert", "bitnet", "bloom", "chameleon", "chatglm", "clef", "clef-omni",
+        "clover_moe", "codeshell", "cogvlm", "cohere2", "cohere2moe", "command-r", "dbrx", "deci", "deepseek",
+        "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "dflash", "domynedge", "dots1",
+        "dots3note", "dream", "eagle3", "ergo", "ernie4_5", "ernie4_5-moe", "eurobert", "exaone",
+        "exaone-moe", "exaone4", "falcon", "falcon-h1", "flint", "gemma", "gemma-embedding",
+        "gemma-embedding2", "gemma2", "gemma3", "gemma3n", "gemma4", "gemma4-assistant", "glm-dsa", "glm4",
+        "glm4moe", "glm5-next", "gpt-oss", "gpt2", "gptj", "gptneox", "granite", "granite_swa",
+        "granitehybrid", "granitemoe", "graniteswitch", "grok", "grovemoe", "hrm_text", "hunyuan-dense",
+        "hunyuan-moe", "hunyuan_vl", "hy_v3", "hy_v4", "hy_v4_flash", "inkling2", "inkling2_loop",
+        "internlm2", "jais", "jais2", "jamba", "jina-bert-v2", "jina-bert-v3", "k2-horizon", "kimi-k3",
+        "kimi-k31", "kimi-linear", "kokoro", "kolibri1", "laguna", "lfm2", "lfm2moe", "lfm3", "limite",
+        "llada", "llada-moe", "llama", "llama-embed", "llama4", "maincoder", "maion-coder", "mamba", "mamba2",
+        "maple", "mellum", "metis16", "mimo2", "minicpm", "minicpm3", "minicpm5_moe", "minimax-01",
+        "minimax-m2", "minimax-m3", "mistral-large4", "mistral3", "mistral4", "modern-bert", "moshi", "mpt",
+        "muse-glimmer", "muse-spark", "nanbeige", "nemotron", "nemotron_h", "nemotron_h_moe", "neo-bert",
+        "nomic-bert", "nomic-bert-moe", "olmo", "olmo2", "olmoe", "openelm", "orion", "paddleocr",
+        "pangu-embedded", "phi2", "phi3", "phimoe", "plamo", "plamo2", "plamo3", "plm", "pockettts", "qwen",
+        "qwen2", "qwen2moe", "qwen2vl", "qwen3", "qwen35", "qwen35moe", "qwen3moe", "qwen3next", "qwen3tts",
+        "qwen3vl", "qwen3vlmoe", "qwen4exp", "raon1", "refact", "ricursive", "rnd1", "rwkv6", "rwkv6qwen2",
+        "rwkv7", "seed_oss", "sensenova_u1", "smallthinker", "smollm3", "spark2_5", "stablelm", "starcoder",
+        "starcoder2", "step35", "t5", "t5encoder", "talkie", "tiny-voca", "vllm-decision2",
+        "wavtokenizer-dec", "xing4_0", "xverse", "zaya1", "zonos3"
+      ]
+    },
+    "build": {
+      "cpu": {
+        "url": "https://github.com/Federico-Anastasi/mango-prism/releases/download/prism2-b12986-78ab1ed-r2/prism2-b12986-78ab1ed-r2-win-cpu.zip",
+        "size": 9849279,
+        "sha256": "a2c419e9b7693f7ed5b40318077e05ab716a32ddcf14c044e4c24cd002c481d5"
+      },
+      "vulkan": {
+        "url": "https://github.com/Federico-Anastasi/mango-prism/releases/download/prism2-b12986-78ab1ed-r2/prism2-b12986-78ab1ed-r2-win-vulkan.zip",
+        "size": 22814659,
+        "sha256": "87bd98e0cf012126bfd3a00767f355f7cd8088bd318ac0db3354b7cd7c2c67e1"
+      },
+      "cuda-12": {
+        "url": "https://github.com/Federico-Anastasi/mango-prism/releases/download/prism2-b12986-78ab1ed-r2/prism2-b12986-78ab1ed-r2-win-cuda-12.zip",
+        "size": 286885783,
+        "sha256": "8b2cdb2c2056066b3b090cba8e0090589e22df84a39917ab5f639dc715549986",
+        "runtime": {
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12986/cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "size": 391443627,
+          "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+        }
+      },
+      "cuda-12-gtx16": {
+        "url": "https://github.com/Federico-Anastasi/mango-prism/releases/download/prism2-b12986-78ab1ed-r2/prism2-b12986-78ab1ed-r2-win-cuda-12-gtx16.zip",
+        "size": 270675634,
+        "sha256": "f96abf7cd6f874afe25b57d666911b3f8f098cbffa87b651fb2725d93b584b83",
+        "runtime": {
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12986/cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "size": 391443627,
+          "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+        }
+      }
+    }
+  },
+  "toq": {
+    "_note": "Our fork mango-toq (ik_llama.cpp plus the mango branch), built like prism: the release of tag 'toq-<version>' carries 'toq-<version>-win-<build>.zip' with size and sha256 in its notes. The engine has no --list-devices (it exits with an error): 'gpu_check' false, for CUDA the app only checks that it starts. Its `architectures` are those its source names at that tag (app/scripts/engine-architectures.mjs, to run again when the version changes).",
+    "version": "35e7256",
+    "no_mmap": ["--no-mmap"],
+    "avx2": true,
+    "disk_memory": true,
     "gpu_check": false,
+    "architectures": {
+      "from": "Federico-Anastasi/mango-toq@toq-35e7256",
+      "names": [
+        "arctic", "baichuan", "bailingmoe2", "bailingmoe3", "bert", "bitnet", "bitnet-25", "bitnet-b1.58",
+        "bloom", "chatglm", "codeshell", "cohere2", "cohere2_moe", "command-r", "dbrx", "deci", "deepseek2",
+        "deepseek4", "deepseek41", "dflash", "dflash-draft", "dots1", "ernie4_5", "ernie4_5-moe", "falcon",
+        "gemma", "gemma2", "gemma3", "gemma4", "gemma4-assistant", "gemma4_mtp", "glm-dsa", "glm4", "glm4moe",
+        "glm5-next", "glm5next", "gpt-oss", "gpt2", "gptj", "gptneox", "granite", "granitemoe", "grok",
+        "hunyuan-moe", "internlm2", "jais", "jina-bert-v2", "k2-horizon", "laguna", "lfm2", "lfm2moe",
+        "llama", "llama4", "mamba", "maple", "mellum", "mimo2", "minicpm", "minimax-m2", "minimax-m3",
+        "mistral3", "mistral4", "mpt", "muse-glimmer", "nanbeige", "nomic-bert", "olmo", "openelm",
+        "openpangu", "orion", "phi2", "phi3", "plamo", "qwen", "qwen2", "qwen2moe", "qwen2vl", "qwen3",
+        "qwen35", "qwen35moe", "qwen3moe", "qwen3next", "qwen3vl", "qwen3vlmoe", "qwen4exp", "refact",
+        "seed_oss", "smollm3", "stablelm", "starcoder", "starcoder2", "step35", "t5", "t5encoder", "xverse"
+      ]
+    },
     "build": {
       "cpu": {
         "url": "https://github.com/Federico-Anastasi/mango-toq/releases/download/toq-35e7256/toq-35e7256-win-cpu.zip",
@@ -92,6 +230,29 @@
         "url": "https://github.com/Federico-Anastasi/mango-toq/releases/download/toq-35e7256/toq-35e7256-win-cuda-12.zip",
         "size": 606275153,
         "sha256": "f4273c9fc5cfbc047c948a2e74e8f73d7adeeb8a07b258d73861005d1dd3c6d2",
+        "runtime": {
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "size": 391443627,
+          "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+        }
+      }
+    }
+  },
+  "fusion": {
+    "_note": "Our fork mango-fusion (llama.cpp b12110 plus the mango-fusion branch): it reads Ling 3.0 in the Flash-VL format with the M-RoPE pairs in the order the model was trained with ('rope_freqs.weight' written by its converter), which the official engine rotates otherwise. Its options are official llama.cpp's ('general'), so the general plan runs it, with every choice of where it runs. The release of tag 'fusion-<version>' carries 'fusion-<version>-win-<build>.zip' with size and sha256 in its notes; the version is the upstream build and the commit of the branch. The CUDA runtime is llama.cpp's.",
+    "version": "b12110-b41a82a",
+    "avx2": true,
+    "general": true,
+    "build": {
+      "cpu": {
+        "url": "https://github.com/Federico-Anastasi/mango-fusion/releases/download/fusion-b12110-b41a82a/fusion-b12110-b41a82a-win-cpu.zip",
+        "size": 9953242,
+        "sha256": "4a11479914c1f1f2fda5ab5a0e6f6f8317908a8757ed8ea48b3592c2ed83e317"
+      },
+      "cuda-12": {
+        "url": "https://github.com/Federico-Anastasi/mango-fusion/releases/download/fusion-b12110-b41a82a/fusion-b12110-b41a82a-win-cuda-12.zip",
+        "size": 243001593,
+        "sha256": "382f4d9383c224204fd8d9985affc4d71a38a8f1f5fa730489a524e6aa71d0bb",
         "runtime": {
           "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/cudart-llama-bin-win-cuda-12.4-x64.zip",
           "size": 391443627,

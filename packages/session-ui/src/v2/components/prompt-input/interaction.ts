@@ -1,7 +1,7 @@
 import { createEffect, on, type Accessor } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
 import { useFilteredList } from "@opencode-ai/ui/hooks"
-import { createPromptInputV2Attachments, type PromptInputV2AttachmentConfig } from "./attachments"
+import { createPromptInputV2Attachments, largePaste, type PromptInputV2AttachmentConfig } from "./attachments"
 import { createPromptInputV2Store, type PromptInputV2StoreInput } from "./store"
 import type {
   PromptInputV2Attachment,
@@ -19,6 +19,9 @@ import {
   type PromptInputV2InteractionEvent,
 } from "./machine"
 
+/** The most characters one paste puts in the box: more is refused (`view.pasteTooLong`), and the text goes in a file. */
+export const PASTE_LIMIT = 1_000_000
+
 export type PromptInputV2SelectControl = {
   options: Accessor<PromptInputV2Option[]>
   current: Accessor<string>
@@ -27,8 +30,8 @@ export type PromptInputV2SelectControl = {
 
 export type PromptInputV2ViewConfig = {
   placeholder?: Accessor<string>
-  /** Notice for whoever attaches an image to a model that cannot see it. */
-  attachmentNote?: Accessor<string | undefined>
+  /** The model sees pictures: when it does not, none is attached and the box does not offer them. */
+  images: Accessor<boolean>
   /**
    * The box asks for a picture: what is written is only the description. Attachments, commands, mentions and the shell
    * do not apply to it, and the box does not open them.
@@ -54,6 +57,8 @@ export type PromptInputV2ViewConfig = {
   }
   onKeyDown?: (event: KeyboardEvent) => void
   onPaste?: (event: ClipboardEvent) => void
+  /** A paste of `length` characters was refused, as it is more than `PASTE_LIMIT`. */
+  pasteTooLong?: (length: number) => void
   onDrop?: (event: DragEvent) => void
 }
 
@@ -104,6 +109,7 @@ export function createPromptInputV2Controller(input: {
         editor: () => editor,
         focusEditor: () => editor?.focus(),
         addPart,
+        images: input.view.images,
         setDraggingType: (type) => dispatch({ type: type ? "drag.enter" : "drag.leave" }),
       })
     : undefined
@@ -114,7 +120,11 @@ export function createPromptInputV2Controller(input: {
       input.view.add?.onAttach()
       return
     }
-    attachments.pick(() => fileInput?.click())
+    if (input.attachments?.pick) {
+      void input.attachments.pick(input.view.images()).then((files) => files && attachments.addAttachments(files))
+      return
+    }
+    fileInput?.click()
   }
   const contextList = useFilteredList<PromptInputV2Suggestion>({
     items: async (query) => {
@@ -372,6 +382,12 @@ export function createPromptInputV2Controller(input: {
     },
     onPaste(event: ClipboardEvent) {
       const clipboard = event.clipboardData
+      const length = clipboard?.getData("text/plain").length ?? 0
+      if (length > PASTE_LIMIT) {
+        event.preventDefault()
+        input.view.pasteTooLong?.(length)
+        return
+      }
       if (
         attachments &&
         !picture() &&
@@ -385,6 +401,16 @@ export function createPromptInputV2Controller(input: {
       const text = clipboard?.getData("text/plain")
       if (!text) return
       event.preventDefault()
+      // The editor takes a long text line by line, an input event each, and every event reads the whole text again.
+      if (largePaste(text)) {
+        // a paste replaces what is selected, as the editor's own paste does: one deletion first, then the block at the cursor
+        const selection = window.getSelection()
+        const target = event.currentTarget
+        if (selection && !selection.isCollapsed && target instanceof HTMLElement && target.contains(selection.anchorNode))
+          document.execCommand?.("delete")
+        addPart({ type: "text", content: text.replace(/\r\n?/g, "\n"), start: 0, end: 0 })
+        return
+      }
       if (typeof document.execCommand === "function" && document.execCommand("insertText", false, text)) return
       const target = event.currentTarget
       const selection = window.getSelection()

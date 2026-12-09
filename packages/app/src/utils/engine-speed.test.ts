@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { Part } from "@opencode-ai/sdk/v2"
 import {
+  engineRow,
   engineTurn,
   formatRate,
   lastActivity,
@@ -14,6 +15,8 @@ import {
   parseWorkSteps,
   readingRate,
   responseMs,
+  answerWaitMs,
+  runningTool,
   sessionWorkMs,
   summarizeWork,
   tokensPerSecond,
@@ -81,12 +84,28 @@ describe("engine speed", () => {
     expect(sessionWorkMs([step(0, undefined), step(1000, 2000)], true, 30_000)).toBe(1000)
   })
 
+  test("the time the model waits for the user's answer is not its work, also while it waits", () => {
+    const question = (start: number, end?: number) =>
+      ({ type: "tool", tool: "question", state: { status: end === undefined ? "running" : "completed", time: { start, end } } }) as never
+    const read = { type: "tool", tool: "read", state: { status: "completed", time: { start: 100, end: 900 } } } as never
+    expect(answerWaitMs([question(1000, 4000), read], 20_000)).toBe(3000)
+    expect(answerWaitMs([question(1000), read], 5000)).toBe(4000)
+    expect(answerWaitMs(undefined, 5000)).toBe(0)
+    const messages = [step(0, 10_000), step(11_000, 12_000)]
+    const waited = (m: (typeof messages)[number]) => (m === messages[0] ? 3000 : 0)
+    expect(sessionWorkMs(messages, false, 30_000, undefined, waited)).toBe(8000)
+    expect(sessionWorkMs([step(0, undefined)], true, 6000, undefined, () => 4000)).toBe(2000)
+  })
+
   test("a step cut by a restart counts up to its last activity", () => {
     const messages = [step(0, undefined), step(1000, 2000)]
     expect(sessionWorkMs(messages, false, 30_000, (m) => (m === messages[0] ? 4000 : undefined))).toBe(5000)
     expect(sessionWorkMs(messages, false, 30_000, () => undefined)).toBe(1000)
     // Activity recorded before the start of the step: inconsistent data, not counted.
     expect(sessionWorkMs([step(5000, undefined)], false, 30_000, () => 1000)).toBe(0)
+    // A question left open in a step cut by a restart waited until the step's last activity, not until now.
+    const open = [{ type: "tool", tool: "question", state: { status: "running", time: { start: 1000 } } } as never]
+    expect(sessionWorkMs([step(0, undefined)], false, 300_000, () => 4000, (_, until) => answerWaitMs(open, until))).toBe(1000)
   })
 
   test("the steps the page has not loaded are summed from the server, the others are not", () => {
@@ -210,5 +229,39 @@ describe("who uses the engine", () => {
     const turn = engineTurn(parseEngineQueue({ live: null, reading: null }), "hello")
     expect(turn).toEqual({ kind: "free" })
     expect(ownsEngineNumbers(turn)).toBe(true)
+  })
+})
+
+describe("the row under the answer while the model works", () => {
+  const tool = (status: string, name = "terminal") =>
+    ({ type: "tool", tool: name, state: { status, input: { command: "ls" } } }) as unknown as Part
+  const open = { time: { created: 1, completed: undefined } }
+
+  test("a tool that runs in the step that is not finished is the one the model waits for", () => {
+    expect(runningTool(open, [tool("completed", "read"), tool("running")])).toEqual({
+      tool: "terminal",
+      input: { command: "ls" },
+    })
+    expect(runningTool(open, [tool("pending")])).toBeUndefined()
+    expect(runningTool(open, [tool("completed")])).toBeUndefined()
+    expect(runningTool({ time: { created: 1, completed: 5 } }, [tool("running")])).toBeUndefined()
+    expect(runningTool(undefined, undefined)).toBeUndefined()
+  })
+
+  test("with a tool running and the engine free the row names the tool, never the reading", () => {
+    const running = runningTool(open, [tool("running")])
+    // the engine is free and has no number: «Reading…» is what the row said
+    expect(engineRow({ tool: running, live: true, working: false, text: true })).toBe("tool")
+    expect(engineRow({ tool: running, live: false, working: false, text: false })).toBe("tool")
+  })
+
+  test("a tool that starts while the model still writes the next call leaves the row to the engine's numbers", () => {
+    expect(engineRow({ tool: runningTool(open, [tool("running")]), live: true, working: true, text: true })).toBe("engine")
+  })
+
+  test("without a tool the row is the engine's, and only when it has something to say", () => {
+    expect(engineRow({ tool: undefined, live: true, working: false, text: true })).toBe("engine")
+    expect(engineRow({ tool: undefined, live: true, working: false, text: false })).toBeUndefined()
+    expect(engineRow({ tool: undefined, live: false, working: false, text: true })).toBeUndefined()
   })
 })

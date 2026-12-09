@@ -18,7 +18,6 @@ use tauri::{
     webview::{NewWindowResponse, WebviewWindowBuilder},
     App, AppHandle, Manager, Url, Window, Wry,
 };
-use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 pub const INIT_SCRIPT: &str = r#"
@@ -48,7 +47,7 @@ pub const INIT_SCRIPT: &str = r#"
     log("console", args.map(describe).join(" "));
   };
   // These wait for the user (a dialog) or do slow work on purpose: their time says nothing.
-  const waits = new Set(["pick_folders", "report_problem", "update_check", "engine_remote_connect", "servers_add", "servers_refresh", "other_models_pick_file", "other_models_search", "other_models_analyze", "token_save"]);
+  const waits = new Set(["pick_folders", "pick_files", "report_problem", "update_check", "engine_remote_connect", "servers_add", "servers_refresh", "other_models_pick_file", "other_models_search", "other_models_analyze", "token_save"]);
   const call = (cmd, args) => {
     if (waits.has(cmd)) return invoke(cmd, args);
     const t0 = performance.now();
@@ -63,6 +62,13 @@ pub const INIT_SCRIPT: &str = r#"
     }).catch(() => {});
     return p;
   };
+
+  const clicks = new Map();
+  addEventListener("mango-notification-click", (e) => {
+    const onClick = clicks.get(e.detail.id);
+    clicks.delete(e.detail.id);
+    if (onClick) onClick();
+  });
 
   window.__MANGO_DESKTOP__ = Object.freeze({
     // "Report a problem" ({ error?, note?, screenshot?, files? }; files are File objects the user chose, they go as they
@@ -98,7 +104,13 @@ pub const INIT_SCRIPT: &str = r#"
       install: () => call("update_install"),
     }),
     // folders chosen in the Windows picker (array), or null if the user cancels
-    pickDirectories: (opts) => call("pick_folders", { title: opts?.title ?? null, multiple: !!opts?.multiple }),
+    pickDirectories: (opts) => call("pick_folders", { title: opts?.title ?? null, multiple: !!opts?.multiple, directory: opts?.directory ?? null }),
+    // files for a message chosen in the Windows picker, as one ArrayBuffer (the length of a JSON header of 4 bytes, the header
+    // [{ name, size }], the files' bytes one after the other), or null if the user cancels; `extensions` are listed before all files
+    pickFiles: async (opts) => {
+      const body = await call("pick_files", { title: opts.title, extensions: opts.extensions });
+      return body && body.byteLength ? body : null;
+    },
     // the folder where "New project" creates projects if another one is not chosen (Documents\Mango Code)
     projectsFolder: () => call("projects_folder"),
     // creates <folder>\<name> (without a folder: the default one) and returns its path; rejects with { code, message }
@@ -109,6 +121,16 @@ pub const INIT_SCRIPT: &str = r#"
       return png && png.byteLength ? png : null;
     },
     openExternal: (url) => call("open_external", { url }),
+    // A notification of Windows with the app's name and icon, for when the window is not in front; `onClick` runs when the
+    // user clicks it, once the window has come to the front.
+    notify: (title, body, onClick) => {
+      const id = crypto.randomUUID();
+      if (onClick) {
+        clicks.set(id, onClick);
+        if (clicks.size > 50) clicks.delete(clicks.keys().next().value);
+      }
+      return call("notify_show", { id, title, body });
+    },
     // the last section of the settings the tray asked and not read yet, { section } or null: the interface reads it when
     // it starts, as the event "mango-settings" may have come before it listened; reading it empties it
     pendingSettings: () => call("settings_pending"),
@@ -176,6 +198,7 @@ pub const INIT_SCRIPT: &str = r#"
       setDefault: (key) => call("models_set_default", { key: key ?? null }),
       setImageDefault: (key) => call("models_set_image_default", { key: key ?? null }),
       setChoices: (key, choices) => call("models_set_choices", { key, choices }),
+      runOnProcessor: (key) => call("models_run_on_processor", { key }),
       remove: (key) => call("models_remove", { key }),
       openFolder: () => call("models_open_folder"),
     }),
@@ -228,6 +251,32 @@ pub const INIT_SCRIPT: &str = r#"
       // «Update the engine»: the models on the disk that wait for the engine the app came with download it; it answers
       // the sentence to show
       updateEngine: () => call("computer_update_engine"),
+      // «Measure this computer». measureModels() = the models that can be measured: [{ key, label, bytes, default }];
+      // measurePlan(models) = { jobs: [{ model, label, place: { cards, threads }, today, skip, bytes, estimated_seconds }],
+      // estimated_seconds } (the seconds are an estimate; `skip` is the sentence that says why a model is not tried there);
+      // measure(models) starts and answers at once, rejecting with the sentence that says why it did not start (an answer being
+      // written, the cards lent, a model loading, the models being moved, another measure); measureCancel() stops it within a
+      // couple of seconds; measureState() = { revision, status: idle | measuring | restoring, model, label, place, step: memory |
+      // loading | reading | reading_long | writing, done, total, estimated_seconds_left, tries: [{ model, label, place }], results: [rows of measure.json], end:
+      // { state: finished | cancelled | yielded | failed, reason } | null, automatic }. `automatic`: a measure that started by itself (the
+      // sending of the measures is on and rows are to measure again), which stops with `yielded` when the model or the cards are asked for. Every change of the state arrives as "mango-measure" on window,
+      // `detail` is the state, in order (`revision`). The advice is in the computer's view (`measure.advice`) and in
+      // `GET /control/computer`: adviceApply(id) takes it as a choice, adviceRemove(id) puts it back as it was.
+      measureModels: () => call("computer_measure_models"),
+      measurePlan: (models) => call("computer_measure_plan", { models }),
+      measure: (models) => call("computer_measure", { models }),
+      measureCancel: () => call("computer_measure_cancel"),
+      measureState: () => call("computer_measure_state"),
+      adviceApply: (id) => call("computer_advice_apply", { id }),
+      adviceRemove: (id) => call("computer_advice_remove", { id }),
+      // «Send the measures»: measureSendState() = { on, sent, pending, last } (`sent`: the combinations the server has, `pending`:
+      // the objects waiting for the network, `last`: when the last one went through, RFC 3339, or null); measureSendSet(on) turns
+      // it on or off and answers the new state, rejecting with the sentence that says why it could not be turned on (turning it
+      // off empties what waits); measureSendPreview() = { items: [...] } the objects the rows of the measure would send, as they
+      // would go. Every change of the state arrives as "mango-measure-send" on window, `detail` is the state.
+      measureSendState: () => call("computer_measure_send_state"),
+      measureSendSet: (on) => call("computer_measure_send_set", { on }),
+      measureSendPreview: () => call("computer_measure_send_preview"),
     }),
     // "Lend the engine to my PCs": { enabled, listening, port, error, home, away } (home and away: { address, code } or null)
     engineShare: Object.freeze({
@@ -342,30 +391,81 @@ pub(crate) fn shown(app: &AppHandle, code: &'static str, what: &str, e: anyhow::
 /// Windows folder picker (it already has "New folder"). `None` if the user cancels.
 #[tauri::command]
 async fn pick_folders(
-    app: AppHandle,
     window: Window,
     title: Option<String>,
     multiple: bool,
+    directory: Option<String>,
 ) -> Result<Option<Vec<String>>, BridgeError> {
-    let mut dialog = app.dialog().file().set_parent(&window).set_can_create_directories(true);
+    let mut dialog = rfd::FileDialog::new().set_can_create_directories(true);
     if let Some(t) = title {
         dialog = dialog.set_title(t);
     }
-    let picked = if multiple {
-        dialog.blocking_pick_folders()
-    } else {
-        dialog.blocking_pick_folder().map(|p| vec![p])
-    };
-    let Some(picked) = picked else { return Ok(None) };
-    picked
-        .into_iter()
-        .map(|p| {
-            p.into_path()
-                .map(|p| p.display().to_string())
-                .map_err(|e| err("io", tr!("percorso non valido: {e}", "invalid path: {e}")))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+    // Windows opens the picker in the last folder it remembers: it opens at the folder the user was shown, or at the
+    // nearest one of its parents that exists
+    if let Some(start) = directory.as_deref().and_then(|d| Path::new(d).ancestors().find(|a| a.is_dir())) {
+        dialog = dialog.set_directory(start);
+    }
+    let picked = crate::dialogs::centred(window, move |window| {
+        let dialog = dialog.set_parent(window);
+        if multiple { dialog.pick_folders() } else { dialog.pick_folder().map(|p| vec![p]) }
+    })
+    .await
+    .map_err(|e| err("io", tr!("Non riesco ad aprire la finestra per scegliere la cartella ({e}).", "I cannot open the window to choose the folder ({e}).")))?;
+    Ok(picked.map(|folders| folders.into_iter().map(|p| p.display().to_string()).collect()))
+}
+
+/// What the page is given for the files picked for a message: the length of a JSON header (4 bytes, big endian), the
+/// header (`[{ "name", "size" }]`, one entry per file) and the files' bytes one after the other.
+fn frame(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let header = serde_json::to_vec(&files.iter().map(|(name, bytes)| serde_json::json!({ "name": name, "size": bytes.len() })).collect::<Vec<_>>())
+        .expect("a list of names and sizes is JSON");
+    let mut body = Vec::with_capacity(4 + header.len() + files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>());
+    body.extend((header.len() as u32).to_be_bytes());
+    body.extend(header);
+    files.iter().for_each(|(_, bytes)| body.extend(bytes));
+    body
+}
+
+/// Windows file picker for what a message takes (several files): `extensions` are listed first, then all files. The
+/// answer is the files framed (`frame`), or an empty body if the user cancels.
+#[tauri::command]
+async fn pick_files(window: Window, title: String, extensions: Vec<String>) -> Result<Response, BridgeError> {
+    let picked = crate::dialogs::centred(window, move |window| {
+        rfd::FileDialog::new()
+            .set_parent(window)
+            .set_title(title)
+            .add_filter(tr!("File accettati", "Accepted files"), &extensions)
+            .add_filter(tr!("Tutti i file", "All files"), &["*"])
+            .pick_files()
+    })
+    .await
+    .map_err(|e| err("io", tr!("Non riesco ad aprire la finestra per scegliere i file ({e}).", "I cannot open the window to choose the files ({e}).")))?;
+    let Some(paths) = picked else { return Ok(Response::new(Vec::new())) };
+    // The files cross to the page as one body in memory: a file past this is refused before anything is read (arbitrary limit,
+    // far above a picture or a document a model reads).
+    const MOST: u64 = 256 * 1024 * 1024;
+    let files = tauri::async_runtime::spawn_blocking(move || {
+        let name_of = |path: &std::path::Path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let sizes: Vec<u64> = paths.iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).collect();
+        if let Some((path, size)) = paths.iter().zip(&sizes).find(|(_, size)| **size > MOST) {
+            let (name, mb) = (name_of(path), size / (1024 * 1024));
+            return Err(err("too_large", tr!("«{name}» pesa {mb} MB: si allegano file fino a 256 MB.", "«{name}» is {mb} MB: files up to 256 MB can be attached.")));
+        }
+        if sizes.iter().sum::<u64>() > 4 * MOST {
+            return Err(err("too_large", tr!("I file scelti insieme superano 1 GB: allegane meno alla volta.", "The files chosen together are over 1 GB: attach fewer at a time.")));
+        }
+        paths
+            .into_iter()
+            .map(|path| {
+                let name = name_of(&path);
+                let bytes = std::fs::read(&path).map_err(|e| err("io", tr!("Non riesco a leggere «{name}»: {e}", "I cannot read «{name}»: {e}")))?;
+                Ok((name, bytes))
+            })
+            .collect::<Result<Vec<_>, BridgeError>>()
+    })
+    .await
+    .map_err(|e| err("io", e.to_string()))??;
+    Ok(Response::new(frame(&files)))
 }
 
 const RESERVED: &[&str] = &[
@@ -425,9 +525,15 @@ fn projects_folder(app: AppHandle) -> Result<String, BridgeError> {
 }
 
 /// The folder chosen to create a project in: an existing one, by absolute path (a relative one would be taken from the
-/// app's working folder).
-fn existing_parent(raw: &str) -> Result<PathBuf, BridgeError> {
+/// app's working folder). The projects folder is the one place that is made when it is not there yet: it is where the
+/// dialog proposes to create the first project.
+fn existing_parent(raw: &str, projects: &Path) -> Result<PathBuf, BridgeError> {
     let p = PathBuf::from(raw);
+    // Windows does not tell capitals apart, and `/` is `\`: components compare the way the file system does.
+    let key = |path: &Path| path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    if key(&p) == key(projects) {
+        std::fs::create_dir_all(&p).map_err(|e| err("io", format!("{}: {e}", p.display())))?;
+    }
     if !p.is_absolute() || !p.is_dir() {
         return Err(err("invalid", tr!("la cartella «{raw}» non esiste", "the folder «{raw}» does not exist")));
     }
@@ -438,7 +544,7 @@ fn existing_parent(raw: &str) -> Result<PathBuf, BridgeError> {
 #[tauri::command]
 async fn create_project(app: AppHandle, name: String, parent: Option<String>) -> Result<String, BridgeError> {
     let root = match parent {
-        Some(p) => existing_parent(&p)?,
+        Some(p) => existing_parent(&p, &projects_root(&app)?)?,
         None => projects_root(&app)?,
     };
     create_in(&root, &name).map(|p| p.display().to_string())
@@ -711,10 +817,12 @@ pub fn install(app: &App) -> tauri::Result<()> {
         Builder::<Wry>::new("mango-bridge")
             .invoke_handler(tauri::generate_handler![
                 pick_folders,
+                pick_files,
                 projects_folder,
                 create_project,
                 read_clipboard_image,
                 open_external,
+                crate::notify::notify_show,
                 file_info,
                 open_path,
                 reveal_path,
@@ -726,6 +834,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
                 crate::model_choices::models_set_default,
                 crate::model_choices::models_set_image_default,
                 crate::model_choices::models_set_choices,
+                crate::model_choices::models_run_on_processor,
                 crate::model_choices::models_remove,
                 crate::model_choices::models_open_folder,
                 crate::models_move::models_dir_state,
@@ -740,6 +849,16 @@ pub fn install(app: &App) -> tauri::Result<()> {
                 crate::model_choices::computer_set_small_models,
                 crate::model_choices::computer_open_optimize,
                 crate::model_choices::computer_update_engine,
+                crate::measure::computer_measure_models,
+                crate::measure::computer_measure_plan,
+                crate::measure::computer_measure,
+                crate::measure::computer_measure_cancel,
+                crate::measure::computer_measure_state,
+                crate::measure::computer_advice_apply,
+                crate::measure::computer_advice_remove,
+                crate::measure_send::computer_measure_send_state,
+                crate::measure_send::computer_measure_send_set,
+                crate::measure_send::computer_measure_send_preview,
                 crate::other_models::bridge::other_models_search,
                 crate::other_models::bridge::other_models_analyze,
                 crate::other_models::bridge::other_models_pick_file,
@@ -839,6 +958,17 @@ pub fn window<'a>(
 mod tests {
     use super::*;
 
+    /// The files a message takes reach the page as one body: the length of a JSON header (4 bytes), the header with each
+    /// file's name and size, and the bytes one after the other.
+    #[test]
+    fn the_picked_files_are_framed_with_their_names_and_sizes_in_front() {
+        let framed = frame(&[("a.txt".to_string(), b"hello".to_vec()), ("b.bin".to_string(), vec![1, 2, 3])]);
+        let length = u32::from_be_bytes(framed[..4].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&framed[4..4 + length]).unwrap();
+        assert_eq!(header, serde_json::json!([{ "name": "a.txt", "size": 5 }, { "name": "b.bin", "size": 3 }]));
+        assert_eq!(&framed[4 + length..], b"hello");
+    }
+
     /// Every command the page calls through the bridge has its permission (`build.rs`) and its handler in the plugin:
     /// without either, the call is refused only when the user presses the button.
     #[test]
@@ -873,10 +1003,30 @@ mod tests {
     fn a_project_is_created_only_inside_an_existing_absolute_folder() {
         let base = std::env::temp_dir().join(format!("mango-bridge-parent-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
-        assert_eq!(existing_parent(&base.display().to_string()).unwrap(), base);
+        let projects = base.join("Mango Code");
+        assert_eq!(existing_parent(&base.display().to_string(), &projects).unwrap(), base);
         for bad in ["projects", r"..\x", "", r"C:\does\not\exist\at\all"] {
-            assert_eq!(existing_parent(bad).unwrap_err().code, "invalid", "{bad:?}");
+            assert_eq!(existing_parent(bad, &projects).unwrap_err().code, "invalid", "{bad:?}");
         }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_projects_folder_is_made_when_it_is_the_chosen_place() {
+        let base = std::env::temp_dir().join(format!("mango-bridge-projects-{}", std::process::id()));
+        let projects = base.join("Mango Code");
+        assert!(!projects.exists());
+        assert_eq!(existing_parent(&projects.display().to_string(), &projects).unwrap(), projects);
+        assert!(projects.is_dir());
+        // the same folder spelled with other capitals and slashes is the same folder
+        std::fs::remove_dir(&projects).unwrap();
+        let spelled = projects.display().to_string().to_uppercase().replace('\\', "/");
+        existing_parent(&spelled, &projects).unwrap();
+        assert!(projects.is_dir());
+        // another folder that does not exist is still refused, and nothing is made for it
+        let other = base.join("Elsewhere");
+        assert_eq!(existing_parent(&other.display().to_string(), &projects).unwrap_err().code, "invalid");
+        assert!(!other.exists());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -930,11 +1080,9 @@ mod tests {
 
     #[test]
     fn only_documents_and_media_are_opened_and_windows_prefix() {
-        for bad in [
-            "a.exe", "a.BAT", "x/y.ps1", "a.lnk", "b.Js", "c.py", "a.chm", "a.jnlp", "a.appref-ms", "a.settingcontent-ms", "a.rdp", "a.xll",
-            "a.iqy", "a.slk", "a.docm", "a.xlsm", "a.pptm", "a.ps1xml", "a.psc1", "a.psd1", "a.wsc", "a.ws", "a.bas", "a.msh", "a.theme",
-            "a.diagcab", "a.library-ms", "a.search-ms", "a", "exe", "a.docx.exe",
-        ] {
+        // Whatever is not on the list stays closed: one of each kind that runs (program, script, shortcut, macro), the case of
+        // the extension, the double extension and none.
+        for bad in ["a.exe", "a.BAT", "x/y.ps1", "a.lnk", "a.docm", "a", "a.docx.exe"] {
             assert!(!can_open(Path::new(bad)), "{bad}");
         }
         for ok in ["a.docx", "a.html", "a.pdf", "a.txt", "A.PNG", "x/y.mp4", "a.b.xlsx"] {

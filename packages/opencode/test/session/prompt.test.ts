@@ -15,7 +15,6 @@ import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
 import { Config } from "@/config/config"
-import { LSP } from "@/lsp/lsp"
 import { MCP } from "../../src/mcp"
 import { Permission } from "../../src/permission"
 import { Plugin } from "../../src/plugin"
@@ -45,7 +44,7 @@ import { SessionExecution } from "@opencode-ai/core/session/execution"
 import { Skill } from "../../src/skill"
 import { SystemPrompt } from "../../src/session/system"
 import { Shell } from "@opencode-ai/core/shell"
-import { Snapshot } from "../../src/snapshot"
+import { FileBackup } from "../../src/file-backup"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -137,26 +136,6 @@ function makeMcp(instructions: MCP.ServerInstructions[] = []) {
   )
 }
 
-const lsp = Layer.succeed(
-  LSP.Service,
-  LSP.Service.of({
-    init: () => Effect.void,
-    status: () => Effect.succeed([]),
-    hasClients: () => Effect.succeed(false),
-    touchFile: () => Effect.void,
-    diagnostics: () => Effect.succeed({}),
-    hover: () => Effect.succeed(undefined),
-    definition: () => Effect.succeed([]),
-    references: () => Effect.succeed([]),
-    implementation: () => Effect.succeed([]),
-    documentSymbol: () => Effect.succeed([]),
-    workspaceSymbol: () => Effect.succeed([]),
-    prepareCallHierarchy: () => Effect.succeed([]),
-    incomingCalls: () => Effect.succeed([]),
-    outgoingCalls: () => Effect.succeed([]),
-  }),
-)
-
 const processorCreateStarted: Array<() => void> = []
 const blockingProcessor = Layer.succeed(
   SessionProcessor.Service,
@@ -174,7 +153,7 @@ const promptRoot = LayerNode.group([
   Session.node,
   SessionProjector.node,
   MessageV2.node,
-  Snapshot.node,
+  FileBackup.node,
   LLM.node,
   Env.node,
   AgentSvc.node,
@@ -183,7 +162,6 @@ const promptRoot = LayerNode.group([
   Plugin.node,
   Config.node,
   ProviderSvc.node,
-  LSP.node,
   MCP.node,
   FSUtil.node,
   BackgroundJob.node,
@@ -212,7 +190,6 @@ const promptRoot = LayerNode.group([
 function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking" }) {
   const replacements = [
     [SessionSummary.node, summary],
-    [LSP.node, lsp],
     [MCP.node, makeMcp(input?.mcpInstructions)],
     [RuntimeFlags.node, runtimeFlags],
   ] as const
@@ -226,7 +203,6 @@ function makeHttp(input?: { mcpInstructions?: MCP.ServerInstructions[]; processo
   const root = LayerNode.group([promptRoot, testLLMServerNode])
   const replacements = [
     [SessionSummary.node, summary],
-    [LSP.node, lsp],
     [MCP.node, makeMcp(input?.mcpInstructions)],
     [RuntimeFlags.node, runtimeFlags],
   ] as const
@@ -2948,4 +2924,105 @@ noLLMServer.instance(
       }
     }),
   30_000,
+)
+
+// Taking back what the model has not read
+
+it.instance("taking back after Stop removes what the model has not read and returns it, and leaves what it read", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.hang
+    const first = yield* user(chat.id, "A")
+
+    const fiber = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* waitForBusy(chat.id)
+    const second = yield* user(chat.id, "B")
+    const third = yield* user(chat.id, "C")
+
+    const back = yield* prompt.takeBack(chat.id)
+    yield* Fiber.await(fiber)
+
+    expect(back.map((message) => message.info.id)).toEqual([second.id, third.id])
+    expect(back.map((message) => message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])))).toEqual([
+      ["B"],
+      ["C"],
+    ])
+    const left = yield* sessions.messages({ sessionID: chat.id })
+    expect(left.filter((message) => message.info.role === "user").map((message) => message.info.id)).toEqual([first.id])
+    expect(left.some((message) => message.info.role === "assistant")).toBe(true)
+  }),
+)
+
+it.instance("a message still being stored when Stop comes is taken back with the others and never answered; two Stops give it back once", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.hang
+    yield* user(chat.id, "A")
+    const fiber = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* waitForBusy(chat.id)
+
+    // the way the route sends it: the message is on its way when the answer to the client has already gone
+    // a picture makes the storing take a while, as it does in the app
+    const dot = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    const sending = yield* prompt
+      .prompt({ sessionID: chat.id, parts: [{ type: "text", text: "B" }, { type: "file", mime: "image/png", url: dot, filename: "dot.png" }] })
+      .pipe(Effect.forkChild({ startImmediately: true }))
+    const [one, two] = yield* Effect.all([prompt.takeBack(chat.id), prompt.takeBack(chat.id)], { concurrency: 2 })
+    yield* Fiber.await(fiber)
+    yield* Fiber.await(sending)
+
+    const back = [...one, ...two].map((message) => message.parts.flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : [])))
+    expect(back).toEqual([["B"]])
+    const left = yield* sessions.messages({ sessionID: chat.id })
+    expect(left.filter((message) => message.info.role === "user").flatMap((message) => message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])))).toEqual(["A"])
+    expect(yield* llm.calls).toBe(1)
+  }),
+)
+
+it.instance("taking back leaves a message the model has already read in a step", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.hang
+    const first = yield* user(chat.id, "A")
+    const second = yield* user(chat.id, "B")
+
+    const fiber = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* waitForBusy(chat.id)
+
+    expect(yield* prompt.takeBack(chat.id)).toEqual([])
+    yield* Fiber.await(fiber)
+    const left = yield* sessions.messages({ sessionID: chat.id })
+    expect(left.filter((message) => message.info.role === "user").map((message) => message.info.id)).toEqual([
+      first.id,
+      second.id,
+    ])
+  }),
+)
+
+it.instance("taking back with no turn running removes the messages that were never read", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* seed(chat.id)
+    const later = yield* user(chat.id, "later")
+    const back = yield* prompt.takeBack(chat.id)
+    expect(back.map((message) => message.info.id)).toEqual([later.id])
+    expect((yield* sessions.messages({ sessionID: chat.id })).map((message) => message.info.role)).toEqual([
+      "user",
+      "assistant",
+    ])
+  }),
 )

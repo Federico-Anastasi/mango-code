@@ -8,8 +8,7 @@ import { HttpRouter, HttpServerResponse } from "effect/unstable/http"
 // missing `Vary: Origin` lets shared caches reuse a preflight cached for one
 // origin against a different origin.
 //
-// TODO: upstream a fix that merges Vary values in headersFromRequestOptions
-// (packages/effect/src/unstable/http/HttpMiddleware.ts ~line 332).
+// Effect's `headersFromRequestOptions` (HttpMiddleware) does not merge Vary values: this middleware does.
 export const corsVaryFix = HttpRouter.middleware(
   (effect) =>
     Effect.gen(function* () {

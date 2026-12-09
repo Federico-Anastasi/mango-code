@@ -10,8 +10,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { saveScreenshot } from "./environment";
-import { alive, completions, followWindow, hiddenPid, mouseClick, startWorld, stopWorld, textOf, until, write, type World } from "./team-world";
+import { mouseClick, photo, waitUntil } from "./environment";
+import { alive, completions, followWindow, hiddenPid, startWorld, stopWorld, textOf, write, type World } from "./team-world";
 
 const START = "ZZ-START-ZZ";
 const WORK = "ZZ-WORK-ZZ";
@@ -20,24 +20,24 @@ const SWITCH = '[data-action="prompt-team"] [role="switch"]';
 
 let world: World;
 
-const photo = async (name: string) => saveScreenshot(world.env, name, (await world.p.send("Page.captureScreenshot", { format: "png" })).result.data);
 const devRequests = () => completions(world.env.engineLog).filter((r) => JSON.stringify(r.body.messages).includes(WORK)).length;
 const managerRequests = () => completions(world.cloudLog).filter((r) => JSON.stringify(r.body.messages).includes(START)).length;
+const idle = async () => Object.keys(await (await world.api(`/session/status?directory=${encodeURIComponent(world.env.project)}`)).json()).length === 0;
 const notices = () => textOf(world, '[data-timeline-row="TeamNotice"]');
 
 /** A new conversation with the Team switch on, the task sent, the manager has started the dev and an agent and the dev is speaking. */
 async function teamAtWork() {
-  await until("the button of a new conversation", () => world.p.evaluate(`!!document.querySelector('[aria-label="Nuova conversazione"]')`));
+  await waitUntil(() => world.p.evaluate(`!!document.querySelector('[aria-label="Nuova conversazione"]')`), "the button of a new conversation");
   await mouseClick(world, '[aria-label="Nuova conversazione"]');
-  await until("the composer", () => world.p.evaluate(`!!document.querySelector('[contenteditable="true"]')`));
-  await until("the Team switch", () => world.p.evaluate(`!!document.querySelector(${JSON.stringify(SWITCH)})`));
+  await waitUntil(() => world.p.evaluate(`!!document.querySelector('[contenteditable="true"]')`), "the composer");
+  await waitUntil(() => world.p.evaluate(`!!document.querySelector(${JSON.stringify(SWITCH)})`), "the Team switch");
   await mouseClick(world, SWITCH);
-  await until("the switch on", () => world.p.evaluate(`document.querySelector(${JSON.stringify(SWITCH)})?.getAttribute("aria-checked") === "true"`));
+  await waitUntil(() => world.p.evaluate(`document.querySelector(${JSON.stringify(SWITCH)})?.getAttribute("aria-checked") === "true"`), "the switch on");
   await write(world, START);
-  const dev = await until("the dev started", () => hiddenPid(world, "dev"));
-  const agent = await until("agent 1 started", () => hiddenPid(world, "agents/agent-1"));
+  const dev = await waitUntil(() => hiddenPid(world, "dev"), "the dev started");
+  const agent = await waitUntil(() => hiddenPid(world, "agents/agent-1"), "agent 1 started");
   const before = devRequests();
-  await until("the dev at work", () => devRequests() > before || before > 0);
+  await waitUntil(() => devRequests() > before || before > 0, "the dev at work");
   return { dev, agent };
 }
 
@@ -59,16 +59,19 @@ afterEach(() => stopWorld(world));
 
 test("turning the Team off ends the dev and the agent at once, and the conversation says so", async () => {
   const { dev, agent } = await teamAtWork();
-  await until("the manager's answer", async () => (await textOf(world, '[data-component="text-part"]')).includes("Both are working."));
-  await photo("10-team-working");
+  await waitUntil(async () => (await textOf(world, '[data-component="text-part"]')).includes("Both are working."), "the manager's answer");
+  // The agent ends its first turn without writing to the manager, so the Team sends the manager its automatic notice: that
+  // turn is part of the start, and it is over before the switch is turned off.
+  await waitUntil(async () => completions(world.cloudLog).some((r) => JSON.stringify(r.body.messages).includes("[AGENT 1] (automatic")) && (await idle()), "the manager's answer to the agent's notice");
+  await photo(world.p, "10-team-working");
   const before = [devRequests(), managerRequests()];
 
   await mouseClick(world, SWITCH);
 
-  await until("the dev and the agent ended", () => !alive(dev) && !alive(agent), 20_000);
-  await until("the line in the conversation", async () => (await notices()).includes("Team fermato"), 20_000);
+  await waitUntil(() => !alive(dev) && !alive(agent), "the dev and the agent ended", 20_000);
+  await waitUntil(async () => (await notices()).includes("Team fermato"), "the line in the conversation", 20_000);
   expect(await world.p.evaluate(`document.querySelector(${JSON.stringify(SWITCH)})?.getAttribute("aria-checked")`)).toBe("false");
-  await photo("11-team-switched-off");
+  await photo(world.p, "11-team-switched-off");
   await Bun.sleep(3000);
   expect(devRequests()).toBeLessThanOrEqual(before[0] + 1);
   expect(managerRequests()).toBe(before[1]);
@@ -77,39 +80,39 @@ test("turning the Team off ends the dev and the agent at once, and the conversat
 
 test("the app restarting the agent does not leave the dev working, and says it", async () => {
   const { dev, agent } = await teamAtWork();
-  await until("the manager's answer", async () => (await textOf(world, '[data-component="text-part"]')).split("Both are working.").length > 2);
+  await waitUntil(async () => (await textOf(world, '[data-component="text-part"]')).split("Both are working.").length > 2, "the manager's answer");
   const service = path.join(world.env.data, "service.json");
   const written = fs.statSync(service).mtimeMs;
 
   await world.bridge('save(1, "cloudfake", "cloudfake")');
 
-  await until("the agent restarted", () => fs.existsSync(service) && fs.statSync(service).mtimeMs > written, 120_000);
+  await waitUntil(() => fs.existsSync(service) && fs.statSync(service).mtimeMs > written, "the agent restarted", 120_000);
   await followWindow(world);
-  await until("the dev and the agent ended", () => !alive(dev) && !alive(agent), 20_000);
-  await until("the line in the conversation", async () => (await notices()).includes("Team fermato"), 60_000);
-  await photo("12-restart-ends-the-team");
+  await waitUntil(() => !alive(dev) && !alive(agent), "the dev and the agent ended", 20_000);
+  await waitUntil(async () => (await notices()).includes("Team fermato"), "the line in the conversation", 60_000);
+  await photo(world.p, "12-restart-ends-the-team");
 }, 240_000);
 
 test("removing the key while the manager answers cuts the answer, ends the dev and the agent and says it", async () => {
   const { dev, agent } = await teamAtWork();
   await write(world, LONG);
-  await until("the manager's long answer", () => managerRequests() > 0 && textOf(world, '[data-component="text-part"]').then((t) => t.includes("manager manager")));
+  await waitUntil(() => managerRequests() > 0 && textOf(world, '[data-component="text-part"]').then((t) => t.includes("manager manager")), "the manager's long answer");
   const service = path.join(world.env.data, "service.json");
   const written = fs.statSync(service).mtimeMs;
   const conversation = await world.p.evaluate("location.pathname + location.search");
   await world.p.evaluate(`window.dispatchEvent(new CustomEvent("mango-settings", { detail: { section: "links" } }))`);
-  await until("the cloud card", () => world.p.evaluate(`!!document.querySelector('[data-action="settings-cloud-open"]')`));
+  await waitUntil(() => world.p.evaluate(`!!document.querySelector('[data-action="settings-cloud-open"]')`), "the cloud card");
   await mouseClick(world, '[data-action="settings-cloud-open"]');
-  await until("the Team settings", () => world.p.evaluate(`!!document.querySelector('[data-action="settings-team-key"] button')`));
-  await photo("13-key-removal-asked");
+  await waitUntil(() => world.p.evaluate(`!!document.querySelector('[data-action="settings-team-key"] button')`), "the Team settings");
+  await photo(world.p, "13-key-removal-asked");
 
   await mouseClick(world, '[data-action="settings-team-key"] button');
 
-  await until("the dev and the agent ended", () => !alive(dev) && !alive(agent), 20_000);
-  await until("the agent restarted", () => fs.existsSync(service) && fs.statSync(service).mtimeMs > written, 120_000);
+  await waitUntil(() => !alive(dev) && !alive(agent), "the dev and the agent ended", 20_000);
+  await waitUntil(() => fs.existsSync(service) && fs.statSync(service).mtimeMs > written, "the agent restarted", 120_000);
   await followWindow(world);
-  expect((await world.bridge("info()")).key).toBe(false);
+  await waitUntil(async () => (await world.bridge("info()")).key === false, "the key gone from the Team's settings");
   await world.p.evaluate(`location.href = ${JSON.stringify(world.env.agent + conversation)}`);
-  await until("the line in the conversation", async () => (await notices()).includes("Team fermato"), 60_000);
-  await photo("14-key-removed-team-stopped");
+  await waitUntil(async () => (await notices()).includes("Team fermato"), "the line in the conversation", 60_000);
+  await photo(world.p, "14-key-removed-team-stopped");
 }, 300_000);

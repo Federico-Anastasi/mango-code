@@ -22,6 +22,16 @@ keyring = { version = "3", features = ["windows-native"] }
 # The local time of the lines of `startup.log`.
 chrono = "0.4"
 
+[features]
+# `internet::with_system_proxy`, for the tests of other crates that go through the app's outgoing connections.
+test-proxy = []
+
 [dev-dependencies]
 tempfile = "3.27.0"
 tiny_http = "0.12"
+
+# A program that cannot load one of its libraries, for the test that such a program fails at once.
+[[bin]]
+name = "fake-missing-library"
+path = "src/bin/fake-missing-library.rs"
+test = false

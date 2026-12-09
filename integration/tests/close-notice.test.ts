@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { mouseClick, start, waitUntil, type Environment } from "./environment";
 
 let env: Environment;
 let p: Page;
@@ -37,25 +37,7 @@ const pressX = () => powershell(`[W]::PostMessage([IntPtr]${hwnd}, 0x10, [IntPtr
 const seen = () => fs.existsSync(path.join(env.data, "close-notice.json"));
 const notice = () => p.evaluate(`document.body.innerText.includes("Mango Code resta acceso")`) as Promise<boolean>;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 20_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
-
 /** A click with the mouse, like a person. */
-async function mouseClick(selector: string) {
-  const at = await p.evaluate(`(() => {
-    const q = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();
-    return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 };
-  })()`);
-  if (!at) throw new Error(`not on the page: ${selector}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"])
-    await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-}
-
 beforeAll(async () => {
   env = await start([{ text: "ok" }], { window: true });
   p = await windowPage(env.cdp!, env.agent, 120_000);
@@ -76,7 +58,7 @@ test("the first X shows the notice and the window stays; its X closes it without
   // the X waits a second for the page: then it is still there
   await Bun.sleep(1500);
   expect(visible()).toBe(true);
-  await mouseClick('[data-slot="dialog-close-button"]');
+  await mouseClick(p, '[data-slot="dialog-close-button"]');
   await waitUntil(async () => !(await notice()), "the notice closed");
   await Bun.sleep(1500);
   expect(visible()).toBe(true);
@@ -86,7 +68,7 @@ test("the first X shows the notice and the window stays; its X closes it without
 test("«Ho capito» counts as read and the window goes at once, without a second X", async () => {
   pressX();
   await waitUntil(notice, "the notice again");
-  await mouseClick('[data-action="close-notice-ok"]');
+  await mouseClick(p, '[data-action="close-notice-ok"]');
   await waitUntil(() => !visible(), "the window hidden");
   expect(seen()).toBe(true);
 }, 60_000);

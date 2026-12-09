@@ -33,10 +33,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 test("the second call identical to a wrong one is not run and the model knows why", async () => {

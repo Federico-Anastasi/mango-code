@@ -30,9 +30,12 @@ type Dictionary = i18n.Flatten<RawDictionary>
 type PluralKey =
   | UiI18nPluralKey
   | "session.question.pending"
-  | "session.followupDock.summary"
   | "session.revertDock.summary"
   | "settings.computer.tailored.models"
+  | "settings.measure.place.cpu"
+  | "settings.measure.busy.models"
+  | "settings.measure.advice.threads.title"
+  | "settings.measure.advice.threads.than"
   | "settings.links.servers.count"
   | "settings.links.servers.models"
   | "settings.move.models"

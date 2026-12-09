@@ -208,14 +208,17 @@ function group(pid: number) {
 }
 
 /** Runs a command in Git Bash or, by default, in PowerShell, and when it is over stops whatever it left running.
- *  `stopped`: it was still going when `seconds` were over. */
+ *  `stopped`: it was still going when `seconds` were over. `signal`: the user stopped the turn; the command and
+ *  everything it started stop at once and the call fails. */
 export async function run(options: {
   command: string
   cwd: string
   seconds: number
   env?: Record<string, string | undefined>
   shell?: Shell
+  signal?: AbortSignal
 }) {
+  if (options.signal?.aborted) throw new Error("The user stopped the turn before this command ran.")
   const bash = options.shell === "bash"
   const shell = bash ? await gitBash(options.env ?? process.env) : "powershell.exe"
   if (!shell) throw new Error("Git for Windows is not on this computer")
@@ -275,12 +278,24 @@ export async function run(options: {
   const drained = () => Promise.race([Promise.all(printed.map((p) => p.done)), Bun.sleep(2000)])
 
   const limit = { timer: undefined as ReturnType<typeof setTimeout> | undefined }
+  const onStop = { listener: undefined as (() => void) | undefined }
   const ended = await Promise.race([
-    child.exited.then(() => true),
-    new Promise<boolean>((resolve) => (limit.timer = setTimeout(() => resolve(false), options.seconds * 1000))),
+    child.exited.then(() => true as boolean | undefined),
+    new Promise<boolean | undefined>((resolve) => (limit.timer = setTimeout(() => resolve(false), options.seconds * 1000))),
+    new Promise<boolean | undefined>((resolve) => {
+      onStop.listener = () => resolve(undefined)
+      options.signal?.addEventListener("abort", onStop.listener, { once: true })
+      // a Stop that came while the shell was looked for and started has no event left to send
+      if (options.signal?.aborted) resolve(undefined)
+    }),
   ])
   clearTimeout(limit.timer)
-  await killAll(ended)
+  if (onStop.listener) options.signal?.removeEventListener("abort", onStop.listener)
+  await killAll(ended === true)
+  if (ended === undefined) {
+    await Promise.race([child.exited, Bun.sleep(3000)])
+    throw new Error("The user stopped the turn: the command was stopped.")
+  }
   await drained()
   return { text: text(), code: ended ? (child.exitCode ?? 0) : 0, stopped: !ended }
 }

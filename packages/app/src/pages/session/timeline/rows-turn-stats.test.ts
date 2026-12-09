@@ -20,7 +20,7 @@ const assistant = (withTimings: boolean) =>
   }) as AssistantMessage
 
 const keys = (messages: AssistantMessage[], status: "idle" | "busy", isActive: boolean) =>
-  Timeline.constructMessageRows(user, () => [], messages, 0, status, isActive, true).map(TimelineRow.key)
+  Timeline.constructMessageRows(user, () => [], messages, 0, status, isActive).map(TimelineRow.key)
 
 describe("turn stats row", () => {
   test("it appears under the finished answer that has the engine timings", () => {

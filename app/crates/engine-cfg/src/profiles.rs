@@ -304,7 +304,7 @@ mod tests {
     fn a_build_profile_applies_on_every_pc_with_that_build() {
         let (_d, paths) = dist_with(&[("general/toq.json", profile_for_build("toq", &["cuda-12", "cuda-13"]))]);
         let p4090 = pc(vec![nvidia(0, "NVIDIA GeForce RTX 4090", 24_564, (8, 9), (12, 6))], 65_536);
-        let p5070 = pc(vec![nvidia(0, "NVIDIA GeForce RTX 5070", 12_227, (12, 0), (13, 4))], 32_768);
+        let p5070 = pc(vec![nvidia(0, "NVIDIA GeForce RTX 5070", 12_227, (12, 0), (13, 5))], 32_768);
         for hw in [three_gpus(), p4090, p5070] {
             let p = profile_for(&paths, "toq", &hw).unwrap().unwrap();
             assert!(!p.tailored(), "{}", p.id);

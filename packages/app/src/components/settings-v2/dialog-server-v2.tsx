@@ -15,10 +15,7 @@ export const DialogServerV2: Component<{
 }> = (props) => {
   const dialog = useDialog()
   const language = useLanguage()
-  const controller = useServerManagementController({
-    onSelect: () => dialog.close(),
-    navigateOnAdd: false,
-  })
+  const controller = useServerManagementController({ onSelect: () => dialog.close() })
   const [opened, setOpened] = createSignal(false)
 
   onMount(() => {

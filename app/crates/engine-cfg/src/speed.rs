@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Effective bandwidth taken for any PC, in GiB/s: between the two measured ones.
-const BANDWIDTH_GIB_S: f64 = 17.0;
+pub(crate) const BANDWIDTH_GIB_S: f64 = 17.0;
 
 /// A band of speed of writing on the processor. The order of the variants, from the slowest to the fastest, is the order
 /// of the comparisons (`mark_recommended`).
@@ -45,7 +45,14 @@ impl Speed {
 
 /// The band of a model that reads `bytes` of weights for each token it writes.
 pub fn cpu_speed(read_per_token: u64) -> Speed {
-    let tokens_per_second = BANDWIDTH_GIB_S * GIB / read_per_token.max(1) as f64;
+    cpu_speed_at(read_per_token, None)
+}
+
+/// The same with the memory's bandwidth measured on this computer (`measure::Bandwidth`), when there is one: the fixed one
+/// stands for a computer nobody measured. The answer is still a band.
+pub fn cpu_speed_at(read_per_token: u64, bandwidth_mib_s: Option<u64>) -> Speed {
+    let bandwidth_gib_s = bandwidth_mib_s.map_or(BANDWIDTH_GIB_S, |m| m as f64 / 1024.0);
+    let tokens_per_second = bandwidth_gib_s * GIB / read_per_token.max(1) as f64;
     match tokens_per_second {
         t if t < 1.0 => Speed::VerySlow,
         t if t < 4.0 => Speed::Slow,
@@ -80,6 +87,14 @@ mod tests {
         assert_eq!(cpu_speed(2_740_937_888), Speed::Fair, "Qwen3.5-4B");
         assert_eq!(cpu_speed(1_280_835_840), Speed::Quick, "Qwen3.5-2B");
         assert_eq!(cpu_speed(30 * GB), Speed::VerySlow, "a 70B dense model at 3 bits");
+    }
+
+    #[test]
+    fn a_measured_bandwidth_replaces_the_fixed_one() {
+        let eight_gib = (8.0 * GIB) as u64;
+        assert_eq!(cpu_speed_at(eight_gib, None), Speed::Slow);
+        assert_eq!(cpu_speed_at(eight_gib, Some(60 * 1024)), Speed::Fair, "7.5 tokens/s");
+        assert_eq!(cpu_speed_at(eight_gib, Some(6 * 1024)), Speed::VerySlow, "0.75 tokens/s");
     }
 
     #[test]

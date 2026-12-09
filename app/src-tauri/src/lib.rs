@@ -11,6 +11,7 @@ mod agent_models;
 mod other_models;
 mod bridge;
 mod close_notice;
+mod dialogs;
 mod folder;
 pub mod helper;
 mod chrome;
@@ -18,9 +19,13 @@ mod control;
 mod downloads;
 mod dictation;
 mod model_choices;
+mod notify;
+mod measure;
+mod measure_send;
 mod models_move;
 mod models_watch;
 mod preview;
+mod readings;
 mod supervisor;
 mod team;
 mod phone;
@@ -85,12 +90,12 @@ fn use_agent_port(app: &AppHandle, port: u16) {
 /// while it can) that nothing listens on, otherwise a free port. When no port can be bound `preferred` stays, and the
 /// start fails on it.
 fn choose_port(preferred: u16, previous: Option<u16>) -> u16 {
-    [Some(preferred), previous]
-        .into_iter()
-        .flatten()
-        .find(|port| !port_busy(*port))
-        .or_else(|| mango_common::random_port().ok())
-        .unwrap_or(preferred)
+    choose_port_with(preferred, previous, port_busy, || mango_common::random_port().ok())
+}
+
+/// `choose_port` with what it asks of the computer (is a port taken, a free one) given, so that a test decides it.
+fn choose_port_with(preferred: u16, previous: Option<u16>, busy: impl Fn(u16) -> bool, fresh: impl FnOnce() -> Option<u16>) -> u16 {
+    [Some(preferred), previous].into_iter().flatten().find(|port| !busy(*port)).or_else(fresh).unwrap_or(preferred)
 }
 /// How long the first start after an update waits for the preferred port to be released by the agent of the old version.
 const PREFERRED_PORT_WAIT: Duration = Duration::from_secs(6);
@@ -218,6 +223,10 @@ struct AppState {
     sites: sites::Sites,
     /// The ports of the app's own listeners, which no page of the phone reaches (`ports.rs`).
     ports: ports::Ports,
+    /// The computer's measure (`measure.rs`), born with the engine manager.
+    measure: OnceLock<engine::measure::Measurer>,
+    /// The sending of the computer's measures (`measure_send.rs`), born after the measure, whose file it reads.
+    measure_send: OnceLock<engine::measure_send::Sender>,
     /// The models being downloaded (`downloads.rs`), born at the first startup.
     downloads: OnceLock<downloads::Downloads>,
     /// The models folder is watched from the first startup on (`models_watch.rs`).
@@ -227,6 +236,9 @@ struct AppState {
     /// The default model whose engine the app is waiting for (`load_default`): a start of it that fails meanwhile, for the
     /// missing engine, does not stop it from loading when the engine arrives.
     awaited: Mutex<Option<String>>,
+    /// The model the user moved to the processor (`models_run_on_processor`) while the processor build of its engine downloads: it
+    /// starts when that arrives, unless the user started another meanwhile.
+    after_engine: Mutex<Option<String>>,
     /// The models and the default the agent knows, to tell it when they change (`agent_models.rs`).
     declared: agent_models::Declared,
     /// The section of the settings asked from the tray or the model menu, until the interface reads it (`tray.rs`).
@@ -315,6 +327,9 @@ pub(crate) fn stop_children(app: &AppHandle) {
     if let Some(s) = st.sup.get() {
         s.shutdown();
         s.stop_stragglers();
+    }
+    if let Some(m) = st.measure.get() {
+        m.shutdown();
     }
     if let Some(m) = st.engine.get() {
         m.stop();
@@ -438,11 +453,13 @@ fn startup(app: &AppHandle) -> Result<()> {
                     catalog_read_again(&changed);
                 }),
                 stopped: Box::new(move |_| default_reconsidered(&stopped)),
-                engine: Box::new(move |_| engine_arrived(&engine)),
+                engine: Box::new(move |model| engine_arrived(&engine, model)),
                 log: Box::new(move |line| startup_log(&logs, &format!("downloads: {line}"))),
             },
         )
     });
+    let told = app.clone();
+    downloads.on_change(Box::new(move || told.state::<AppState>().control.announce()));
 
     if let Err(e) = engine_cfg::choices::settle_keys(&paths) {
         startup_log(&paths, &format!("the choices not moved under the models' keys: {e:#}"));
@@ -480,10 +497,11 @@ fn startup(app: &AppHandle) -> Result<()> {
             Default::default()
         }),
         browser,
-        team: agent_cfg::team::team_inputs(&paths, team_key())
+        team: agent_cfg::team::team_inputs(&paths, team_key(&paths))
             .with_context(|| tr!("Configurazione del Team", "Team configuration"))?,
         servers: servers.clone(),
         server_keys,
+        projects_folder: bridge::projects_root(app).ok(),
     };
     let server_urls: Vec<String> = servers.list.iter().map(|s| s.url.clone()).collect();
     // The agent's address is the preferred port while it is free; the interface keeps its state in the app, not in the
@@ -535,6 +553,9 @@ fn startup(app: &AppHandle) -> Result<()> {
 
     // --- the window moves to the home of the web UI, and the other apps can find the service
     set_status(app, "ready", tr!("Pronto", "Ready"));
+    if let Some(m) = st.measure.get() {
+        m.consider_again();
+    }
     if let Some(d) = st.dictation.get() {
         d.arm();
     }
@@ -610,23 +631,27 @@ fn control_server(app: &AppHandle, paths: &Paths) -> Result<EngineManager> {
             )
         );
     }
+    // A computer made up for the tests (`MANGO_HARDWARE`, development builds only) holds the memory in use too: the plans and
+    // what other programs hold come from the same cards, and its RAM is all free.
+    let made_up = cfg!(debug_assertions) && std::env::var_os("MANGO_HARDWARE").is_some();
+    let measure: Box<engine::GpuMeter> = if made_up {
+        Box::new(|| engine_cfg::detect_bare().map(|hw| hw.gpus.iter().map(|g| (g.index, g.used_mib.unwrap_or(0), g.memory_mib)).collect()).unwrap_or_default())
+    } else {
+        Box::new(engine_cfg::gpu_memory)
+    };
     let p = paths.clone();
-    let m = EngineManager::new(
-        Box::new(move |k, port, excluded| engine_cfg::plan_excluding(&p, Some(k), port, excluded)),
-        Box::new(engine_cfg::gpu_memory),
-        &paths.logs(),
-    );
+    let m = EngineManager::new(Box::new(move |k, port, excluded| engine_cfg::plan_excluding(&p, Some(k), port, excluded)), measure, &paths.logs());
     // The style of the answers and the reasoning the user chose for each model: kept in memory and renewed when the
     // choices or the models change, so a change applies from the next answer without loading the model again.
     let defaults = engine_cfg::choices::ModelDefaults::new(paths.clone());
     m.set_request_defaults(Box::new(move |key| defaults.get(key)));
-    // A model that goes on the cards does not start where other programs hold the memory it counts on: «Retry» starts it
-    // anyway. In development builds `MANGO_ROOM_CHECK_OFF` leaves the check out: the fake models of the integration tests
-    // have a plan on this PC's real cards, which another program may be using.
-    if !(cfg!(debug_assertions) && std::env::var_os("MANGO_ROOM_CHECK_OFF").is_some()) {
-        let p = paths.clone();
-        m.set_room_check(Box::new(move |key, lent, used| engine_cfg::taken_before_start(&p, &engine_cfg::detect(&p)?, used, engine_cfg::hardware::free_ram_mib()?, key, lent)));
-    }
+    // A model does not start where other programs hold the memory it counts on: «Retry» starts it anyway.
+    let p = paths.clone();
+    m.set_room_check(Box::new(move |plan, lent, used| {
+        let hw = engine_cfg::detect(&p)?;
+        let free_ram = if made_up { hw.ram_mib } else { engine_cfg::hardware::free_ram_mib()? };
+        engine_cfg::taken_since_plan(&p, &hw, used, free_ram, plan, lent)
+    }));
     // The pictures: the image engine draws on a card the engine manager lends it, and gives it back.
     let p = paths.clone();
     let pictures = images::ImageManager::new(Box::new(move |key, port| engine_cfg::image_plan(&p, key, port)), images::lender(m.clone()), &paths.logs());
@@ -634,6 +659,11 @@ fn control_server(app: &AppHandle, paths: &Paths) -> Result<EngineManager> {
     let _ = st.images.set(images::routes::Routes::new(pictures, Box::new(move || Ok(serde_json::to_value(engine_cfg::image_models(&p, &engine_cfg::detect(&p)?)?)?))));
     engine::http::serve(m.clone(), manager_port, Some(std::sync::Arc::new(control::Routes(app.clone())))).with_context(|| tr!("Porta del motore", "Engine port"))?;
     let _ = st.engine.set(m.clone());
+    let told = app.clone();
+    m.add_change_observer(Box::new(move || told.state::<AppState>().control.announce()));
+    control::start_announcing(app);
+    let _ = st.measure.set(measure::install(app, &paths, m.clone()));
+    let _ = st.measure_send.set(measure_send::install(app, &paths, &m));
     engine_share::install(app, &paths.data, m.clone()).with_context(|| tr!("Condivisione del motore", "Engine sharing"))?;
     Ok(m)
 }
@@ -646,7 +676,12 @@ fn read_catalog(app: &AppHandle, paths: &Paths) -> Result<(Vec<engine_cfg::Model
         // The app starts anyway: the line says why an NVIDIA card runs without CUDA, or isn't used at all.
         startup_log(paths, &format!("NVML does not answer, the NVIDIA cards are read from DXGI without CUDA: {e}"));
     }
-    let (catalog, _) = engine_cfg::catalog_for(paths, &hw).with_context(|| tr!("Elenco dei modelli", "Model list"))?;
+    let (mut catalog, _) = engine_cfg::catalog_for(paths, &hw).with_context(|| tr!("Elenco dei modelli", "Model list"))?;
+    // The model the engine runs with less context than the plan asked (its memory fit) has that context: the agent and the apps that
+    // share the engine are told the one it really has.
+    if let Some(plan) = app.state::<AppState>().engine.get().and_then(|e| e.running_plan()).filter(|p| p.ctx < p.wanted_context()) {
+        catalog.iter_mut().filter(|v| v.key == plan.key && plan.ctx < v.ctx).for_each(|v| v.ctx = plan.ctx);
+    }
     for v in catalog.iter().filter(|v| v.missing.is_some()) {
         eprintln!("model {} not available: {}", v.key, v.missing.as_deref().unwrap_or(""));
     }
@@ -668,7 +703,7 @@ fn read_catalog(app: &AppHandle, paths: &Paths) -> Result<(Vec<engine_cfg::Model
     let (server_model, server_label) = server_default.unzip();
     app.state::<AppState>().control.set_known(control::Known {
         labels: catalog.iter().map(|v| (v.key.clone(), v.label.clone())).collect(),
-        default_model: default_model.clone(),
+        default_model: engine_cfg::shown_default(paths, &catalog, default_model.clone())?,
         server_model,
         server_label,
     });
@@ -703,10 +738,15 @@ fn default_reconsidered(app: &AppHandle) {
 
 /// The engine a download brings is on the disk while its files still come: a default that waited for that engine loads
 /// now, not when the whole download ends; the model in use moves where its plan now puts it (the integrated graphics,
-/// whose engine this was).
-fn engine_arrived(app: &AppHandle) {
+/// whose engine this was); the model moved to the processor (`after_engine`) whose engine `model`'s download brought starts.
+fn engine_arrived(app: &AppHandle, model: &str) {
     if let Some(engine) = app.state::<AppState>().engine.get() {
         engine.reload_if_changed();
+        let moved = app.state::<AppState>().after_engine.lock().unwrap().take_if(|k| k.as_str() == model);
+        // Started only while its failure is still what the engine shows: a model chosen meanwhile is not replaced.
+        if let Some(key) = moved.filter(|k| engine.state().failed.is_some_and(|f| f.model == *k)) {
+            engine.choose(&key);
+        }
     }
     if app.state::<AppState>().awaited.lock().unwrap().is_none() {
         return;
@@ -780,6 +820,9 @@ fn catalog_read_again(app: &AppHandle) -> Option<(Vec<engine_cfg::ModelEntry>, O
 pub(crate) fn choices_changed(app: &AppHandle) -> Option<(Vec<engine_cfg::ModelEntry>, Option<String>)> {
     let st = app.state::<AppState>();
     let (Some(paths), Some(engine)) = (st.paths.get(), st.engine.get()) else { return None };
+    // A choice is the user asking again: what the engine could not answer before is asked again.
+    engine_cfg::forget_unreadable_fits();
+    let t0 = Instant::now();
     let catalog = match read_catalog(app, paths) {
         Ok((catalog, default_model)) => {
             agent_models::tell(app, paths, &catalog, default_model.as_deref());
@@ -790,8 +833,17 @@ pub(crate) fn choices_changed(app: &AppHandle) -> Option<(Vec<engine_cfg::ModelE
             None
         }
     };
+    let read = t0.elapsed();
     st.control.catalog_changed();
     engine.reload_if_changed();
+    if let Some(measure) = st.measure.get() {
+        measure.refresh();
+    }
+    measure_send::choices_changed(app);
+    // The settings wait for this: a change that takes long says in the log which of its two parts did.
+    if t0.elapsed() > Duration::from_secs(2) {
+        startup_log(paths, &format!("a choice took {} ms to apply: the catalog read {} ms, the running model's plan the rest", t0.elapsed().as_millis(), read.as_millis()));
+    }
     catalog
 }
 
@@ -866,11 +918,11 @@ fn local_models(app: &AppHandle, paths: &Paths) -> Result<EngineUse> {
     })
 }
 
-/// The Team's key, from the Credential Manager. Without it, or if the Manager does not answer, the Team does not start
-/// (the Team page says so and shows the error), and the rest of the app does.
-fn team_key() -> Option<String> {
-    mango_common::credentials::read(agent_cfg::team::CREDENTIAL).unwrap_or_else(|e| {
-        eprintln!("Team off: the Credential Manager does not answer: {e:#}");
+/// The Team's key: its own, or the one given for the OpenRouter server. Without it, or if the Credential Manager does not
+/// answer, the Team does not start (the Team page says so and shows the error), and the rest of the app does.
+fn team_key(paths: &Paths) -> Option<String> {
+    team::key(paths).map(|found| found.map(|(key, _)| key)).unwrap_or_else(|e| {
+        startup_log(paths, &format!("Team off: its key cannot be read: {e:#}"));
         None
     })
 }
@@ -975,6 +1027,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .manage(ui_state::UiState::new())
+        .manage(notify::Toasts::from_env())
         .invoke_handler(bridge::handlers!(
             startup_status,
             language,
@@ -990,6 +1043,8 @@ pub fn run() {
                 .min_inner_size(900.0, 600.0)
                 // Ctrl+ / Ctrl- / Ctrl+0 and Ctrl+wheel: the browser's own zoom (`zoom.rs` remembers it)
                 .zoom_hotkeys_enabled(true)
+                // The first page, the title bar and the ground are in the theme the user chose, Windows' own if none.
+                .theme(app.state::<ui_state::UiState>().theme())
                 // Shown after `paint_ground` below: the system's theme is known only once the window exists, and
                 // the window must not appear in the wrong ground first.
                 .visible(false);
@@ -997,7 +1052,6 @@ pub fn run() {
                 app.state::<AppState>().ports.add(port);
             }
             let main = bridge::window(window_profile(window), app.handle()).build()?;
-            // No theme is forced on the window: the title bar and the ground follow the system's.
             paint_ground(&main, main.theme().unwrap_or(tauri::Theme::Dark));
             if !service_mode() {
                 main.show()?;
@@ -1093,7 +1147,7 @@ pub(crate) fn on_agent_page(window: &tauri::WebviewWindow) -> bool {
 }
 
 /// What shows where the page does not reach (a window being resized, a page changing): the ground of the page for the
-/// theme of the system, not white.
+/// theme of the window, not white.
 fn paint_ground(window: &tauri::WebviewWindow, theme: tauri::Theme) {
     let ground = match theme {
         tauri::Theme::Light => tauri::window::Color(241, 240, 235, 255),
@@ -1135,7 +1189,7 @@ fn allow_microphone(window: &tauri::WebviewWindow) {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_port, progress, start_on_a_free_port, wait_until_free, PORT_ATTEMPTS};
+    use super::{choose_port, choose_port_with, port_busy, progress, start_on_a_free_port, wait_until_free, PORT_ATTEMPTS};
     use std::time::{Duration, Instant};
 
     /// The bar of each stage of a start, in order: every stage is told how many stages the one before had.
@@ -1175,23 +1229,26 @@ mod tests {
 
     #[test]
     fn a_free_preferred_port_is_kept() {
-        let preferred = free();
-        assert_eq!(choose_port(preferred, None), preferred);
-        assert_eq!(choose_port(preferred, Some(free())), preferred);
+        let taken = |_: u16| false;
+        assert_eq!(choose_port_with(5000, None, taken, || panic!("no other port is needed")), 5000);
+        assert_eq!(choose_port_with(5000, Some(6000), taken, || panic!("no other port is needed")), 5000);
     }
 
     #[test]
     fn a_busy_preferred_port_gives_the_last_one_while_it_is_free_and_otherwise_another_that_is_free() {
+        let busy = |p: u16| p == 5000;
+        assert_eq!(choose_port_with(5000, Some(6000), busy, || panic!("the last port is free")), 6000);
+        assert_eq!(choose_port_with(5000, None, busy, || Some(7000)), 7000);
+        assert_eq!(choose_port_with(5000, Some(6000), |p| p == 5000 || p == 6000, || Some(7000)), 7000);
+        assert_eq!(choose_port_with(5000, None, busy, || None), 5000, "no port can be bound: the start fails on the preferred one");
+    }
+
+    #[test]
+    fn a_port_something_listens_on_is_busy() {
         let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let busy = held.local_addr().unwrap().port();
-        let previous = free();
-        assert_eq!(choose_port(busy, Some(previous)), previous);
-        let chosen = choose_port(busy, None);
-        assert_ne!(chosen, busy);
-        assert!(std::net::TcpListener::bind(("127.0.0.1", chosen)).is_ok());
-        let also_busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let other = choose_port(busy, Some(also_busy.local_addr().unwrap().port()));
-        assert!(other != busy && other != also_busy.local_addr().unwrap().port());
+        let port = held.local_addr().unwrap().port();
+        assert!(port_busy(port));
+        assert_ne!(choose_port(port, None), port);
     }
 
     #[test]

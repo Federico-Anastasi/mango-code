@@ -313,6 +313,15 @@ fn file_part_at(base: &str, repo: &Repo, file: &HfFile, range: Range<usize>, dea
     })
 }
 
+/// The first `count` bytes of the file at `url` (fewer if it ends first), asked with a range: a server that ignores it
+/// replies 200 with the whole file, of which only the first bytes are read. Past `deadline` it stops.
+pub(super) fn file_start(url: &str, count: usize, deadline: Instant) -> Result<Vec<u8>> {
+    let response = get(url, Some(&format!("bytes=0-{}", count.saturating_sub(1))), Some(deadline))?;
+    let mut start = Vec::new();
+    response.into_body().into_reader().take(count as u64).read_to_end(&mut start).with_context(|| tr!("lettura di {url}", "reading {url}"))?;
+    Ok(start)
+}
+
 /// Checks that Hugging Face recognizes the token.
 pub fn verify_token(token: &str) -> Result<()> {
     verify_token_at(&hugging_face_url(), token)

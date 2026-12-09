@@ -86,6 +86,20 @@ function json(input: unknown) {
   return undefined
 }
 
+/**
+ * What an engine says of a request that did not fit, in tokens: the request and the context (llama.cpp gives them as
+ * `n_prompt_tokens` and `n_ctx` in the body, and in its sentence). Nothing when the body does not carry both.
+ */
+export function overflowSizes(responseBody: string | undefined) {
+  const body = json(responseBody)
+  const error = body?.error ?? body
+  const count = (value: unknown) => (typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined)
+  const said = typeof error?.message === "string" ? /\((\d+) tokens\) exceeds the available context size \((\d+) tokens\)/.exec(error.message) : null
+  const tokens = count(error?.n_prompt_tokens) ?? count(said && Number(said[1]))
+  const context = count(error?.n_ctx) ?? count(said && Number(said[2]))
+  return tokens && context ? { tokens, context } : undefined
+}
+
 export type ParsedStreamError =
   | {
       type: "context_overflow"

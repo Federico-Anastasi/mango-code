@@ -40,7 +40,8 @@ impl Fixture {
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut c = Command::new(TUNE);
-        c.args(args).env("MANGO_DATA", &self.root).creation_flags(mango_common::CREATE_NO_WINDOW);
+        // The fake engine says a token every 30 ms by default: the tune reads speeds from what it reports, not from the clock.
+        c.args(args).env("MANGO_DATA", &self.root).env("FAKE_ENGINE_CHUNK_MS", "1").creation_flags(mango_common::CREATE_NO_WINDOW);
         for (k, v) in env {
             c.env(k, v);
         }

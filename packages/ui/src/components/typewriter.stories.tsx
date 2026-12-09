@@ -17,9 +17,6 @@ Use for short status lines; avoid long paragraphs.
 ### Behavior
 - Types one character at a time with randomized delays.
 
-### Accessibility
-- TODO: confirm if cursor should be aria-hidden in all contexts.
-
 ### Theming/tokens
 - Uses \`blinking-cursor\` class for cursor styling.
 

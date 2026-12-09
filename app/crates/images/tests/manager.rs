@@ -139,11 +139,17 @@ fn the_engine_stays_on_for_a_conversation_and_stops_for_a_single_picture() {
 fn an_unload_during_a_picture_and_an_engine_that_closed_leave_nothing_on() {
     let f = fixture("", 100);
     let m = f.m.clone();
+    let (drawing, drawn) = std::sync::mpsc::channel::<()>();
     let unloader = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        drawn.recv_timeout(Duration::from_secs(10)).expect("the picture never began to be drawn");
         m.unload();
     });
-    let p = f.m.generate(&staying_on("img"), &never(), &mut |_| {}).unwrap();
+    let p = f.m.generate(&staying_on("img"), &never(), &mut |p| {
+        if p.stage == Stage::Drawing {
+            let _ = drawing.send(());
+        }
+    })
+    .unwrap();
     unloader.join().unwrap();
     assert!(f.m.loaded().is_none() && engine_is_gone(port_of(&p)));
 
@@ -174,19 +180,20 @@ fn a_picture_without_a_seed_gets_one_that_is_told() {
 fn a_picture_can_be_stopped_while_it_is_drawn() {
     let f = fixture("", 400);
     let stop = Arc::new(AtomicBool::new(false));
-    let signal = stop.clone();
-    let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(900));
-        signal.store(true, Ordering::SeqCst);
-    });
-    let start = Instant::now();
     let mut steps = Vec::new();
 
-    let e = f.m.generate(&staying_on("img"), &stop, &mut |p| steps.push(p.step)).unwrap_err();
+    // Stopped at the second step; the six steps take 2.4 s, and a picture that was not stopped would end as a picture.
+    let e = f
+        .m
+        .generate(&staying_on("img"), &stop, &mut |p| {
+            steps.push(p.step);
+            if p.step >= 2 {
+                stop.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap_err();
 
-    stopper.join().unwrap();
     assert!(e.is::<Cancelled>(), "{e:#}");
-    assert!(start.elapsed() < Duration::from_millis(2000), "the six steps take 2.4 s: {:?}", start.elapsed());
     assert!(steps.iter().all(|s| *s < 6));
     assert_eq!(*f.cards.lock().unwrap(), ["taken [1]", "given back"]);
     assert!(f.m.loaded().is_none());
@@ -204,6 +211,18 @@ fn an_engine_that_closes_while_drawing_is_told_with_its_last_lines() {
     let e = error_of(&f);
     assert!(e.contains(&tr!("Il motore delle immagini si è chiuso.", "The image engine closed.")), "{e}");
     assert!(e.contains("code 3") && e.contains("CUDA error: out of memory"), "{e}");
+    assert_eq!(*f.cards.lock().unwrap(), ["taken [1]", "given back"]);
+}
+
+/// An engine whose package lacks a library ends with the code Windows gives for it: the user is told a file is missing.
+#[test]
+fn an_engine_with_a_missing_library_says_a_file_is_missing() {
+    let start = Instant::now();
+    let f = fixture("no-library", 20);
+    let e = error_of(&f);
+    assert!(e.contains(&tr!("Al motore delle immagini manca un file", "The image engine is missing a file")), "{e}");
+    assert!(e.contains(&tr!("dettaglio tecnico", "technical detail")) && e.contains("c0000135"), "{e}");
+    assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(*f.cards.lock().unwrap(), ["taken [1]", "given back"]);
 }
 
@@ -273,6 +292,8 @@ fn pictures_are_made_in_the_order_they_were_asked() {
     let order: Arc<Mutex<Vec<u32>>> = Arc::default();
     let (m, begun) = (f.m.clone(), order.clone());
     let later = std::thread::spawn(move || m.generate_in(second, &request(Some(2)), &never(), &mut |_| begun.lock().unwrap().push(2)).unwrap());
+    // The second has its place behind the first, which has not come yet: it must not begin. A begin that does not happen leaves
+    // no trace, so this is the time it is given.
     std::thread::sleep(Duration::from_millis(150));
     assert!(order.lock().unwrap().is_empty(), "the second waits for the first, which has not come yet");
     f.m.generate_in(first, &request(Some(1)), &never(), &mut |_| order.lock().unwrap().push(1)).unwrap();
@@ -295,12 +316,13 @@ fn a_place_that_is_given_up_lets_the_next_picture_through() {
 #[test]
 fn a_waiting_picture_that_is_stopped_leaves_no_engine_on_and_no_cards_taken() {
     let f = fixture("", 40);
+    let (first_place, second_place) = (f.m.place(), f.m.place());
     let (m, stop) = (f.m.clone(), Arc::new(AtomicBool::new(false)));
-    let first = std::thread::spawn(move || m.generate(&request(Some(1)), &never(), &mut |_| {}).unwrap());
-    // the second waits behind the first, and is stopped while it waits
-    std::thread::sleep(Duration::from_millis(60));
+    let first = std::thread::spawn(move || m.generate_in(first_place, &request(Some(1)), &never(), &mut |_| {}).unwrap());
     let (m, stopped) = (f.m.clone(), stop.clone());
-    let second = std::thread::spawn(move || m.generate(&request(Some(2)), &stopped, &mut |_| {}));
+    let second = std::thread::spawn(move || m.generate_in(second_place, &request(Some(2)), &stopped, &mut |_| {}));
+    // The second waits behind the first, which draws for 240 ms, and is stopped while it waits. Nothing shows that it has
+    // reached the line; stopped before that it ends the same way.
     std::thread::sleep(Duration::from_millis(60));
     stop.store(true, Ordering::SeqCst);
     let port = port_of(&first.join().unwrap());

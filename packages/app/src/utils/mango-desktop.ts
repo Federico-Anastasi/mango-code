@@ -22,13 +22,20 @@ export type MangoModelChoices = {
 
 /** Bridge to the Mango Code desktop app: the app (Tauri) defines it in every page, a normal browser does not. */
 export type MangoDesktop = {
-  pickDirectories(opts?: { title?: string; multiple?: boolean }): Promise<string[] | null>
+  pickDirectories(opts?: { title?: string; multiple?: boolean; directory?: string }): Promise<string[] | null>
   /** Where "New project" creates projects when no other folder is chosen. */
   projectsFolder(): Promise<string>
   /** Creates `<parent>\<name>` (without `parent`, in the default folder) and returns its path. */
   createProject(name: string, parent?: string): Promise<string>
+  /**
+   * Files for a message, chosen in the Windows picker: one body (the length of a JSON header in 4 bytes, the header
+   * `[{ name, size }]`, the files' bytes one after the other), or null if the user cancels. `extensions` are listed before all files.
+   */
+  pickFiles(opts: { title: string; extensions: string[] }): Promise<ArrayBuffer | null>
   readClipboardImage(): Promise<ArrayBuffer | null>
   openExternal(url: string): Promise<void>
+  /** A notification of Windows with the app's name and icon; `onClick` runs when it is clicked, once the window is in front. */
+  notify?(title: string, body: string, onClick?: () => void): Promise<void>
   /** The last section of the settings the tray asked and not read yet; reading it empties it. */
   pendingSettings(): Promise<{ section: string } | null>
   /**
@@ -84,6 +91,8 @@ export type MangoDesktop = {
     setImageDefault(key: string | null): Promise<void>
     /** Where the model runs and how. If it is the one in use and its place or context changed, it loads again after the answer in progress. */
     setChoices(key: string, choices: MangoModelChoices): Promise<void>
+    /** «Use the processor» after a start refused for the cards: «Where it runs» becomes the processor, its engine comes if missing, it starts. */
+    runOnProcessor(key: string): Promise<void>
     /**
      * Takes the model off the computer; if it is the one in use it is stopped first. A model the user added also leaves
      * the list, and the files the user chose stay where they are.
@@ -156,6 +165,26 @@ export type MangoDesktop = {
      * brings only the engine. It answers the sentence to show.
      */
     updateEngine(): Promise<string>
+    /**
+     * «Measure this computer». The answers are read by `utils/mango-measure.ts`. `measureModels`: what can be measured;
+     * `measurePlan`: the tries, with their estimate, before anything starts; `measure` starts and answers at once, rejecting
+     * with the sentence that says why it did not start; `measureState`, and `mango-measure` on the window at every change of it;
+     * `adviceApply` takes a piece of advice as a choice, `adviceRemove` puts it back.
+     */
+    measureModels(): Promise<unknown>
+    measurePlan(models: string[]): Promise<unknown>
+    measure(models: string[]): Promise<void>
+    measureCancel(): Promise<void>
+    measureState(): Promise<unknown>
+    adviceApply(id: string): Promise<void>
+    adviceRemove(id: string): Promise<void>
+    /**
+     * «Send the measures anonymously»: `measureSendState` and `mango-measure-send` on the window at every change of it;
+     * `measureSendSet` answers the new state; `measureSendPreview` the exact lines that would go now.
+     */
+    measureSendState(): Promise<unknown>
+    measureSendSet(on: boolean): Promise<unknown>
+    measureSendPreview(): Promise<unknown>
   }
   /** «Lend the engine to my PCs»: the other PCs of the user use this one's models with a code. */
   engineShare?: MangoEngineShare
@@ -385,8 +414,10 @@ export type MangoChrome = {
 }
 
 export type MangoTeamInfo = {
-  /** Whether the key is in the Credential Manager; the key never goes through the page. */
+  /** Whether the Team has a key; it never goes through the page. */
   key: boolean
+  /** The key is the one given for the OpenRouter server (Settings › Connections), not one saved on the Team page. */
+  serverKey: boolean
   agents: number
   max: number
   manager: string
@@ -427,6 +458,7 @@ export function mangoPlatform(
 ): Pick<
   Platform,
   | "pickNativeDirectories"
+  | "pickNativeFiles"
   | "projectsFolder"
   | "createProjectFolder"
   | "readClipboardImage"
@@ -440,6 +472,16 @@ export function mangoPlatform(
       const picked = await bridge.pickDirectories(opts)
       if (!picked) return null
       return opts?.multiple ? picked : (picked[0] ?? null)
+    },
+    async pickNativeFiles(opts) {
+      const body = await bridge.pickFiles(opts)
+      if (!body) return null
+      const headerEnd = 4 + new DataView(body).getUint32(0)
+      const header: { name: string; size: number }[] = JSON.parse(new TextDecoder().decode(body.slice(4, headerEnd)))
+      return header.map((file, index) => {
+        const start = headerEnd + header.slice(0, index).reduce((sum, before) => sum + before.size, 0)
+        return new File([body.slice(start, start + file.size)], file.name)
+      })
     },
     projectsFolder: () => bridge.projectsFolder(),
     createProjectFolder: (name, parent) => bridge.createProject(name, parent),

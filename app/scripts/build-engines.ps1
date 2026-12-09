@@ -1,16 +1,17 @@
-# Builds one of our two llama.cpp forks from source, for whoever works on the forks (the app downloads the built ones
+# Builds one of our llama.cpp forks from source, for whoever works on the forks (the app downloads the built ones
 # from the fork's release, as launcher\mango-engines.json says; this is for trying a change, or a new engine).
 #
 #   .\build-engines.ps1 prism    # PrismML's fork (3.6, 3.8, Bonsai 2, LFM): 15-30 minutes
+#   .\build-engines.ps1 prism2   # the same fork on a newer llama.cpp (Qwen4, Inkling 2 Mini): 30-60 minutes
 #   .\build-engines.ps1 toq      # ik_llama.cpp with trellis weights (TOQ): 30-90 minutes
 #   .\build-engines.ps1 prism -Llama D:\src\llama.cpp
 #
 # The fork's source is cloned at the tag whose release mango-engines.json downloads, and built with the fork's own
 # mango-ci\build.ps1 (the one its GitHub Actions run) for the CUDA architectures of the GPUs in this PC, into
-# <llama>\prism or <llama>\toq. <llama> is the "llama" folder of launcher\mango-paths.json, or "llama-cpp" next to the
+# <llama>\<engine>. <llama> is the "llama" folder of launcher\mango-paths.json, or "llama-cpp" next to the
 # repo. Needs git, CMake, Ninja, CUDA's nvcc 12.x and, for toq, clang-cl and the MSVC environment.
 param(
-    [Parameter(Mandatory)][ValidateSet("prism", "toq")][string]$Engine,
+    [Parameter(Mandatory)][ValidateSet("prism", "prism2", "toq")][string]$Engine,
     [string]$Llama
 )
 $ErrorActionPreference = "Stop"
@@ -21,6 +22,8 @@ if (-not $Llama) { $Llama = Join-Path (Split-Path $repo -Parent) "llama-cpp" }
 $version = (Get-Content "$repo\launcher\mango-engines.json" -Raw | ConvertFrom-Json).$Engine.version
 $tag = "$Engine-$version"
 $out = "$Llama\$Engine"
+# prism2 is a line of the mango-prism repository, with tags of its own.
+$fork = if ($Engine -eq "prism2") { "prism" } else { $Engine }
 
 foreach ($c in @("cmake", "nvcc", "git", "ninja")) {
     if (-not (Get-Command $c -ErrorAction SilentlyContinue)) { throw "$c is missing: the $Engine engine cannot be built without it" }
@@ -42,17 +45,17 @@ $archs = @($archs | Sort-Object -Unique)
 $src = Join-Path (Split-Path $repo -Parent) "temp\mango-$Engine"
 if (-not (Test-Path "$src\.git")) {
     New-Item -ItemType Directory -Force -Path (Split-Path $src) | Out-Null
-    git clone -q -c core.autocrlf=false -c advice.detachedHead=false --depth 1 --branch $tag "https://github.com/Federico-Anastasi/mango-$Engine.git" $src
-    if ($LASTEXITCODE) { throw "clone of mango-$Engine failed" }
+    git clone -q -c core.autocrlf=false -c advice.detachedHead=false --depth 1 --branch $tag "https://github.com/Federico-Anastasi/mango-$fork.git" $src
+    if ($LASTEXITCODE) { throw "clone of mango-$fork failed" }
 } else {
     git -C $src fetch -q --depth 1 origin "refs/tags/${tag}:refs/tags/${tag}"
-    if ($LASTEXITCODE) { throw "fetch of mango-$Engine $tag failed" }
+    if ($LASTEXITCODE) { throw "fetch of mango-$fork $tag failed" }
     git -C $src checkout -q -f $tag
     git -C $src clean -q -fd -e build
 }
 
-# The two forks take the architectures differently: prism as plain numbers (and the TU116 switch), toq as "<arch>-real".
-if ($Engine -eq "prism") {
+# The forks take the architectures differently: prism as plain numbers (and the TU116 switch), toq as "<arch>-real".
+if ($fork -eq "prism") {
     & "$src\mango-ci\build.ps1" -Variant cuda-12 -Out $out -Archs ($archs -join ";") -Tu116:$tu116 -Jobs 8 | Out-Null
 } else {
     & "$src\mango-ci\build.ps1" -Variant cuda-12 -Out $out -Archs (($archs | ForEach-Object { "$_-real" }) -join ";") -Jobs 8 | Out-Null

@@ -14,9 +14,16 @@ pub mod chat_template;
 pub mod other_models;
 pub mod choices;
 mod catalog;
+mod fit;
+mod fit_check;
 mod general;
 mod gguf;
 pub mod hardware;
+pub mod inspect;
+pub mod json_file;
+pub mod measure;
+pub mod measure_send;
+pub mod measure_send_file;
 mod image;
 pub mod memory;
 mod profiles;
@@ -29,17 +36,20 @@ mod speed;
 mod split;
 mod view;
 
-pub use catalog::{catalog, catalog_for, default_to_save, download_of, model_to_load, startup_model, DownloadPlan, EngineNow, Load, Origin, ModelEntry, Situation};
+pub use catalog::{catalog, catalog_for, default_to_save, download_of, model_to_load, shown_default, startup_model, DownloadPlan, EngineNow, Load, Origin, ModelEntry, Situation};
+pub use fit::FitContext;
+pub use fit_check::{answered as fit_answered, cards_of, forget_unreadable as forget_unreadable_fits, record as record_fit_check, FitCheck, FitWanted, Table as FitTable};
 pub use general::Placement;
 pub use image::{image_models, image_plan, image_plan_for, image_views, Draws, ImageCatalog, ImageEntry, ImagePlan, ImageView, ImageViews};
-pub use view::{after_failure, taken_before_start, CardsTaken, computer_view, engine_label, engine_updates, models_view, recommended, AfterFailure, ComputerView, EngineUpdate, Limits, ModelView, Recommendation, Verdict, Where};
-pub use speed::{cpu_speed, Speed};
+pub use view::{after_failure, less_context_sentence, on_the_processor, taken_before_start, taken_since_plan, CardsTaken, computer_view, computer_view_with, models_view_with, engine_label, engine_updates, models_view, recommended, AfterFailure, ComputerView, EngineUpdate, Limits, ModelView, Recommendation, Verdict, Where};
+pub use speed::{cpu_speed, cpu_speed_at, Speed};
 pub use hardware::{gpu_memory, detect, detect_bare, choose_build, Cpu, Hardware, Vendor, Gpu};
 pub use profiles::{profile_for, ProfileHardware, Measurements, Profile};
 
 use anyhow::{bail, Result};
-use catalog::{load_models, model_cfg, require, setup_for, ModelsFile, Setup};
-use mango_common::download::installed_engine;
+use serde::{Deserialize, Serialize};
+use catalog::{load_models, model_cfg, require, setup_for, ModelsFile, Setup, GENERAL_ENGINE};
+use mango_common::download::{has_disk_memory, installed_engine, no_mmap_args};
 use mango_common::{tr, Build, PostCall, Paths, ProcSpec};
 use std::path::{Path, PathBuf};
 
@@ -61,13 +71,17 @@ pub struct EnginePlan {
     pub gpus_used: Vec<Gpu>,
     /// Path of the loaded GGUF (to recognize an engine already running the same model).
     pub gguf: PathBuf,
-    /// The slot files the manager keeps for an official llama.cpp engine; `None` for the profiles' engines, which keep
-    /// their own on-disk memory.
+    /// The slot files the manager keeps for an engine without its own on-disk memory (official llama.cpp, also under a
+    /// profile); `None` for the engines that have it (`disk_memory`).
     pub slots: Option<SlotCache>,
     /// For a model on the integrated graphics that borrows the PC's memory: the same model on the processor, started once
     /// in its place when that start does not hold (`Hardware::borrows_ram`). `None` for any other plan, and when the model
     /// does not fit on the processor.
     pub fallback: Option<Box<EnginePlan>>,
+    /// For a model whole on dedicated cards with official llama.cpp: the engine's own memory fit, run at every start to know
+    /// how much of the context fits the cards now (`FitContext`). `None` for the other plans: a profile counts the memory by
+    /// its own measures, and the processor and the integrated graphics have no card to look at.
+    pub fit: Option<FitContext>,
 }
 
 /// Where and for whom the manager keeps the official engine's slot files (`memory.rs`).
@@ -82,6 +96,23 @@ pub struct SlotCache {
     /// What a saved state depends on besides the text it was made from: the model file, the engine and the arguments that
     /// shape the cache. A state saved under another signature is of no use.
     pub signature: String,
+    /// How many conversations the engine takes at once (`-np`): each one has a slot of its own.
+    pub parallel: u32,
+    /// The tokens of context the slots share (`-c`, with `--kv-unified`): what the contexts of the conversations in the
+    /// slots must add up to at most.
+    pub pool: u32,
+    /// How the same engine is started when several conversations must work at once: the plan starts with one slot, which is
+    /// the fastest for a conversation alone, and `EnginePlan::with_more_slots` gives this one. `None` when the engine cannot take
+    /// more (the memory leaves room for one slot only).
+    pub growth: Option<Growth>,
+}
+
+/// The engine of a plan started with several slots (`SlotCache::growth`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Growth {
+    pub parallel: u32,
+    /// All the arguments of the start, `-np` and the flags the slots need among them.
+    pub args: Vec<String>,
 }
 
 /// The arguments (each with its value) that change what a saved state holds: the type of the cache and how attention and
@@ -119,6 +150,38 @@ fn slot_signature(exe: &Path, gguf: &Path, args: &[String]) -> String {
 }
 
 impl EnginePlan {
+    /// The plan of a start that is not a conversation (the computer's measure, `mango-bench`): it restores and saves no
+    /// conversation, and it writes nothing in the on-disk memory of the user's conversations.
+    pub fn not_a_conversation(&mut self) {
+        const MEMORY_ARGS: [&str; 4] = ["--cache-disk", "--cache-disk-mib", "--cache-disk-hours", "--slot-save-path"];
+        self.spec.startup_post = None;
+        self.spec.shutdown_post = None;
+        self.slots = None;
+        let mut kept = Vec::new();
+        let mut rest = std::mem::take(&mut self.spec.args).into_iter();
+        while let Some(a) = rest.next() {
+            if MEMORY_ARGS.contains(&a.as_str()) {
+                rest.next();
+            } else {
+                kept.push(a);
+            }
+        }
+        self.spec.args = kept;
+    }
+
+    /// The same engine started with several slots (`SlotCache::growth`): the files its conversations are saved in are the same, so
+    /// the conversations of one start go on in the other. `None` for a plan that has no more slots to give, and for one that is
+    /// that already; the plan that stands in for it on the processor (`fallback`) is changed the same way if it can.
+    pub fn with_more_slots(&self) -> Option<EnginePlan> {
+        let cache = self.slots.as_ref()?;
+        let growth = cache.growth.as_ref()?;
+        let mut plan = self.clone();
+        plan.spec.args = growth.args.clone();
+        plan.slots = Some(SlotCache { parallel: growth.parallel, growth: None, ..cache.clone() });
+        plan.fallback = self.fallback.as_ref().map(|f| Box::new(f.with_more_slots().unwrap_or_else(|| (**f).clone())));
+        Some(plan)
+    }
+
     /// Where it runs: all on the GPUs it uses, or all on the CPU if it uses none.
     pub fn placement(&self) -> Placement {
         if self.gpus_used.is_empty() {
@@ -137,6 +200,19 @@ const READY_TIMEOUT_S: u64 = 300;
 const MEMORY_SAVE_S: u64 = 60;
 
 pub(crate) use mango_common::user_error as user;
+
+/// The model is not on this computer: it is not in the list, or files of it are not on the disk. Its text is the sentence
+/// for the user, with the technical detail.
+#[derive(Debug)]
+pub struct NotHere(pub String);
+
+impl std::fmt::Display for NotHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotHere {}
 
 /// Value that follows one of the options `names` in the engine arguments.
 fn arg_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
@@ -167,6 +243,29 @@ pub fn plan_for(paths: &Paths, model_key: Option<&str>, port: u16, hw: &Hardware
     build_plan(paths, &file, model_key, port, hw, excluded, gguf::read_shape)
 }
 
+/// Where a model is started for a measure instead of where the user's choices put it: the cards by id (`Hardware::card_id`),
+/// none for the processor, and its threads (`None` = one for each physical core). The choices are not changed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Place {
+    pub cards: Vec<String>,
+    pub threads: Option<u32>,
+}
+
+/// Like `plan_for`, with the model at `place` instead of where the choices put it. A model that does not run there says why.
+pub fn plan_at(paths: &Paths, key: &str, port: u16, hw: &Hardware, place: &Place) -> Result<EnginePlan> {
+    let file = load_models(paths)?;
+    build_plan_with(paths, &file, Some(key), port, hw, &[], gguf::read_shape, Some(place))
+}
+
+/// The choices of `key` as the plan reads them: the user's, or `place` over them.
+fn scope_of(paths: &Paths, key: &str, hw: &Hardware, place: Option<&Place>) -> Result<choices::Scope> {
+    let scope = choices::read(paths)?.scope(key);
+    Ok(match place {
+        Some(place) => scope.at(place, hw),
+        None => scope,
+    })
+}
+
 /// How the start is composed: the engine, the context, the GPUs, the environment, the setup's own arguments, and
 /// whether the engine can save the conversation before stopping.
 struct Parts {
@@ -178,6 +277,10 @@ struct Parts {
     /// Arguments after mmproj and template (`-ub`, `-ts`: the order is the measured one).
     args_after: Vec<String>,
     disk_memory: bool,
+    /// The most conversations the engine can take at once (`SlotCache::growth`).
+    parallel: u32,
+    /// Every weight goes to dedicated cards: the engine reads the model instead of mapping it (`no_mmap_args`).
+    on_cards: bool,
 }
 
 /// The body of `plan` with hardware and GGUF reading passed in from outside, to test it without a GPU.
@@ -190,16 +293,31 @@ fn build_plan(
     excluded: &[u32],
     read_shape: impl FnOnce(&Path, &str, &str) -> Result<split::ModelShape>,
 ) -> Result<EnginePlan> {
+    build_plan_with(paths, file, model_key, port, hw, excluded, read_shape, None)
+}
+
+/// `build_plan`, with the model at `place` if one is given.
+#[allow(clippy::too_many_arguments)]
+fn build_plan_with(
+    paths: &Paths,
+    file: &ModelsFile,
+    model_key: Option<&str>,
+    port: u16,
+    hw: &Hardware,
+    excluded: &[u32],
+    read_shape: impl FnOnce(&Path, &str, &str) -> Result<split::ModelShape>,
+    place: Option<&Place>,
+) -> Result<EnginePlan> {
     let processor = Hardware { integrated: false, ..hw.clone() };
     let key = model_key.unwrap_or(&file.default);
-    if setup_for(paths, key, &model_cfg(file, key)?, hw, &choices::read(paths)?.scope(key).choices).is_ok_and(|s| s.for_integrated(paths, hw)) {
-        return plan_on(paths, file, model_key, port, &processor, excluded, read_shape, None);
+    if setup_for(paths, key, &model_cfg(file, key)?, hw, &scope_of(paths, key, hw, place)?.choices).is_ok_and(|s| s.for_integrated(paths, hw)) {
+        return plan_on(paths, file, model_key, port, &processor, excluded, read_shape, None, place);
     }
-    let mut plan = plan_on(paths, file, model_key, port, hw, excluded, read_shape, None)?;
+    let mut plan = plan_on(paths, file, model_key, port, hw, excluded, read_shape, None, place)?;
     if plan.gpus_used.iter().any(|g| hw.borrows_ram(g)) {
         // Without the integrated graphics no card counts, and no profile is measured for such a PC: no GGUF is read.
         let build = Some(choose_build(hw));
-        plan.fallback = plan_on(paths, file, model_key, port, &processor, excluded, |_, _, _| bail!("no profile without cards"), build)
+        plan.fallback = plan_on(paths, file, model_key, port, &processor, excluded, |_, _, _| bail!("no profile without cards"), build, place)
             .map_err(|e| mango_common::startup_log(paths, &format!("no plan on the processor for {key} if the integrated graphics fails: {e:#}")))
             .ok()
             .map(Box::new);
@@ -220,6 +338,7 @@ fn plan_on(
     excluded: &[u32],
     read_shape: impl FnOnce(&Path, &str, &str) -> Result<split::ModelShape>,
     stands_in_for: Option<Build>,
+    place: Option<&Place>,
 ) -> Result<EnginePlan> {
     let key = model_key.unwrap_or(&file.default);
     let cfg = model_cfg(file, key)?;
@@ -229,7 +348,7 @@ fn plan_on(
     if cfg.image.is_some() {
         bail!("{}", tr!("Il modello «{key}» fa immagini: non si avvia come un modello che scrive.", "The model «{key}» makes images: it doesn't start as a model that writes."));
     }
-    let scope = choices::read(paths)?.scope(key);
+    let scope = scope_of(paths, key, hw, place)?;
 
     let mut setup = setup_for(paths, key, &cfg, hw, &scope.choices)?;
     let gguf_rel = cfg.gguf_for(setup.engine()).ok_or_else(|| {
@@ -243,11 +362,16 @@ fn plan_on(
         "Scaricalo da Impostazioni › Modelli.",
         "Download it from Settings › Models."
     );
-    require(&gguf, &tr!("Il modello «{}» non è sul disco.", "The model «{}» is not on disk.", cfg.label), &remedy)?;
+    let not_on_disk = tr!("Il modello «{}» non è sul disco.", "The model «{}» is not on disk.", cfg.label);
+    let of_the_model = |p: &Path, what: &str| require(p, what, &remedy).map_err(|e| anyhow::Error::new(NotHere(e.to_string())));
+    of_the_model(&gguf, &not_on_disk)?;
+    for piece in cfg.files_needed(setup.engine()).into_iter().filter(|rel| *rel != gguf_rel && cfg.mmproj.as_deref() != Some(*rel)) {
+        of_the_model(&paths.models.join(piece), &not_on_disk)?;
+    }
     let mmproj = match &cfg.mmproj {
         Some(rel) => {
             let p = paths.models.join(rel);
-            require(&p, &tr!("Manca la parte del modello che legge le immagini.", "The part of the model that reads images is missing."), &remedy)?;
+            of_the_model(&p, &tr!("Manca la parte del modello che legge le immagini.", "The part of the model that reads images is missing."))?;
             Some(p)
         }
         None => None,
@@ -270,19 +394,20 @@ fn plan_on(
     let parts = match &setup {
         Setup::Profile(p) => {
             let left: Vec<u32> = excluded.iter().chain(&unused).copied().collect();
-            profile_parts(p, &gguf, cfg.encoder_bytes(), hw, &left, scope.choices.context, read_shape)?
+            let parts = profile_parts(p, &gguf, cfg.encoder_bytes(), hw, &left, scope.choices.context, read_shape)?;
+            Parts { disk_memory: has_disk_memory(paths, &p.engine), ..parts }
         }
         Setup::General { .. } => {
             let g = general::plan(file, &cfg, hw, excluded, &scope)?;
-            Parts { ctx: g.ctx, gpus_used: g.gpus, env: g.env, args: g.args, args_after: vec![], disk_memory: false }
+            Parts { ctx: g.ctx, gpus_used: g.gpus, env: g.env, args: g.args, args_after: vec![], disk_memory: false, parallel: g.parallel, on_cards: g.on_cards }
         }
     };
-    let Parts { ctx, gpus_used, env, args: setup_args, args_after, disk_memory } = parts;
+    let Parts { ctx, gpus_used, env, args: setup_args, args_after, disk_memory, parallel, on_cards } = parts;
     check_left(&cfg.label, &gpus_used, excluded, &unused)?;
     if matches!(setup, Setup::General { .. }) && gpus_used.is_empty() {
-        match stands_in_for {
-            Some(build) => setup = Setup::General { build },
-            None => setup.on_processor(),
+        match (stands_in_for, &mut setup) {
+            (Some(build), Setup::General { build: b, .. }) => *b = build,
+            _ => setup.on_processor(),
         }
     }
     let dir = installed_engine(paths, setup.engine(), setup.build()).ok_or_else(|| {
@@ -292,6 +417,19 @@ fn plan_on(
         )
     })?;
     let exe = dir.join("llama-server.exe");
+    // Official llama.cpp brings the tool of the fit with it; the profiles' engines and the forks keep the memory their measures
+    // count (a fork is not asked to carry the tool).
+    let fit = (on_cards && !gpus_used.is_empty() && matches!(&setup, Setup::General { engine, .. } if engine == GENERAL_ENGINE))
+        .then(|| {
+            let devices = match setup.build().cuda_major() {
+                Some(_) => (0..gpus_used.len()).map(|i| format!("CUDA{i}")).collect(),
+                None => Vec::new(),
+            };
+            // The projector's own size: a model added by the user has no size of it in the catalog.
+            let encoder_mib = mmproj.as_ref().map_or(0, |p| (std::fs::metadata(p).map_or(0, |m| m.len()) + cfg.encoder_compute_bytes()).div_ceil(split::MIB));
+            let margins_mib = (0..gpus_used.len()).map(|i| fit::MARGIN_MIB + if i == 0 { encoder_mib } else { 0 }).collect();
+            FitContext { exe: dir.join("llama-fit-params.exe"), target: ctx, min: split::MIN_CTX.min(ctx), step: general::CTX_STEP, devices, margins_mib }
+        });
 
     let slots = paths.data.join("slots");
     std::fs::create_dir_all(&slots).map_err(|e| {
@@ -314,7 +452,8 @@ fn plan_on(
         "--no-warmup".into(),
         "--metrics".into(),
     ];
-    // On-disk memory (the profiles' engines): conversations and system prompts stay ready between one stop and the
+    let slot_flags_at = args.len();
+    // On-disk memory (the engines that have it, `disk_memory`): conversations and system prompts stay ready between one stop and the
     // next (GPUs lent, model switch, shutdown) and when moving from one conversation to another.
     if disk_memory {
         let (dir, mib) = memory::prepare(&paths.data.join("memory"), &slots, key).map_err(|e| {
@@ -330,6 +469,9 @@ fn plan_on(
         ]);
     }
     args.extend(setup_args);
+    if on_cards {
+        args.extend(no_mmap_args(paths, setup.engine()));
+    }
     if let Some(p) = &mmproj {
         args.extend(["--mmproj".into(), mango_common::engine_path(p)]);
     }
@@ -337,17 +479,31 @@ fn plan_on(
         args.extend(["--chat-template-file".into(), mango_common::engine_path(p)]);
     }
     args.extend(args_after);
+    // With several slots the engine's RAM cache of prompts is off (the manager keeps the idle conversations on disk) and, with
+    // it, the clearing of idle slots into it; the pool is shared by all the slots.
+    let growth = (!disk_memory && parallel > 1).then(|| {
+        let mut more = args.clone();
+        if let Some(np) = more.iter().position(|a| a == "-np") {
+            more[np + 1] = parallel.to_string();
+        }
+        let flags = ["--kv-unified", "--no-cache-idle-slots", "--cache-ram", "0", "--ctx-checkpoints", &general::CHECKPOINTS_PER_SLOT.to_string()].map(String::from);
+        more.splice(slot_flags_at..slot_flags_at, flags);
+        Growth { parallel, args: more }
+    });
 
     let url = format!("http://127.0.0.1:{port}");
-    // The profiles' engines save the open conversation before stopping with their on-disk memory (which restores itself).
-    // For official llama.cpp the manager keeps the slot files itself (`slots`): the last conversation and the system
-    // prompt of the new ones.
+    // The engines with their own on-disk memory save the open conversation before stopping (it restores itself). For the
+    // others (official llama.cpp) the manager keeps the slot files itself (`slots`): the conversations that leave a slot and
+    // the system prompt of the new ones.
     let shutdown_post = disk_memory.then(|| PostCall { url: format!("{url}/slots/0?action=persist"), body: String::new(), timeout_s: MEMORY_SAVE_S });
     let slot_cache = (!disk_memory).then(|| SlotCache {
         folder: slots.clone(),
         memory: paths.data.join("memory"),
         model: key.to_string(),
         signature: slot_signature(&exe, &gguf, &args),
+        pool: ctx,
+        parallel: 1,
+        growth,
     });
     Ok(EnginePlan {
         key: key.to_string(),
@@ -371,6 +527,7 @@ fn plan_on(
         gguf,
         slots: slot_cache,
         fallback: None,
+        fit,
     })
 }
 
@@ -522,10 +679,16 @@ fn profile_parts(
     if let Some(ts) = &p.ts {
         args_after.extend(["-ts".into(), ts.clone()]);
     }
-    Ok(Parts { ctx, gpus_used, env, args, args_after, disk_memory: true })
+    Ok(Parts { ctx, gpus_used, env, args, args_after, disk_memory: false, parallel: 1, on_cards: true })
 }
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod choice_tests;
+#[cfg(test)]
+mod real_memory_tests;
+#[cfg(test)]
+mod measure_tests;
+#[cfg(test)]
+mod measure_send_tests;

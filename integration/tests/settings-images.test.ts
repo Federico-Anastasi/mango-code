@@ -2,39 +2,24 @@
 // the models of the catalog with their line, license, weight and the labels of the default and of the engine that is on,
 // «Usa come predefinito» kept and read back, «Scarica» in the background with Pause and Resume, «Togli dal computer»
 // confirmed in the window, and the two choices about rewriting the request, kept in the interface's own settings.
-// A model is downloaded from a local server standing in for Hugging Face (`MANGO_HF_URL`), served slowly. Fake engines,
-// no GPU needed. Screenshots of the group go to the folder in `MANGO_SHOTS`, if set. `bun test --cwd integration
+// A model is downloaded from a local server standing in for Hugging Face (`MANGO_HF_URL`), which holds the files halfway until the test lets them go. Fake engines,
+// no GPU needed. Screenshots of the group go to the folder in `MANGO_TEST_SCREENSHOTS`, if set. `bun test --cwd integration
 // tests/settings-images.test.ts`, after `cargo build -p mango-code -p engine -p images` in app/.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
-import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { page, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { windowPage, type Page } from "./cdp";
+import { modelServer, mouseClick, start, waitUntil, type Environment } from "./environment";
 import { atSizes } from "./window";
 
 const KIB = 1024;
 const third = Uint8Array.from({ length: 256 * KIB }, (_, i) => (i * 31 + 3) % 251);
 const files = { pic3: { size: third.length, sha256: new Bun.CryptoHasher("sha256").update(third).digest("hex") } };
 
-// Three files of 256 KiB, about 100 KiB a second: eight seconds for the model, time to pause it and to go on.
-const server = http.createServer((req, res) => {
-  if (!/^\/test\/pic3\/resolve\/main\/pic3-(d\.gguf|e\.gguf|v\.safetensors)$/.test(req.url ?? "")) return void res.writeHead(404).end("not there");
-  const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? "")?.[1] ?? 0);
-  res.writeHead(from ? 206 : 200, { "Content-Length": third.length - from, ...(from ? { "Content-Range": `bytes ${from}-${third.length - 1}/${third.length}` } : {}) });
-  (async () => {
-    for (let i = from; i < third.length && !res.destroyed; i += 16 * KIB) {
-      res.write(third.subarray(i, i + 16 * KIB));
-      await Bun.sleep(150);
-    }
-    res.end();
-  })();
-});
-await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-const base = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+// Three files of 256 KiB, each held halfway until the test lets it go: time to pause the model and to go on.
+const hf = await modelServer({ "pic3-d.gguf": third, "pic3-e.gguf": third, "pic3-v.safetensors": third });
 
 // Like File Explorer: the folder with `\.` at the end.
 const site = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mango-pictures-")), "picture-site");
@@ -44,13 +29,6 @@ fs.writeFileSync(path.join(site, "index.html"), "<h1>hello</h1>");
 let env: Environment;
 let p: Page;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const get = async (route: string) => (await fetch(`${env.engine}/control/${route}`)).json();
 const saved = () => JSON.parse(fs.readFileSync(path.join(env.data, "choices.json"), "utf8"));
@@ -75,23 +53,10 @@ async function kept() {
   return JSON.parse(entries["settings.v3"] ?? "{}").images as { rewrite: boolean; rewriter: { providerID: string; modelID: string } | null };
 }
 
-/** A click with the mouse, like a person, on the first element of `selector` whose text is `label` (any, if empty). */
-async function mouseClick(selector: string, label = "") {
-  const at = await p.evaluate(`(() => {
-    const el = [...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.innerText.trim().startsWith(${JSON.stringify(label)}));
-    el?.scrollIntoView({ block: "center" });
-    const q = el?.getBoundingClientRect();
-    return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 };
-  })()`);
-  if (!at) throw new Error(`not on the page: ${selector} ${label}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"])
-    await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-}
-
 /** Clicks until `done`: a row that is being redrawn (its progress moves) can miss a click. */
 async function clickUntil(selector: string, done: () => Promise<boolean>, what: string) {
   for (let attempt = 0; attempt < 6; attempt++) {
-    await mouseClick(selector).catch(() => {});
+    await mouseClick(p, selector).catch(() => {});
     for (let t = 0; t < 4000; t += 200) {
       if (await done().catch(() => false)) return;
       await Bun.sleep(200);
@@ -108,11 +73,11 @@ async function openModels() {
 /** The row of a model that makes pictures, open: its actions are in it. */
 async function openRow(key: string) {
   if (await exists(`${row(key)} [data-slot="settings-image-detail"]`)) return;
-  await mouseClick(`${row(key)} button`);
+  await mouseClick(p, `${row(key)} button`);
   await waitUntil(() => exists(`${row(key)} [data-slot="settings-image-detail"]`), `the actions of ${key}`);
 }
 
-const shots = process.env.MANGO_SHOTS;
+const shots = process.env.MANGO_TEST_SCREENSHOTS;
 /** The group «Fanno immagini» as it looks, in the dark and the light theme, at 1280 and 390 px. */
 async function shoot(name: string) {
   if (!shots) return;
@@ -139,9 +104,9 @@ beforeAll(async () => {
     imagePresent: ["pic1", "pic2"],
     files,
     args: [`${site}\\.`],
-    env: { MANGO_HF_URL: base },
+    env: { MANGO_HF_URL: hf.base },
   });
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent), 120_000);
+  p = await windowPage(env.cdp!, env.agent, 120_000);
   await waitUntil(async () => (await get("state")).model.phase === "ready", "the model ready");
   // a project is open, as for any user: the models that write are the agent's for a project
   await waitUntil(async () => ((await p.evaluate(`document.body.innerText`)) as string).includes("picture-site"), "the project open", 60_000);
@@ -151,7 +116,7 @@ beforeAll(async () => {
 afterAll(() => {
   p?.close();
   env?.close();
-  server.close();
+  hf.close();
   fs.rmSync(path.dirname(site), { recursive: true, force: true });
 });
 
@@ -169,7 +134,8 @@ test("the group lists the models that make pictures in the catalog's order, with
   expect(first).not.toContain("In uso");
   expect(first).toContain("Disegna pic1.");
   expect(first).toContain("Apache-2.0");
-  expect(first).toMatch(/scheda|Processore/);
+  // where it draws, by the card's name
+  expect(first).toMatch(/NVIDIA GeForce RTX 3060|Processore/);
   // the same pieces as the others: the weight of its files; the one to download has the button with what it brings
   expect(first).toMatch(/\d[\d,.]* (B|KB)/);
   expect(await rowText("pic2")).not.toContain("Predefinito");
@@ -191,7 +157,7 @@ test("«Usa come predefinito» makes another model the default for pictures, kep
   await openRow("pic2");
   expect(await exists(`${row("pic1")} [data-action="settings-image-default"]`)).toBe(false);
   await waitUntil(() => p.evaluate(`document.querySelector('${row("pic2")} [data-action="settings-image-default"]').disabled === false`) as Promise<boolean>, "the button ready");
-  await mouseClick(`${row("pic2")} [data-action="settings-image-default"]`);
+  await mouseClick(p, `${row("pic2")} [data-action="settings-image-default"]`);
   await waitUntil(() => saved().image_default === "pic2", "the default saved");
   await waitUntil(async () => (await rowText("pic2")).includes("Predefinito") && !(await rowText("pic1")).includes("Predefinito"), "the labels follow");
   // a picture asked without a model is made by it; the model that writes is another choice
@@ -217,10 +183,12 @@ test("the label «In uso» is on the model whose image engine is on", async () =
   await fetch(`${env.engine}/control/image/unload`, { method: "POST", body: "{}" });
   await waitUntil(async () => !(await rowText("pic1")).includes("In uso"), "the label gone with the engine");
   expect((await get("state")).image_loaded).toBeNull();
+  // the picture borrowed the only card: the model that writes starts again on it
+  await waitUntil(async () => (await get("state")).model.phase === "ready", "the model that writes back after the loan", 60_000);
 }, 150_000);
 
 test("«Scarica» brings a model in the background: it can be paused, goes on, and arrives among the others", async () => {
-  await mouseClick(`${row("pic3")} [data-action="settings-image-download"]`);
+  await mouseClick(p, `${row("pic3")} [data-action="settings-image-download"]`);
   await waitUntil(() => exists('[data-download-row="pic3"]'), "the download among those on their way");
   expect(await section("In arrivo")).toEqual(["pic3"]);
   // its row in the group says so and offers no second download
@@ -236,11 +204,12 @@ test("«Scarica» brings a model in the background: it can be paused, goes on, a
   expect((await get("state")).downloads[0].done).toBe(stopped);
 
   await clickUntil('[data-download-row="pic3"] [data-action="settings-download-resume"]', async () => (await get("state")).downloads[0]?.state === "active", "the download going on");
+  hf.release();
   await waitUntil(async () => (await get("state")).downloads.length === 0, "the model arrived", 120_000);
   for (const name of ["d.gguf", "e.gguf", "v.safetensors"]) expect(fs.statSync(path.join(env.modelsDir, `pic3-${name}`)).size).toBe(third.length);
   await waitUntil(async () => (await get("models")).image_models.find((m: { key: string }) => m.key === "pic3").present, "the model on the computer");
   await waitUntil(() => exists(`${row("pic3")} button[aria-expanded]`), "its row opens now");
-  expect(await exists('[data-download-row="pic3"]')).toBe(false);
+  await waitUntil(async () => !(await exists('[data-download-row="pic3"]')), "its download gone from the list");
   // it arrived: no model that writes was loaded or made the default for it
   expect((await get("state")).model).toMatchObject({ phase: "ready", model: "fake" });
   expect(await section(GROUP)).toEqual(["pic1", "pic2", "pic3"]);
@@ -249,12 +218,12 @@ test("«Scarica» brings a model in the background: it can be paused, goes on, a
 test("«Togli dal computer» asks in a window, and «Togli» deletes the files; the one that was the default leaves the choice", async () => {
   await openRow("pic2");
   await waitUntil(() => p.evaluate(`document.querySelector('${row("pic2")} [data-action="settings-image-remove"]').disabled === false`) as Promise<boolean>, "the button ready");
-  await mouseClick(`${row("pic2")} [data-action="settings-image-remove"]`);
+  await mouseClick(p, `${row("pic2")} [data-action="settings-image-remove"]`);
   await waitUntil(() => exists('[data-action="settings-model-remove-confirm"]'), "the window of the question");
   const dialog = (await p.evaluate(`document.querySelector('[data-action="settings-model-remove-confirm"]').closest('[role="dialog"]').innerText`)) as string;
   expect(dialog).toContain("Togli «Picture pic2» dal computer?");
   expect(fs.existsSync(path.join(env.modelsDir, "pic2-d.gguf"))).toBe(true);
-  await mouseClick('[data-action="settings-model-remove-confirm"]');
+  await mouseClick(p, '[data-action="settings-model-remove-confirm"]');
   await waitUntil(() => !fs.existsSync(path.join(env.modelsDir, "pic2-d.gguf")), "the files deleted");
   await waitUntil(async () => (await get("models")).image_models.find((m: { key: string }) => m.key === "pic2").present === false, "the model no longer on the computer");
   await waitUntil(async () => (await rowText("pic2")).includes("Scarica · "), "its row offers the download again");
@@ -278,7 +247,7 @@ test("the request is rewritten by default; the switch and «Chi riscrive» are k
   expect(await p.evaluate(`document.querySelector(${JSON.stringify(rewriter)}).hasAttribute("data-disabled")`)).toBe(false);
 
   // the menu: automatic first, then the models that write that the agent offers; Ling is the recommended one
-  await mouseClick(rewriter);
+  await mouseClick(p, rewriter);
   await waitUntil(() => exists('[data-component="menu-v2-item"]'), "the menu");
   const items = (await p.evaluate(`[...document.querySelectorAll('[data-component="menu-v2-item"]')].map((e) => e.innerText.replace(/\\s+/g, " ").trim())`)) as string[];
   expect(items[0]).toBe("Automatico");
@@ -286,7 +255,7 @@ test("the request is rewritten by default; the switch and «Chi riscrive» are k
   expect(items).toContain("Model ling Consigliato");
   expect(items.filter((item) => item.includes("Consigliato"))).toHaveLength(1);
   await shoot("menu");
-  await mouseClick('[data-component="menu-v2-item"]', "Model ling");
+  await mouseClick(p, '[data-component="menu-v2-item"]', "Model ling");
   await waitUntil(async () => (await kept())?.rewriter?.modelID === "ling", "the rewriter kept");
   expect((await kept()).rewriter).toEqual({ providerID: "mango", modelID: "ling" });
   expect(await p.evaluate(`document.querySelector(${JSON.stringify(rewriter)}).innerText.trim()`)).toBe("Model ling");
@@ -308,9 +277,9 @@ test("the request is rewritten by default; the switch and «Chi riscrive» are k
   // back to the defaults
   await p.evaluate(`document.querySelector(${JSON.stringify(rewrite)}).click()`);
   await waitUntil(async () => (await kept())?.rewrite === true, "on again");
-  await mouseClick(rewriter);
+  await mouseClick(p, rewriter);
   await waitUntil(() => exists('[data-component="menu-v2-item"]'), "the menu");
-  await mouseClick('[data-component="menu-v2-item"]', "Automatico");
+  await mouseClick(p, '[data-component="menu-v2-item"]', "Automatico");
   await waitUntil(async () => (await kept())?.rewriter === null, "automatic kept");
   expect(await p.evaluate(`document.querySelector(${JSON.stringify(rewriter)}).innerText.trim()`)).toBe("Automatico");
 }, 120_000);
@@ -327,7 +296,7 @@ test("the search finds the group and the two rows by the words a person types, a
     await waitUntil(async () => (await results()).includes(expected), `a result for «${query}»`);
   }
   // a result leads to its row: «Chi riscrive» comes into view in the section
-  await mouseClick('[data-slot="settings-search-results"] button', "Chi riscrive");
+  await mouseClick(p, '[data-slot="settings-search-results"] button', "Chi riscrive");
   await waitUntil(
     () =>
       p.evaluate(`(() => { const r = document.querySelector('[data-action="settings-image-rewriter"]')?.getBoundingClientRect(); return !!r && r.top >= 0 && r.bottom <= innerHeight; })()`) as Promise<boolean>,

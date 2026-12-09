@@ -29,6 +29,7 @@ const KEY: &str = "trial";
 const BUILD: [&str; 5] = ["cuda-12", "cuda-12-gtx16", "cuda-13", "vulkan", "cpu"];
 
 fn main() -> Result<()> {
+    mango_common::load_failure::children_fail_quietly();
     let mut args = std::env::args().skip(1);
     let command = args.next().context(USAGE)?;
     let rest: Vec<String> = args.collect();
@@ -90,8 +91,11 @@ impl Options {
 
 // --- detect -------------------------------------------------------------------------------------
 
-/// The PC as it is: GPUs of every brand, processor, RAM, and the general engine's build that suits it.
-fn hardware() -> Result<Value> {
+/// The PC as it is: the whole description (`engine_cfg::inspect`, with the devices the engine at `engine` lists) and, for
+/// a quick look, the cards, the processor, the RAM and the general engine's build that suits it.
+fn hardware(engine: Option<&Path>) -> Result<Value> {
+    let inspection = engine_cfg::inspect::read(engine)?;
+    // The cards the plans use, `MANGO_HARDWARE` included, so that this output and a plan agree.
     let hw = engine_cfg::detect_bare()?;
     Ok(json!({
         "gpus": hw.gpus.iter().map(|g| json!({
@@ -101,6 +105,7 @@ fn hardware() -> Result<Value> {
         "cpu": { "name": hw.cpu.name, "cores": hw.cpu.cores, "avx2": hw.cpu.avx2, "avx512": hw.cpu.avx512 },
         "ram_mib": hw.ram_mib,
         "build": engine_cfg::choose_build(&hw).as_str(),
+        "inspection": inspection,
     }))
 }
 
@@ -135,21 +140,14 @@ fn models_in(dir: &Path, level: u32) -> Vec<Value> {
 }
 
 fn detect(o: Options) -> Result<()> {
-    let mut r = hardware()?;
+    // What the engine sees is the only list that holds for every GPU brand, with free memory as it declares it.
+    let mut r = hardware(o.one("--engine").map(|m| Path::new(m).join("llama-server.exe")).as_deref())?;
     match Paths::discover() {
         Ok(p) => {
             r["installed_engines"] = json!(engines_in(&p.engines));
             r["downloaded_models"] = json!(models_in(&p.models, 0));
         }
         Err(e) => r["dist_error"] = json!(format!("{e:#}")),
-    }
-    if let Some(m) = o.one("--engine") {
-        // What the engine sees: it's the only list that holds for every GPU brand, with free memory as it declares it.
-        let out = std::process::Command::new(Path::new(m).join("llama-server.exe"))
-            .arg("--list-devices")
-            .output()
-            .with_context(|| format!("cannot start {m}\\llama-server.exe"))?;
-        r["engine_devices"] = json!(String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>());
     }
     println!("{}", serde_json::to_string_pretty(&r)?);
     Ok(())
@@ -326,6 +324,7 @@ fn measure_tune(p: &mut Trial, points: &[String], point_tokens: &[usize], repeat
             gguf: PathBuf::from(&a.model),
             slots: None,
             fallback: None,
+            fit: None,
         })
     });
     let m = EngineManager::new(planner, Box::new(engine_cfg::gpu_memory), &logs);

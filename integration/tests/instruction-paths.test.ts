@@ -20,10 +20,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 async function systemOfATurn() {
@@ -99,9 +95,5 @@ test("opening a skill of the app gives its text and no folder", async () => {
     for (const place of ["Base directory", "skill_files", own.root, "mango-plugin", "SKILL.md"]) expect(result).not.toContain(place.replaceAll("\\", "\\\\"));
   } finally {
     own.close();
-    Bun.sleepSync(1500);
-    try {
-      fs.rmSync(own.root, { recursive: true, force: true });
-    } catch {}
   }
 }, 200_000);

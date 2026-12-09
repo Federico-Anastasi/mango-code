@@ -249,7 +249,6 @@
     line-height: var(--line-height-large);
     letter-spacing: var(--letter-spacing-normal);
     text-transform: capitalize;
-    color: var(--task-agent-legacy-color, var(--text-strong));
   }
 
   [data-slot="basic-tool-tool-subtitle"] {
@@ -334,37 +333,6 @@ body[data-new-layout] {
       [data-component="task-tool-surface"] {
         background: transparent;
       }
-    }
-  }
-}
-
-body:not([data-new-layout]) {
-  [data-component="tool-trigger"] {
-    [data-slot="basic-tool-tool-spinner"] {
-      color: var(--text-weak);
-    }
-
-    [data-slot="basic-tool-tool-title"],
-    [data-slot="basic-tool-tool-title"].agent-title {
-      color: var(--text-strong);
-    }
-
-    [data-slot="basic-tool-tool-subtitle"],
-    [data-slot="basic-tool-tool-subtitle"].clickable:hover,
-    [data-slot="basic-tool-tool-arg"] {
-      color: var(--text-base);
-    }
-  }
-
-  [data-component="task-tool-card"] {
-    border-width: 1px;
-
-    [data-component="task-tool-action"] {
-      color: var(--icon-weak);
-    }
-
-    [data-slot="basic-tool-tool-subtitle"] {
-      color: var(--text-strong);
     }
   }
 }

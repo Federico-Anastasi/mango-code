@@ -52,3 +52,9 @@ export async function atSizes(pid: number, p: Page, sizes: readonly (readonly [n
     await resizeWindow(pid, p, width!, height!);
   }
 }
+
+/** The page in the light or the dark theme, as the system's setting gives it (the app follows it unless the user fixed one). */
+export async function colourScheme(p: Page, scheme: "light" | "dark") {
+  await p.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+  await Bun.sleep(300);
+}

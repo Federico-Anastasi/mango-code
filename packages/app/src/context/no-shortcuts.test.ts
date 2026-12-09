@@ -9,14 +9,11 @@ const roots = ["app/src", "session-ui/src", "ui/src"]
 // added here, with its reason, so it cannot slip in unseen.
 const modifiers: Record<string, string> = {
   "app/src/components/dialog-select-model.tsx": "arrow keys in the model menu, left alone when a modifier is held",
-  "app/src/components/prompt-input.tsx":
-    "arrow keys go through the history of the message box, left alone with a modifier",
   "app/src/components/prompt-project-selector.tsx":
     "arrow keys in the project menu, left alone when a modifier is held",
   "app/src/pages/home/home-scroll-controller.ts": "wheel with Ctrl is the page zoom, not scrolled",
   "app/src/pages/home/home-sessions-view.tsx":
     "click with a modifier opens a session in the background; arrows in the search list",
-  "app/src/pages/layout/sidebar-project.tsx": "Ctrl+click is the right click on macOS",
   "app/src/pages/session.tsx":
     "typing anywhere goes to the message box, unless a modifier is held; Ctrl+F finds in the conversation",
   "app/src/pages/session/composer/session-question-dock.tsx":

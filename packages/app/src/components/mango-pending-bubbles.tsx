@@ -27,6 +27,11 @@ export function MangoPendingBubbles(props: {
   const items = () => (props.sessionID ? mango.pending.waiting(props.sessionID) : [])
   const sending = () => !!props.sessionID && mango.pending.sending(props.sessionID)
   const stuck = () => !!props.sessionID && mango.pending.stuck(props.sessionID)
+  // A start that failed does not heal by itself: the note says what happened instead of promising the message will leave.
+  const failedModel = () => {
+    const model = mango.state()?.model
+    return model?.phase === "failed" ? model.label : undefined
+  }
   const retry = () => {
     if (!props.sessionID) return
     mango.pending.retry(props.sessionID)
@@ -85,7 +90,11 @@ export function MangoPendingBubbles(props: {
           when={stuck()}
           fallback={
             <span data-slot="mango-pending-note" class="pr-8 text-[12px] leading-4 text-v2-text-text-faint">
-              {language.t(sending() || canSend(mango.state()) ? "mango.pending.sending" : "mango.pending.waiting")}
+              {sending() || canSend(mango.state())
+                ? language.t("mango.pending.sending")
+                : failedModel() !== undefined
+                  ? language.t("mango.pending.failed", { model: failedModel() ?? "" })
+                  : language.t("mango.pending.waiting")}
             </span>
           }
         >

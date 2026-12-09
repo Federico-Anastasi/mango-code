@@ -5,6 +5,7 @@
 
 import fs from "node:fs"
 import path from "node:path"
+import { replaceFile } from "@/util/replace-file"
 
 export type Language = "it" | "en"
 
@@ -52,7 +53,7 @@ export function setChosenLanguage(value: Language | null) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temporary = `${file}.tmp`
   fs.writeFileSync(temporary, JSON.stringify(json, null, 2) + "\n")
-  fs.renameSync(temporary, file)
+  replaceFile(temporary, file)
 }
 
 function readObject(file: string): Record<string, unknown> {

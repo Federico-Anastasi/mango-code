@@ -18,9 +18,6 @@ Use in forms, uploads, or background tasks.
 ### Behavior
 - Uses Kobalte Progress for value calculation.
 
-### Accessibility
-- TODO: confirm ARIA attributes from Kobalte.
-
 ### Theming/tokens
 - Uses \`data-component="progress"\` with track/fill slots.
 

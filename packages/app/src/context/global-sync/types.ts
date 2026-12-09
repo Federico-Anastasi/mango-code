@@ -1,7 +1,6 @@
 import type {
   Agent,
   Config,
-  LspStatus,
   Message,
   Part,
   Path,
@@ -69,8 +68,6 @@ export type State = {
   mcp_resource: {
     [key: string]: McpResource
   }
-  lsp_ready: boolean
-  lsp: LspStatus[]
   vcs: VcsInfo | undefined
   limit: number
   message: {

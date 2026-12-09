@@ -108,6 +108,11 @@ pub struct ComputerChoices {
     pub small_models: SmallModels,
     /// The models may run on the integrated graphics, on the PC's memory (`Hardware::borrows_ram`).
     pub integrated: bool,
+    /// The threads of the processor when a model runs on it (`-t`); `None` = one for each physical core.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    /// The user lets the speeds measured on this computer go to the Mango Code server (`measure_send`); off until they say so.
+    pub measure_send: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +147,22 @@ pub(crate) struct Scope {
     /// The cards that no model uses, by id (`Hardware::card_id`).
     pub unused: Vec<String>,
     pub small_all: bool,
+    /// The threads of the processor (`ComputerChoices::threads`).
+    pub threads: Option<u32>,
+}
+
+impl Scope {
+    /// The choices as they are when the model is started at `place`: where it runs and the threads are the place's.
+    pub(crate) fn at(mut self, place: &crate::Place, hw: &Hardware) -> Scope {
+        self.choices.place = match place.cards.len() {
+            0 => WhereChoice::Cpu,
+            n if n >= hw.usable().count() => WhereChoice::All,
+            _ => WhereChoice::Pick,
+        };
+        self.choices.gpus = place.cards.clone();
+        self.threads = place.threads;
+        self
+    }
 }
 
 impl ChoicesFile {
@@ -152,7 +173,7 @@ impl ChoicesFile {
 
     /// The computer's choices with the standard ones for a model: for a model that has none yet.
     pub(crate) fn computer_scope(&self) -> Scope {
-        Scope { choices: Choices::default(), unused: self.computer.unused_gpus.clone(), small_all: self.computer.small_models == SmallModels::All }
+        Scope { choices: Choices::default(), unused: self.computer.unused_gpus.clone(), small_all: self.computer.small_models == SmallModels::All, threads: self.computer.threads }
     }
 }
 
@@ -208,7 +229,7 @@ pub fn settle_keys(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// Saves the choices of a model. A model that must run with its own engine only accepts `Auto`. What the model, the
+/// Saves the choices of a model. A model that only a profile of its own engine runs accepts only `Auto`. What the model, the
 /// catalog or the harnesses allow is checked on the fields that change: one saved before that no longer holds (a harness
 /// folder deleted, a catalog that lowered the context) stays as the user chose it, and the view says why it does not run.
 pub fn set_model(paths: &Paths, key: &str, mut choices: Choices) -> Result<()> {
@@ -219,11 +240,20 @@ pub fn set_model(paths: &Paths, key: &str, mut choices: Choices) -> Result<()> {
     if choices.context != saved.context {
         choices.check_context(&cfg.label, cfg.max_context(&file))?;
     }
-    if cfg.requires_engine.is_some() && choices.place != WhereChoice::Auto && choices.place != saved.place {
+    if cfg.only_automatic(paths) && choices.place != WhereChoice::Auto && choices.place != saved.place {
         anyhow::bail!("{}", only_automatic(&cfg.label));
     }
     if choices.place != WhereChoice::Pick {
         choices.gpus.clear();
+    }
+    if let Some(fixed) = &cfg.harness {
+        if choices.harness.as_ref().is_some_and(|h| h != fixed && saved.harness.as_ref() != Some(h)) {
+            anyhow::bail!(
+                "{}",
+                tr!("«{}» usa l'harness con cui è stato addestrato: non si cambia.", "«{}» runs on the harness it was trained on: it cannot be changed.", cfg.label)
+            );
+        }
+        choices.harness = None;
     }
     if let Some(harness) = choices.harness.as_ref().filter(|h| saved.harness.as_ref() != Some(h)) {
         let own = || !harness.contains(['/', '\\']) && paths.data.join("harness").join(harness).join("harness.json").is_file();
@@ -301,6 +331,22 @@ pub fn set_gpu_used(paths: &Paths, hw: &Hardware, id: &str, used: bool) -> Resul
 
 pub fn set_small_models(paths: &Paths, small_models: SmallModels) -> Result<()> {
     change(paths, |c| c.computer.small_models = small_models)
+}
+
+/// The most threads a choice may name: no processor has more, and a typo does not start an engine that takes the computer down.
+const MAX_THREADS: u32 = 256;
+
+/// The threads of the processor for the models that run on it; `None` = one for each physical core.
+pub fn set_threads(paths: &Paths, threads: Option<u32>) -> Result<()> {
+    if threads.is_some_and(|n| !(1..=MAX_THREADS).contains(&n)) {
+        anyhow::bail!("{}", tr!("I thread del processore vanno da 1 a {MAX_THREADS}.", "The threads of the processor go from 1 to {MAX_THREADS}."));
+    }
+    change(paths, |c| c.computer.threads = threads)
+}
+
+/// Turns the sending of the measures on or off. Off, nothing leaves the computer, and nothing is ever built to leave.
+pub fn set_measure_send(paths: &Paths, on: bool) -> Result<()> {
+    change(paths, |c| c.computer.measure_send = on)
 }
 
 pub fn set_update_automatic(paths: &Paths, automatic: bool) -> Result<()> {

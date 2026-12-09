@@ -66,4 +66,4 @@ Messages of the user left out here, between the first and the ones that follow: 
 This summary was put together from the work itself, not written by you: the earlier summary, if there was one, then the latest tool calls since, each with the start of what it gave back. Read again what you still need.
 
 ## cut
-[Cut here to fit the context: this result is {{whole}} tokens and only {{kept}} fit now. Read the rest in parts, from where this stops.]
+[Cut here to fit the context: this result is {{whole}} tokens and only {{kept}} fit now. The whole result is in {{file}}: read the rest from there, in parts.]

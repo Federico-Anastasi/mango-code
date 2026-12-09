@@ -1,0 +1,24 @@
+[package]
+name = "mango-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mango-common.workspace = true
+engine.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+rmcp = { version = "3.11", features = ["server", "macros", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+schemars = "1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tiny_http = "0.12"
+
+[[bin]]
+name = "mango-mcp"
+path = "src/main.rs"

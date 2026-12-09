@@ -6,8 +6,8 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { start, waitUntil, type Environment } from "./environment";
+import { windowPage, type Page } from "./cdp";
 import { answer } from "./dialog";
 
 let env: Environment;
@@ -15,44 +15,35 @@ let p: Page;
 
 beforeAll(async () => {
   env = await start([{ text: "ok" }], { window: true });
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent));
-  await Bun.sleep(3000);
+  p = await windowPage(env.cdp!, env.agent);
 }, 200_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 const text = () => p.evaluate("document.body.innerText") as Promise<string>;
 
-/** Click on a page button, found by its text. */
+/** Clicks a page button, found by its text, once it is there and on. */
 async function click(label: string) {
-  const r = await p.evaluate(`(() => {
-    const el = [...document.querySelectorAll('button')].find(e => e.innerText.trim().split('\\n')[0].trim() === ${JSON.stringify(label)});
-    if (!el) return 'not found';
-    if (el.disabled) return 'disabled';
-    el.click();
-    return 'ok';
-  })()`);
-  expect(`${label}: ${r}`).toBe(`${label}: ok`);
+  await waitUntil(
+    () =>
+      p.evaluate(`(() => {
+        const el = [...document.querySelectorAll('button')].find(e => e.innerText.trim().split('\\n')[0].trim() === ${JSON.stringify(label)});
+        if (!el || el.disabled) return false;
+        el.click();
+        return true;
+      })()`),
+    `the button «${label}»`,
+    30_000,
+  );
 }
 
 /** Answers the Windows folder picker opened by the tests' app. */
 async function picker(...args: string[]) {
   const r = await answer(env.app.pid!, ...args);
   expect(r.code, `${r.output}\nPage:\n${r.code ? await text() : ""}`).toBe(0);
-}
-
-async function waitUntil(condition: () => Promise<boolean>, timeout = 20_000) {
-  for (const t0 = Date.now(); Date.now() - t0 < timeout; ) {
-    if (await condition()) return;
-    await Bun.sleep(300);
-  }
 }
 
 const workFolder = (name: string) => {
@@ -73,7 +64,7 @@ test("an existing folder opens with the Windows picker", async () => {
   const folder = workFolder("test-site");
   await click("Apri una cartella esistente");
   await picker("-Path", folder);
-  await waitUntil(async () => (await text()).includes("test-site"));
+  await waitUntil(async () => (await text()).includes("test-site"), "the project in the list (test-site)");
   expect(await text()).toContain("test-site");
   expect(await text()).not.toContain("Richiesta non riuscita");
   expect(p.console.filter((c) => c.startsWith("EXCEPTION"))).toEqual([]);

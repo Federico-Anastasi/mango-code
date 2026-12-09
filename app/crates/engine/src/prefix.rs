@@ -1,5 +1,5 @@
-//! The system prompt of a new conversation, read once and kept on disk, for an official llama.cpp engine (the profiles'
-//! engines keep their own memory, `--cache-disk`).
+//! The system prompt of a new conversation, read once and kept on disk, for an engine without its own on-disk memory
+//! (official llama.cpp; the forks that have it use `--cache-disk`).
 //!
 //! The first request of a conversation carries the system prompt (the app's instructions, the tools) and, last, the
 //! working folder and the date. The agent says how many bytes of the system message come before them
@@ -12,10 +12,11 @@
 //! stable text, the tools and the template's variables. It is computed from the request, without asking the engine.
 //!
 //! Every new conversation starts from the file: a hybrid model cannot cut its slot back to the prompt, and a restore
-//! (well under a second) keeps the file in use. One conversation at a time uses the slot (`Slot::turn`): the turn lasts
-//! until the reply is over, so a restore or a save never lands in the middle of another conversation. Nothing here fails a request: an error is written in the log,
-//! the file it touched is removed, and the request goes on to the engine as it came.
+//! (well under a second) keeps the file in use. It happens in the slot the conversation was given (`slots`), once the
+//! conversation has its turn, so that a restore or a read never lands in the middle of another conversation's reply.
+//! Nothing here fails a request: an error is written in the log, and the request goes on to the engine as it came.
 
+use crate::slots::Turn;
 use crate::EngineManager;
 use anyhow::{bail, Context, Result};
 use engine_cfg::{memory, SlotCache};
@@ -23,11 +24,14 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use std::sync::{Mutex, MutexGuard, TryLockError};
-use std::time::{Duration, Instant, SystemTime};
+
+use std::time::{Duration, Instant};
 
 /// The header with the bytes of the system message that come before the working folder and the date.
 pub const STABLE_PROMPT: &str = "X-Mango-Stable-Prompt";
+
+/// The header that names the conversation a request belongs to: the session's id (`slots`).
+pub const CONVERSATION: &str = "X-Mango-Conversation";
 
 /// The reply's header with the system prompt read for that request, `{"prompt_n": …, "prompt_ms": …}` as the engine
 /// timed it: the engine's own timings in the reply count only what the request read after it.
@@ -44,47 +48,14 @@ pub(crate) enum Prepared {
 /// A prefix shorter than this is not worth a file.
 const MIN_PREFIX_TOKENS: usize = 512;
 /// The calls that only ask the engine to compute something.
-const QUICK: Duration = Duration::from_secs(30);
+pub(crate) const QUICK: Duration = Duration::from_secs(30);
 /// The calls that move a state between the engine and the disk: seconds for a big conversation, the rest is margin for
 /// slow disks.
-const STATE: Duration = Duration::from_secs(120);
+pub(crate) const STATE: Duration = Duration::from_secs(120);
 
-/// The slot of one running engine process: what is known of its content and the turn of whoever uses it.
-pub(crate) struct Slot {
-    cache: SlotCache,
-    state: Mutex<State>,
-}
-
-#[derive(Default)]
-struct State {
-    /// A conversation has been served since the engine started: the slot holds something worth saving.
-    dirty: bool,
-}
-
-/// The right to use the slot, until the reply is over.
-pub(crate) struct Turn<'a> {
-    state: MutexGuard<'a, State>,
-    cache: &'a SlotCache,
-}
-
-impl Slot {
-    pub(crate) fn new(cache: SlotCache) -> Slot {
-        Slot { cache, state: Mutex::new(State::default()) }
-    }
-
-    pub(crate) fn turn(&self) -> Turn<'_> {
-        Turn { state: self.state.lock().unwrap_or_else(|e| e.into_inner()), cache: &self.cache }
-    }
-
-    /// A conversation has been served (or is being served: the engine is stopping while one is in progress, and saves what
-    /// it has).
-    fn dirty(&self) -> bool {
-        match self.state.try_lock() {
-            Ok(s) => s.dirty,
-            Err(TryLockError::WouldBlock) => true,
-            Err(TryLockError::Poisoned(e)) => e.into_inner().dirty,
-        }
-    }
+/// The messages are those of a request that opens a conversation: a system prompt and the first message.
+fn opens(messages: &[Value]) -> bool {
+    messages.len() == 2 && messages[0]["role"] == "system" && messages[1]["role"] == "user"
 }
 
 /// The connection of the request closed while the engine was at work for it.
@@ -119,7 +90,7 @@ impl Chat {
         if stable > system.len() || !system.is_char_boundary(stable) {
             return None;
         }
-        let first = messages.len() == 2 && messages[1]["role"] == "user";
+        let first = opens(messages);
         let key = mango_common::sha256_hex(format!("{signature}\n{}\n{}\n{}", &system[..stable], body["tools"], body["chat_template_kwargs"]).as_bytes());
         Some(Chat { body, stable, key, first })
     }
@@ -130,33 +101,44 @@ impl Chat {
         let system = self.body["messages"][0]["content"].as_str().unwrap_or_default();
         let render = |system_text: &str, first: &str| -> Result<Vec<Value>> {
             let mut body = self.body.clone();
-            let object = body.as_object_mut().context("the request is not an object")?;
-            for field in ["stream", "stream_options", "max_tokens", "n_predict"] {
-                object.remove(field);
-            }
             body["messages"] = json!([{ "role": "system", "content": system_text }, { "role": "user", "content": first }]);
-            let prompt = ask(url, "/apply-template", &body, Some(QUICK), None)?["prompt"].as_str().context("the engine gave no prompt")?.to_string();
-            let tokens = ask(url, "/tokenize", &json!({ "content": prompt, "add_special": true, "parse_special": true }), Some(QUICK), None)?;
-            tokens["tokens"].as_array().cloned().context("the engine gave no tokens")
+            tokens_of(url, body)
         };
         Ok((render(system, "a")?, render(&system[..self.stable], "b")?))
     }
+}
+
+/// The tokens of a chat request as the engine's template makes them.
+fn tokens_of(url: &str, mut request: Value) -> Result<Vec<Value>> {
+    let object = request.as_object_mut().context("the request is not an object")?;
+    for field in ["stream", "stream_options", "max_tokens", "n_predict"] {
+        object.remove(field);
+    }
+    let prompt = ask(url, "/apply-template", &request, Some(QUICK), None)?["prompt"].as_str().context("the engine gave no prompt")?.to_string();
+    let tokens = ask(url, "/tokenize", &json!({ "content": prompt, "add_special": true, "parse_special": true }), Some(QUICK), None)?;
+    tokens["tokens"].as_array().cloned().context("the engine gave no tokens")
+}
+
+/// How many tokens a chat request has, counted by the engine.
+pub(crate) fn count_tokens(url: &str, body: &[u8]) -> Result<u64> {
+    Ok(tokens_of(url, serde_json::from_slice(body)?)?.len() as u64)
 }
 
 /// Before a conversation request goes to the engine: if it opens a conversation whose system prompt the slot does not
 /// start with, the prompt is restored from its file or, the first time, read and saved. Called with the slot's turn
 /// taken, which the caller keeps until the reply is over. `client` is the request's connection: if it closes while the
 /// prompt is being read (the «Stop» button), the engine is told at once and the answer is `Gone`.
-pub(crate) fn prepare(turn: &mut Turn, m: &EngineManager, url: &str, stable: Option<&str>, body: &[u8], client: &TcpStream) -> Prepared {
-    turn.state.dirty = true;
-    let chat = stable.and_then(|s| s.trim().parse().ok()).and_then(|n| Chat::read(body, n, &turn.cache.signature));
-    let Some(chat) = chat.filter(|c| c.first) else {
+pub(crate) fn prepare(turn: &Turn, m: &EngineManager, url: &str, stable: Option<&str>, body: &[u8], client: &TcpStream) -> Prepared {
+    let cache = &turn.slots.cache;
+    let chat = stable.and_then(|s| s.trim().parse().ok()).and_then(|n| Chat::read(body, n, &cache.signature));
+    // A slot that already holds this conversation starts with its prompt.
+    let Some(chat) = chat.filter(|c| c.first && !turn.reused) else {
         return Prepared::Go { read: None };
     };
     let t0 = Instant::now();
-    let mut line = json!({ "event": "prefix", "model": turn.cache.model });
+    let mut line = json!({ "event": "prefix", "model": cache.model, "slot": turn.id });
     let mut read = None;
-    let outcome = keep(turn.cache, url, &chat, client, &mut line, &mut read);
+    let outcome = keep(turn, m, url, &chat, client, &mut line, &mut read);
     let gone = outcome.as_ref().is_err_and(|e| e.is::<ClientGone>());
     if let Err(e) = outcome {
         line["error"] = format!("{e:#}").into();
@@ -171,25 +153,19 @@ pub(crate) fn prepare(turn: &mut Turn, m: &EngineManager, url: &str, stable: Opt
 
 /// The slot starts with the chat's prefix: restored from its file, or read and saved, unless it is too short to keep.
 /// `read` gets the engine's timings of a prompt read now, also when saving it fails afterwards.
-fn keep(cache: &SlotCache, url: &str, chat: &Chat, client: &TcpStream, line: &mut Value, read: &mut Option<Value>) -> Result<()> {
+fn keep(turn: &Turn, m: &EngineManager, url: &str, chat: &Chat, client: &TcpStream, line: &mut Value, read: &mut Option<Value>) -> Result<()> {
+    let (cache, id) = (&turn.slots.cache, turn.id);
     let file = memory::prefix_file(&cache.model, &chat.key[..16]);
     let path = cache.folder.join(&file);
     if path.is_file() {
-        match ask(url, "/slots/0?action=restore", &json!({ "filename": file }), Some(STATE), None) {
-            Ok(v) if v["n_restored"].as_u64().is_some_and(|n| n > 0) => {
-                touch(&path);
+        // The size of the prefix is not known from its name: a file the engine refuses twice is taken to be damaged.
+        match turn.slots.restore_file(m, url, id, &file, 0) {
+            Ok(v) => {
                 line["action"] = "restored".into();
                 line["token"] = v["n_restored"].clone();
                 return Ok(());
             }
-            other => {
-                line["restore_error"] = match other {
-                    Ok(v) => format!("restored {}", v["n_restored"]),
-                    Err(e) => format!("{e:#}"),
-                }
-                .into();
-                let _ = std::fs::remove_file(&path);
-            }
+            Err(e) => line["restore_error"] = e.into(),
         }
     }
     let (with_all, with_stable) = chat.tokens(url)?;
@@ -200,12 +176,12 @@ fn keep(cache: &SlotCache, url: &str, chat: &Chat, client: &TcpStream, line: &mu
         return Ok(());
     }
     // The prompt is read now, as the conversation would read it a moment later, so that the slot can be saved at its end.
-    let done = ask(url, "/completion", &json!({ "prompt": &with_all[..end], "n_predict": 0, "cache_prompt": true, "id_slot": 0 }), None, Some(client))?;
+    let done = ask(url, "/completion", &json!({ "prompt": &with_all[..end], "n_predict": 0, "cache_prompt": true, "id_slot": id }), None, Some(client))?;
     let timings = &done["timings"];
     if timings["prompt_n"].as_u64().is_some_and(|n| n > 0) {
         *read = Some(json!({ "prompt_n": timings["prompt_n"], "prompt_ms": timings["prompt_ms"] }));
     }
-    let saved = ask(url, "/slots/0?action=save", &json!({ "filename": file }), Some(STATE), None);
+    let saved = ask(url, &format!("/slots/{id}?action=save"), &json!({ "filename": file }), Some(STATE), None);
     let n = saved.as_ref().ok().and_then(|v| v["n_saved"].as_u64()).unwrap_or(0) as usize;
     if saved.is_err() || n + 1 < end || n > end {
         let _ = std::fs::remove_file(&path);
@@ -214,70 +190,15 @@ fn keep(cache: &SlotCache, url: &str, chat: &Chat, client: &TcpStream, line: &mu
     line["action"] = "read".into();
     line["token"] = end.into();
     line["bytes"] = saved.map(|v| v["n_written"].clone()).unwrap_or(Value::Null);
-    match memory::trim_slots(&cache.memory, &cache.folder, Some(&path)) {
-        Ok(removed) if !removed.is_empty() => line["removed"] = removed.len().into(),
-        Ok(_) => {}
-        Err(e) => line["trim_error"] = format!("{e:#}").into(),
+    let removed = memory::trim_slots(&cache.memory, &cache.folder, Some(&path));
+    if let Some(n) = removed.as_ref().ok().map(Vec::len).filter(|&n| n > 0) {
+        line["removed"] = n.into();
+    }
+    // The conversations whose files the budget removed no longer have them.
+    if let Some(error) = turn.slots.trimmed(removed) {
+        line["trim_error"] = error.into();
     }
     Ok(())
-}
-
-/// The last conversation comes back as the engine starts: the log line's fields. A file the engine cannot restore is
-/// removed.
-pub(crate) fn restore_last(cache: &SlotCache, url: &str) -> Value {
-    let path = cache.folder.join(memory::last_file(&cache.model));
-    if !path.is_file() {
-        return json!({ "token": 0 });
-    }
-    match ask(url, "/slots/0?action=restore", &json!({ "filename": memory::last_file(&cache.model) }), Some(STATE), None) {
-        Ok(v) => {
-            touch(&path);
-            json!({ "token": v["n_restored"] })
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            json!({ "error": format!("{e:#}") })
-        }
-    }
-}
-
-/// The open conversation is saved as the engine stops: the log line. Only if a conversation has been served since the
-/// start (an engine that ran nothing leaves the file of the last time as it is), in a file of its own that replaces the
-/// last one only once the engine says it saved tokens.
-pub(crate) fn save_last(slot: &Slot, url: &str) -> Value {
-    let cache = &slot.cache;
-    let mut line = json!({ "event": "save", "model": cache.model });
-    if !slot.dirty() {
-        line["written"] = false.into();
-        line["reason"] = "no conversation since the start".into();
-        return line;
-    }
-    let t0 = Instant::now();
-    let (next, last) = (cache.folder.join(memory::pending_file(&cache.model)), cache.folder.join(memory::last_file(&cache.model)));
-    match ask(url, "/slots/0?action=save", &json!({ "filename": memory::pending_file(&cache.model) }), Some(STATE), None) {
-        Ok(v) => {
-            let n = v["n_saved"].as_u64().unwrap_or(0);
-            line["token"] = n.into();
-            line["bytes"] = v["n_written"].clone();
-            line["written"] = false.into();
-            if n > 0 {
-                match std::fs::rename(&next, &last) {
-                    Ok(()) => line["written"] = true.into(),
-                    Err(e) => line["error"] = format!("{}: {e}", last.display()).into(),
-                }
-            }
-            let _ = std::fs::remove_file(&next);
-            if let Err(e) = memory::trim_slots(&cache.memory, &cache.folder, Some(&last)) {
-                line["trim_error"] = format!("{e:#}").into();
-            }
-        }
-        Err(e) => {
-            line["error"] = format!("{e:#}").into();
-            let _ = std::fs::remove_file(&next);
-        }
-    }
-    line["ms"] = (t0.elapsed().as_millis() as u64).into();
-    line
 }
 
 /// The files too old and those over the space budget go (`memory::trim_slots`): when an engine starts.
@@ -289,16 +210,11 @@ pub(crate) fn trim(cache: &SlotCache) -> Option<String> {
     }
 }
 
-fn touch(path: &std::path::Path) {
-    if let Ok(f) = std::fs::File::options().write(true).open(path) {
-        let _ = f.set_modified(SystemTime::now());
-    }
-}
 
 /// A POST of JSON to the engine and its JSON reply; an error status is an error with the engine's words. `cancel`: the
 /// connection of the request this serves: if it closes first the engine's is closed too (the engine then stops the work)
 /// and the error is `ClientGone`. No `limit`: as long as it takes (a prompt read on a processor).
-fn ask(url: &str, path: &str, body: &Value, limit: Option<Duration>, cancel: Option<&TcpStream>) -> Result<Value> {
+pub(crate) fn ask(url: &str, path: &str, body: &Value, limit: Option<Duration>, cancel: Option<&TcpStream>) -> Result<Value> {
     let host = url.trim_start_matches("http://");
     let mut engine = TcpStream::connect(host).with_context(|| format!("connection to {host}"))?;
     let body = body.to_string();
@@ -428,25 +344,28 @@ mod tests {
             let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             (l.accept().unwrap().0, c)
         };
+        let (read, release) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
         let silent = std::thread::spawn(move || {
             let (mut s, _) = engine.accept().unwrap();
             let mut b = [0u8; 1024];
             let _ = s.read(&mut b);
-            // never answers, and does not notice that the other end is closed
-            std::thread::sleep(Duration::from_secs(3));
+            let _ = read.0.send(());
+            // never answers, and does not notice that the other end is closed, until the test lets it go
+            let let_go = release.1.recv_timeout(Duration::from_secs(30));
             drop(s);
+            let_go
         });
-        let started = Instant::now();
+        // The client goes once the engine has the request.
         let closer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+            read.1.recv().unwrap();
             drop(other_end);
         });
         let r = ask(&url, "/completion", &json!({}), None, Some(&client_end));
         assert!(r.unwrap_err().is::<ClientGone>());
-        assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+        assert!(!silent.is_finished(), "the request lasted until the engine gave up, it did not end when the client was gone");
+        release.0.send(()).unwrap();
         closer.join().unwrap();
-        silent.join().unwrap();
-        assert!(started.elapsed() > Duration::from_millis(200));
+        silent.join().unwrap().expect("the engine was let go");
     }
 
     #[test]

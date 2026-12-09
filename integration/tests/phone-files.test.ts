@@ -6,7 +6,7 @@
 //  - the arrow closes the view;
 //  - the globe, with nothing in the computer's panel, opens the last page the conversation wrote;
 //  - what the model menu says about each model (`/mango/models`) reaches the phone through the port.
-// Fake engine, no GPU, the port on 127.0.0.1 (`MANGO_PHONE_PC_ONLY`). Own ports (47693-47695). With `MC_PHOTOS=<folder>`
+// Fake engine, no GPU, the port on 127.0.0.1 (`MANGO_PHONE_PC_ONLY`). With `MANGO_TEST_SCREENSHOTS=<folder>`
 // it saves a photo (390 px wide). `bun test --cwd integration`, after `cargo build -p mango-code -p engine` in app/.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
@@ -14,9 +14,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { MangoCode, find } from "../client/mango-code";
-import { start, type Environment } from "./environment";
+import { b64, freePort, start, type Environment } from "./environment";
 
-const [AGENT, ENGINE, PHONE] = [47693, 47694, 47695];
+const PHONE = await freePort();
 const base = `http://127.0.0.1:${PHONE}`;
 
 let env: Environment;
@@ -25,7 +25,6 @@ let browser: any;
 let ui: any;
 let id = "";
 
-const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 const PDF = `%PDF-1.4
 1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
@@ -69,7 +68,7 @@ beforeAll(async () => {
       { tool: "write", arguments: { filePath: path.join(project, "site.html"), content: "<!doctype html><title>Site</title><h1>The site's page</h1>" } },
       { text: "Done." },
     ],
-    { window: true, env: { MANGO_AGENT_PORT: String(AGENT), MANGO_ENGINE_PORT: String(ENGINE), MANGO_PHONE_PC_ONLY: "1", MANGO_PHONE_PORT: String(PHONE) } },
+    { window: true, env: { MANGO_PHONE_PC_ONLY: "1", MANGO_PHONE_PORT: String(PHONE) } },
   );
   mc = new MangoCode((await find(env.data))!);
   id = await mc.createSession(env.project, { title: "telefono" });
@@ -100,7 +99,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await browser?.close();
   env?.close();
-  Bun.sleepSync(1500);
 });
 
 const open = async (name: string) => {
@@ -114,9 +112,9 @@ test("a picture opens full screen, from memory, drawn as a picture", async () =>
   await img.waitFor({ timeout: 20_000 });
   expect(await img.getAttribute("src")).toStartWith("blob:");
   await ui.waitForFunction(() => (document.querySelector('[data-component="phone-preview-image"]') as HTMLImageElement)?.naturalWidth === 240);
-  if (process.env.MC_PHOTOS) {
-    fs.mkdirSync(process.env.MC_PHOTOS, { recursive: true });
-    await ui.screenshot({ path: path.join(process.env.MC_PHOTOS, "picture-phone-390.png") });
+  if (process.env.MANGO_TEST_SCREENSHOTS) {
+    fs.mkdirSync(process.env.MANGO_TEST_SCREENSHOTS, { recursive: true });
+    await ui.screenshot({ path: path.join(process.env.MANGO_TEST_SCREENSHOTS, "picture-phone-390.png") });
   }
   await close();
   await img.waitFor({ state: "detached" });
@@ -157,7 +155,7 @@ test("the globe opens the last page the conversation wrote when the computer's p
   const frame = ui.frameLocator('[data-component="phone-preview"] iframe');
   await frame.locator("h1").waitFor({ timeout: 30_000 });
   expect(await frame.locator("h1").textContent()).toBe("The site's page");
-  if (process.env.MC_PHOTOS) await ui.screenshot({ path: path.join(process.env.MC_PHOTOS, "globo-telefono-390.png") });
+  if (process.env.MANGO_TEST_SCREENSHOTS) await ui.screenshot({ path: path.join(process.env.MANGO_TEST_SCREENSHOTS, "globo-telefono-390.png") });
   await close();
 }, 60_000);
 

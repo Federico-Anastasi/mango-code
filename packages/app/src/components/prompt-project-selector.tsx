@@ -51,6 +51,16 @@ function actionKey(server?: string) {
   return `${actionPrefix}${encodeURIComponent(server ?? "")}`
 }
 
+/** The listed project whose folder (or workspace) is the one the conversation will be made in. */
+export function shownProject(controls: Pick<PromptProjectControls, "available" | "directory" | "server">) {
+  const key = folderKey(controls.directory)
+  return controls.available.find(
+    (project) =>
+      (!project.server || project.server.key === controls.server) &&
+      (folderKey(project.worktree) === key || project.sandboxes?.some((sandbox) => folderKey(sandbox) === key)),
+  )
+}
+
 export function createPromptProjectController(input: {
   controls: Accessor<PromptProjectControls>
   onDone: () => void
@@ -59,17 +69,8 @@ export function createPromptProjectController(input: {
   const [store, setStore] = createStore({ open: false, search: "", active: "" })
   let searchRef: HTMLInputElement | undefined
 
-  const current = () => {
-    const key = folderKey(input.controls().directory)
-    return input
-      .controls()
-      .available.find(
-        (project) =>
-          (!project.server || project.server.key === input.controls().server) &&
-          (folderKey(project.worktree) === key || project.sandboxes?.some((sandbox) => folderKey(sandbox) === key)),
-      )
-  }
-  const selected = () => current() ?? input.controls().available[0]
+  const current = () => shownProject(input.controls())
+  const selected = () => current() ?? (input.controls().available.length ? { worktree: input.controls().directory } : undefined)
   const projects = () => {
     const search = store.search.trim().toLowerCase()
     if (!search) return input.controls().available

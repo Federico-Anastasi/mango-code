@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show } from "solid-js"
+import { createMemo, For, Show, type Signal } from "solid-js"
 import { DateTime } from "luxon"
 import { ProjectAvatar } from "@opencode-ai/ui/v2/project-avatar-v2"
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
@@ -22,9 +22,14 @@ import { folderKey } from "@/utils/path-key"
  * The Home on a phone: one column made for the thumb. The way to start a conversation, the projects as a row of buttons that
  * narrows the list, a search field and the conversations (the most recent first) as big rows; what a row can do is in its menu.
  */
-export function HomeMobile(props: { projects: HomeProjectsController; sessions: HomeSessionsController }) {
+export function HomeMobile(props: {
+  projects: HomeProjectsController
+  sessions: HomeSessionsController
+  /** The search text, kept by the Home: this view is made again when the screen turns. */
+  query: Signal<string>
+}) {
   const language = props.sessions.copy.language
-  const [query, setQuery] = createSignal("")
+  const [query, setQuery] = props.query
   const selection = props.projects.selection.value
   const server = createMemo(() =>
     props.projects.server.list().find((item) => ServerConnection.key(item) === selection().server),

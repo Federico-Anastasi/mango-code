@@ -10,7 +10,6 @@ import { usePlatform } from "./platform"
 import { Project } from "@opencode-ai/sdk/v2"
 import { Persist, persisted, removePersisted } from "@/utils/persist"
 import { folderKey } from "@/utils/path-key"
-import { moveToKept } from "@/utils/folder-state"
 import { decode64 } from "@/utils/base64"
 import { same } from "@/utils/same"
 import { createScrollPersistence, type SessionScroll } from "./layout-scroll"
@@ -24,25 +23,9 @@ import { closeSessionTab, openSessionTab, previewSessionTab, type SessionTabs } 
 
 export { createSessionKeyReader, ensureSessionKey, pruneSessionKeys }
 
-const AVATAR_COLOR_KEYS = ["pink", "mint", "orange", "purple", "cyan", "lime"] as const
-const DEFAULT_SIDEBAR_WIDTH = 344
 const DEFAULT_FILE_TREE_WIDTH = 200
 const DEFAULT_SESSION_WIDTH = 600
 const DEFAULT_REVIEW_PANEL_OPENED = false
-export type AvatarColorKey = (typeof AVATAR_COLOR_KEYS)[number]
-
-export function getAvatarColors(key?: string) {
-  if (key && AVATAR_COLOR_KEYS.includes(key as AvatarColorKey)) {
-    return {
-      background: `var(--avatar-background-${key})`,
-      foreground: `var(--avatar-text-${key})`,
-    }
-  }
-  return {
-    background: "var(--surface-info-base)",
-    foreground: "var(--text-base)",
-  }
-}
 
 type SessionView = {
   scroll: Record<string, SessionScroll>
@@ -164,17 +147,6 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
     const migrate = (value: unknown) => {
       if (!isRecord(value)) return value
 
-      const sidebar = value.sidebar
-      const migratedSidebar = (() => {
-        if (!isRecord(sidebar)) return sidebar
-        if (typeof sidebar.workspaces !== "boolean") return sidebar
-        return {
-          ...sidebar,
-          workspaces: {},
-          workspacesDefault: sidebar.workspaces,
-        }
-      })()
-
       const review = value.review
       const fileTree = value.fileTree
       const migratedFileTree = (() => {
@@ -229,7 +201,6 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
       })()
 
       if (
-        migratedSidebar === sidebar &&
         migratedReview === review &&
         migratedFileTree === fileTree &&
         migratedSessionTabs === value.sessionTabs &&
@@ -240,7 +211,6 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
 
       return {
         ...value,
-        sidebar: migratedSidebar,
         review: migratedReview,
         fileTree: migratedFileTree,
         sessionTabs: migratedSessionTabs,
@@ -252,12 +222,6 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
     const [store, setStore, _, ready] = persisted(
       { ...target, migrate },
       createStore({
-        sidebar: {
-          opened: false,
-          width: DEFAULT_SIDEBAR_WIDTH,
-          workspaces: {} as Record<string, boolean>,
-          workspacesDefault: false,
-        },
         review: {
           diffStyle: "split" as ReviewDiffStyle,
           panelOpened: DEFAULT_REVIEW_PANEL_OPENED,
@@ -269,9 +233,6 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
         },
         session: {
           width: DEFAULT_SESSION_WIDTH,
-        },
-        mobileSidebar: {
-          opened: false,
         },
         sessionTabs: {} as Record<string, SessionTabs>,
         sessionView: {} as Record<string, SessionView>,
@@ -482,17 +443,6 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
 
     const enriched = createMemo(() => server.projects.list().map(enrich))
 
-    // Projects that were saved twice, in two spellings of one folder, were merged: what the sidebar remembered of the other
-    // spelling goes to the one that stays.
-    createEffect(() => {
-      if (!ready()) return
-      const moved = moveToKept(
-        store.sidebar.workspaces,
-        enriched().flatMap((project) => [project.worktree, ...(project.sandboxes ?? [])]),
-      )
-      if (moved) setStore("sidebar", "workspaces", reconcile(moved))
-    })
-
     createEffect(() => {
       const projects = enriched()
       if (projects.length === 0) return
@@ -585,32 +535,6 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
           server.projects.move(directory, toIndex)
         },
       },
-      sidebar: {
-        opened: createMemo(() => store.sidebar.opened),
-        open() {
-          setStore("sidebar", "opened", true)
-        },
-        close() {
-          setStore("sidebar", "opened", false)
-        },
-        toggle() {
-          setStore("sidebar", "opened", (x) => !x)
-        },
-        width: createMemo(() => store.sidebar.width),
-        resize(width: number) {
-          setStore("sidebar", "width", width)
-        },
-        workspaces(directory: string) {
-          return () => store.sidebar.workspaces[directory] ?? store.sidebar.workspacesDefault ?? false
-        },
-        setWorkspaces(directory: string, value: boolean) {
-          setStore("sidebar", "workspaces", directory, value)
-        },
-        toggleWorkspaces(directory: string) {
-          const current = store.sidebar.workspaces[directory] ?? store.sidebar.workspacesDefault ?? false
-          setStore("sidebar", "workspaces", directory, !current)
-        },
-      },
       review: {
         diffStyle: createMemo(() => store.review?.diffStyle ?? "split"),
         setDiffStyle(diffStyle: ReviewDiffStyle) {
@@ -669,18 +593,6 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
             return
           }
           setStore("session", "width", width)
-        },
-      },
-      mobileSidebar: {
-        opened: createMemo(() => store.mobileSidebar?.opened ?? false),
-        show() {
-          setStore("mobileSidebar", "opened", true)
-        },
-        hide() {
-          setStore("mobileSidebar", "opened", false)
-        },
-        toggle() {
-          setStore("mobileSidebar", "opened", (x) => !x)
         },
       },
       pendingMessage: {

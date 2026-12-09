@@ -23,7 +23,7 @@ describe("a summary in the middle of the work", () => {
       msg_3: [text("msg_3", "This summary was put together from the work itself, not written by you")],
       msg_4: [text("msg_4", "Here are the six files.")],
     }
-    const rows = Timeline.constructMessageRows(user, (id) => parts[id] ?? [], messages, 0, "idle", false, true)
+    const rows = Timeline.constructMessageRows(user, (id) => parts[id] ?? [], messages, 0, "idle", false)
     const keys = rows.map(TimelineRow.key)
     expect(keys).toContain("summarized:msg_1:msg_3")
     const shown = rows.flatMap((row) =>
@@ -34,5 +34,48 @@ describe("a summary in the middle of the work", () => {
     const at = (key: string) => keys.findIndex((k) => k.startsWith(key))
     expect(at("assistant-part:msg_1")).toBeLessThan(at("summarized:"))
     expect(keys.findLastIndex((k) => k.startsWith("assistant-part:msg_1"))).toBeGreaterThan(at("summarized:"))
+  })
+})
+
+describe("a summary asked for in its own turn", () => {
+  const request = (extra: Record<string, unknown> = {}) => ({ id: "prt_request", type: "compaction", messageID: "msg_1", auto: true, ...extra }) as Part
+  const summarized = (rows: ReturnType<typeof Timeline.constructMessageRows>) =>
+    rows.filter((row) => row._tag === "Summarized" || (row._tag === "TurnDivider" && row.label === "compaction"))
+
+  test("the request and its summary are one row, not two", () => {
+    const parts: Record<string, Part[]> = { msg_1: [request()], msg_2: [text("msg_2", "## Objective")] }
+    const rows = Timeline.constructMessageRows(user, (id) => parts[id] ?? [], [assistant("msg_2", { summary: true, mode: "compaction" })], 0, "idle", false)
+    expect(summarized(rows).map(TimelineRow.key)).toEqual(["summarized:msg_1:msg_2"])
+  })
+
+  test("while the summary is not begun the request is the row", () => {
+    const rows = Timeline.constructMessageRows(user, (id) => (id === "msg_1" ? [request()] : []), [], 0, "busy", true)
+    expect(summarized(rows).map(TimelineRow.key)).toEqual(["turn-divider:msg_1:compaction"])
+  })
+
+  test("a context lowered below what the conversation needs is in the row", () => {
+    const parts: Record<string, Part[]> = { msg_1: [request({ lowered_to: 16_384 })], msg_2: [text("msg_2", "## Objective")] }
+    const done = Timeline.constructMessageRows(user, (id) => parts[id] ?? [], [assistant("msg_2", { summary: true })], 0, "idle", false)
+    expect(summarized(done)).toMatchObject([{ _tag: "Summarized", loweredTo: 16_384 }])
+    const begun = Timeline.constructMessageRows(user, (id) => (id === "msg_1" ? parts.msg_1! : []), [], 0, "busy", true)
+    expect(summarized(begun)).toMatchObject([{ _tag: "TurnDivider", loweredTo: 16_384 }])
+  })
+
+  test("a summary for any other reason has no number in its row", () => {
+    const parts: Record<string, Part[]> = { msg_1: [request()], msg_2: [text("msg_2", "## Objective")] }
+    const rows = Timeline.constructMessageRows(user, (id) => parts[id] ?? [], [assistant("msg_2", { summary: true })], 0, "idle", false)
+    expect(summarized(rows)).toMatchObject([{ _tag: "Summarized", loweredTo: undefined }])
+  })
+
+  test("a summary that failed is not a row that says it was made", () => {
+    const failed = assistant("msg_2", { summary: true, error: { name: "UnknownError", data: { message: "no" } } as never })
+    const rows = Timeline.constructMessageRows(user, (id) => (id === "msg_1" ? [request()] : []), [failed], 0, "idle", false)
+    expect(summarized(rows)).toEqual([])
+  })
+
+  test("a summary stopped by the user is not a row that says it was made", () => {
+    const stopped = assistant("msg_2", { summary: true, error: { name: "MessageAbortedError", data: { message: "stopped" } } as never })
+    const rows = Timeline.constructMessageRows(user, (id) => (id === "msg_1" ? [request()] : []), [stopped], 0, "idle", false)
+    expect(summarized(rows)).toEqual([])
   })
 })

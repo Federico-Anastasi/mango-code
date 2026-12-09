@@ -36,7 +36,7 @@ const assistantRow = (partID: string) =>
     previousAssistantPart: false,
   })
 const rows = [
-  new TimelineRow.UserMessage({ userMessageID: "msg_1", anchor: true }),
+  new TimelineRow.UserMessage({ userMessageID: "msg_1" }),
   assistantRow("prt_a"),
   assistantRow("prt_t"),
   new TimelineRow.TurnStats({ userMessageID: "msg_1" }),

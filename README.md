@@ -27,7 +27,7 @@
 
 Mango Code is a desktop app for Windows, with an HTTP interface and a one-shot command for other programs. The agent is a fork of
 [opencode](https://github.com/anomalyco/opencode); the models run on [llama.cpp](https://github.com/ggml-org/llama.cpp)
-and on two engines of our own derived from it; the pictures are drawn by
+and on four engines of our own derived from it; the pictures are drawn by
 [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). The app is in English and Italian.
 
 <p align="center">
@@ -47,13 +47,16 @@ and on two engines of our own derived from it; the pictures are drawn by
 - **Integrated graphics.** "Use for the models" in Settings › Computer lets the processor's integrated graphics run the
   models on the PC's memory. When a model does not fit there, or the start does not hold, it starts once on the
   processor and a line says so.
+- **Measure this computer.** "Measure" in Settings › Computer runs your models where Mango Code runs them (each card,
+  all of them, the processor) and shows how fast each one reads and writes, with advice you can apply and undo. Sending
+  the results is off until you turn it on: see [Sending the measures](#sending-the-measures).
 - **No waiting at start.** The app opens on the Home at once and loads the default model in the background; its name
   and what it is doing are in the top bar, where you can change it without waiting. A message sent before the model is
   ready waits and leaves by itself. If the model does not start, the app says why (also when another program is using
   a card's memory) and offers one that fits.
-- **Recommended models**, each with arguments tuned for it: Qwen3.6-35B-A3B (the default), Qwen3.8-27B, Ternary
+- **Recommended models**, each with arguments tuned for it: Qwen3.6-35B-A3B (the default), Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8-27B, Ternary
   Bonsai 2 27B, Qwen3.8-27B-TOQ-v1 (our 2-bit trellis quantization), LFM2.5-24B-A2B, Ling 3.0 Tiny
-  (small and fast, also on a laptop's processor), Qwen3.5-4B and Qwen3.5-2B (for 4 GB graphics cards). Most of them read images.
+  (small and fast, also on a laptop's processor), Mango Fusion 0.1 (Ling 3.0 Tiny with vision, experimental), Qwen3.5-4B and Qwen3.5-2B (for 4 GB graphics cards). Most of them read images.
 - **Other open models.** Search Hugging Face, paste a link or pick a GGUF file already on your PC: before adding it,
   the app tells you whether it fits in memory and whether its chat template handles tools and long conversations.
 - **Pictures, made on your PC.** The box of a conversation has a "Picture" side: describe a picture and Z-Image Turbo
@@ -75,8 +78,8 @@ and on two engines of our own derived from it; the pictures are drawn by
   every setting. For each model you choose where it runs, how many tokens it remembers, the style of its answers (or
   its six sampling values) and how it reasons, and you can put its files in another folder; for the computer,
   which graphics cards the models leave alone and the folder the models are kept in.
-- **Projects are git repositories**: a folder you open becomes one if it isn't (with an empty first commit), so every
-  change the agent makes can be seen and undone. Never in a folder too broad to be a project (your user folder,
+- **Projects are git repositories**: a folder you open becomes one if it isn't (with an empty first commit), so you can
+  see what the agent changed, and undo what its file tools did. Never in a folder too broad to be a project (your user folder,
   Desktop, Documents, Downloads, OneDrive, a drive root: the app says so and offers a subfolder), nor in a folder that
   holds other repositories.
 - **Built-in tools**: a browser the agent drives in the app's preview panel (or in your own Chrome), web search, Word,
@@ -172,12 +175,33 @@ The models run on your computer: your files, your prompts and the model's answer
 - **A server you add** in Settings › Connections › "Use a server": the conversation goes to that server, with its key if you gave one.
 - **"Report a problem"**, only when you click Send: the logs, the PC details and, if you leave the switch on, a
   screenshot of the window. Your user name, PC name, emails, network addresses and keys are removed before sending.
+- **Sending the measures**, only when you turn it on (Settings › Computer): the speeds measured on your computer, with its
+  hardware, go to our server in Germany. See below.
+
+### Sending the measures
+
+Off until you turn it on, and you can turn it off at any time; before you turn it on, the app shows the lines that would go
+(Settings › Computer › "What we send").
+
+- **What goes**: for each speed measured, the computer's hardware (processor, memory, graphics cards and their driver
+  versions, Windows build), the model (its name only if it is one of the catalog's), the engine, where it ran, the context
+  and the speeds, with the day. No name, account, computer name, path, file, conversation text or identifier of the
+  computer or of the installation. The full list of fields is in [docs/measures-privacy.md](docs/measures-privacy.md).
+- **Where**: a server in Germany, hosted by Hetzner. It keeps each line as sent and the moment it arrived; it does not keep
+  your IP address, which it only uses (scrambled with a key held in memory) to limit the requests of one address.
+- **Public, without an end date**: anyone can search the lines by exact hardware. If your hardware is rare, someone who knows
+  you have it can recognise it. Turning the sending off stops what comes next; it does not delete what was sent, because
+  nothing in a line tells which are yours.
+- **Basis and rights**: your consent, which turning the switch off withdraws. The data controller is Federico Anastasi; how to
+  ask about your data is in [docs/measures-privacy.md](docs/measures-privacy.md) (also in
+  [Italian](docs/measures-privacy.it.md)); the app links to it as <https://ciaomango.com/mango-code/measures/privacy>.
 
 Access from your phone and sharing the engine with your other PCs are off by default. What the app protects, and what it does not: [SECURITY.md](SECURITY.md).
 
 ## Build from source
 
-Requirements: Windows, git, Bun 1.4.4 or later, Rust and Node.js 24 or later (an older npm does not accept the lock files).
+Requirements: Windows, git, Bun 1.4.4 or later, Rust, tauri-cli 2.13.0 (`cargo install tauri-cli --version 2.13.0 --locked`)
+and Node.js 24 or later (an older npm does not accept the lock files).
 
 ```powershell
 npm ci --prefix launcher; npm ci --prefix launcher/opencode-home   # the node packages of the resources
@@ -186,8 +210,8 @@ app\scripts\build.ps1             # the desktop app's installer
 ```
 
 The engines and the models are not part of the build (the models alone are ~60 GB): the app's first run downloads what a
-model needs. Building our two engine forks from source is only for whoever works on them
-(`app\scripts\build-engines.ps1 prism|toq`, which also needs CMake, Ninja, Visual Studio with the C++ tools, the CUDA 12
+model needs. Building the forks `prism`, `prism2` and `toq` from source is only for whoever works on them
+(`app\scripts\build-engines.ps1 prism|prism2|toq`, which also needs CMake, Ninja, Visual Studio with the C++ tools, the CUDA 12
 toolkit and clang-cl). Details: [`app/README.md`](app/README.md) for the app, [`launcher/MANGO-CODE.md`](launcher/MANGO-CODE.md)
 for what it installs as resources.
 How to contribute and run the tests: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -205,8 +229,6 @@ mango-code/
 ├── suite/        the look shared by the Mango apps: colors, fonts, marks
 └── docs/         the integration contract
 ```
-
-The root also holds the rest of opencode's tree (`script/`, `infra/`, `nix/`, ...) as it is upstream.
 
 ## License
 

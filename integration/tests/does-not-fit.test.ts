@@ -2,13 +2,13 @@
 // in its name, and the conversation shows the plan's sentence at once (what happened, what to do), without the
 // retries the agent makes for transient errors. Fake engine, no GPU used.
 // `bun test --cwd integration tests/does-not-fit.test.ts`, after `cargo build -p mango-code -p engine` in app/.
-// The screenshot is kept in the environment's folder, or in the one `MANGO_TEST_SCREENSHOTS` names.
+// The screenshot is kept in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import { MangoCode, find } from "../client/mango-code";
-import { saveScreenshot, start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { b64, photo, start, type Environment } from "./environment";
+import { windowPage, type Page } from "./cdp";
 
 // The Italian sentence of the plan.
 const SENTENCE = "non ci sta in questo computer";
@@ -17,21 +17,16 @@ let env: Environment;
 let mc: MangoCode;
 let p: Page;
 
-const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 
 beforeAll(async () => {
   env = await start([{ text: "ok" }], { window: true, otherModels: ["huge"], bytes: { huge: 10 * 2 ** 40 } });
   mc = new MangoCode((await find(env.data))!);
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent));
+  p = await windowPage(env.cdp!, env.agent);
 }, 200_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 test("the selector says the model does not fit", async () => {
@@ -62,8 +57,7 @@ test("chosen in the web UI, the conversation shows at once why it does not start
     await Bun.sleep(500);
     text = await p.evaluate("document.body.innerText");
   }
-  const r = await p.send("Page.captureScreenshot", { format: "png" });
-  saveScreenshot(env, "mango-does-not-fit", r.result.data);
+  await photo(p, "mango-does-not-fit");
   expect(text).toContain(`Il modello «Model huge» ${SENTENCE}`);
   expect(text).toContain("Scegli un modello più piccolo.");
   // The engine stays on the previous model, and the manager's state says why.

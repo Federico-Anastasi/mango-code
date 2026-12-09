@@ -17,6 +17,7 @@ use serde_json::json;
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
+    mango_common::load_failure::children_fail_quietly();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut points = vec!["1k".to_string(), "32k".into(), "64k".into()];
     let mut token = 256u32;
@@ -58,9 +59,7 @@ fn main() -> Result<()> {
         // The bench is not a conversation: it neither restores the one the user left open nor saves its own text over it.
         Box::new(move |k, port, excluded| {
             let mut plan = engine_cfg::plan_excluding(&p, Some(k), port, excluded)?;
-            plan.spec.startup_post = None;
-            plan.spec.shutdown_post = None;
-            plan.slots = None;
+            plan.not_a_conversation();
             Ok(plan)
         }),
         Box::new(engine_cfg::gpu_memory),

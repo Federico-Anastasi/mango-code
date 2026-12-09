@@ -7,7 +7,7 @@ import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { ProgressBarV2 } from "@opencode-ai/ui/v2/progress-bar-v2"
 import { useLanguage } from "@/context/language"
 import { failureText, useMango } from "@/context/mango"
-import { noModel } from "@/utils/mango-state"
+import { noModel, processorEngineComing, processorOffer } from "@/utils/mango-state"
 import { uiStorage } from "@/utils/ui-storage"
 import { showToast } from "@/utils/toast"
 import { MangoNotice } from "./mango-notice"
@@ -68,6 +68,7 @@ export function MangoStatusLine() {
         downloaded: mango.downloaded(),
         justReady: showReady(mango.justReady()),
         empty: noModel(state, mango.catalog()),
+        coming: processorEngineComing(state, mango.catalog()),
       },
       language,
     )
@@ -76,6 +77,8 @@ export function MangoStatusLine() {
     const value = line()
     return value?.kind === "failed" ? value.proposal : null
   }
+  // only the app on the PC changes where a model runs
+  const processor = () => mango.bridge()?.models && processorOffer(mango.state(), mango.catalog())
   const progress = () => {
     const value = line()
     return value?.kind === "text" ? value.progress : undefined
@@ -110,6 +113,18 @@ export function MangoStatusLine() {
             <ButtonV2 size="small" variant="ghost" data-action="mango-retry" onClick={() => act(() => mango.retry())}>
               {language.t("mango.action.retry")}
             </ButtonV2>
+            <Show when={processor()}>
+              {(entry) => (
+                <ButtonV2
+                  size="small"
+                  variant="ghost"
+                  data-action="mango-use-processor"
+                  onClick={() => act(() => mango.runOnProcessor(entry().key))}
+                >
+                  {language.t("mango.action.processor")}
+                </ButtonV2>
+              )}
+            </Show>
           </Show>
           <Show when={current().kind === "empty"}>
             <ButtonV2 size="small" variant="neutral" data-action="mango-choose-model" onClick={mango.openModels}>

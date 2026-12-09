@@ -12,8 +12,8 @@ use std::path::Path;
 const SCALAR_SIZE: [u64; 13] = [1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8];
 const T_STRING: u32 = 8;
 const T_ARRAY: u32 = 9;
-/// The integer types (u8, i8, u16, i16, u32, i32, u64, i64).
-const INT_TYPES: [u32; 8] = [0, 1, 2, 3, 4, 5, 10, 11];
+/// The integer types (u8, i8, u16, i16, u32, i32, u64, i64) and the boolean, which a vector keeps as 0 and 1.
+const INT_TYPES: [u32; 9] = [0, 1, 2, 3, 4, 5, 7, 10, 11];
 const DEFAULT_ALIGNMENT: u64 = 32;
 /// Strings longer than this (tokenizer tables in JSON) aren't needed and are skipped.
 const MAX_STRING: u64 = 1 << 20;
@@ -27,7 +27,8 @@ pub struct GgufHeader {
     pub ints: HashMap<String, u64>,
     /// String metadata up to 1 MiB: the conversation format (`tokenizer.chat_template`), the name.
     pub strings: HashMap<String, String>,
-    /// Metadata that is an integer vector with one value per layer (the KV heads of a mixed model).
+    /// Metadata that is an integer or boolean vector with one value per layer (the KV heads of a mixed model, the layers
+    /// with a sliding window).
     pub vectors: HashMap<String, Vec<u64>>,
     /// (name, bytes) of each tensor.
     pub tensors: Vec<(String, u64)>,
@@ -42,6 +43,13 @@ impl GgufHeader {
         self.dims.extend(piece.dims);
     }
 
+    /// The piece holds only tensors that the engine keeps on the processor and reads from the disk as it needs them, never
+    /// on a card: the per-layer embedding table that llama.cpp loads from a piece of its own. The same table inside a file
+    /// with the rest of the model goes where the rest goes.
+    pub fn stays_on_cpu(&self) -> bool {
+        !self.tensors.is_empty() && self.tensors.iter().all(|(name, _)| name == "per_layer_token_embd.weight")
+    }
+
     /// An integer metadata of the architecture (`block_count` for `<arch>.block_count`).
     fn int_opt(&self, k: &str) -> Option<u64> {
         self.ints.get(&format!("{}.{k}", self.arch)).copied()
@@ -49,6 +57,33 @@ impl GgufHeader {
 
     fn int(&self, k: &str) -> Result<u64> {
         self.int_opt(k).with_context(|| format!("{}.{k} is missing from the header", self.arch))
+    }
+
+    /// The cache slots llama.cpp makes for a model of `n_block` layers, each as the number of the layer whose numbers it
+    /// takes: the layers themselves and, in a model that repeats some (`loop.start` to `loop.end`, `loop.count` times, or
+    /// the whole stack `num_loops` times), one more slot for every pass. The passes share the weights and each keeps its own
+    /// cache. The engine needs all three `loop` keys, so a header with only some of them can't be counted. The repeated
+    /// slots stop at `MAX_BLOCKS`: an absurd count stays large, never small.
+    fn cache_slots(&self, n_block: usize) -> Result<Vec<usize>> {
+        let mut slots: Vec<usize> = (0..n_block).collect();
+        let extra: Vec<usize> = match (self.int_opt("loop.start"), self.int_opt("loop.end"), self.int_opt("loop.count")) {
+            (Some(start), Some(end), Some(count)) => {
+                anyhow::ensure!(start < end && end <= n_block as u64 && count >= 1, "{}.loop {start}..{end} repeated {count} times does not fit the {n_block} layers", self.arch);
+                let (start, span) = (start as usize, end - start);
+                let extra = (count - 1).saturating_mul(span).min(MAX_BLOCKS) as usize;
+                (0..extra).map(|i| start + i % span as usize).collect()
+            }
+            (None, None, None) => match self.int_opt("num_loops").filter(|&c| c > 1 && n_block > 0) {
+                Some(count) => {
+                    let extra = (count - 1).saturating_mul(n_block as u64).min(MAX_BLOCKS) as usize;
+                    (0..extra).map(|i| i % n_block).collect()
+                }
+                None => Vec::new(),
+            },
+            _ => bail!("{}.loop is described by only some of loop.start, loop.end and loop.count", self.arch),
+        };
+        slots.extend(extra);
+        Ok(slots)
     }
 
     /// The value of layer `il` of a metadata: from the vector if the model has one, otherwise the scalar.
@@ -142,7 +177,7 @@ fn skip_vector<R: Read + Seek>(r: &mut R, et: u32, n: u64, len: u64) -> Result<(
     }
 }
 
-/// A metadata vector: if they are integers in small quantity (one per layer) it is kept, otherwise skipped.
+/// A metadata vector: if they are integers or booleans in small quantity (one per layer) it is kept, otherwise skipped.
 fn read_vector<R: Read + Seek>(r: &mut R, key: String, vectors: &mut HashMap<String, Vec<u64>>, len: u64) -> Result<()> {
     let et = u32_(r)?;
     let n = u64_(r)?;
@@ -161,6 +196,7 @@ fn read_int<R: Read>(r: &mut R, ty: u32) -> Result<Option<u64>> {
     let v = u64::from_le_bytes(b);
     Ok(match ty {
         0 | 2 | 4 | 10 => Some(v),
+        7 => Some(u64::from(v != 0)),
         1 => (v as i8 >= 0).then_some(v),
         3 => (v as i16 >= 0).then_some(v),
         5 => (v as i32 >= 0).then_some(v),
@@ -387,11 +423,14 @@ pub fn read_shape(path: &Path, ctk: &str, ctv: &str) -> Result<ModelShape> {
 /// How much memory a model asks beyond the weights, as the catalog says it (`memory`), and the context it holds.
 #[derive(Debug, PartialEq, Eq)]
 pub struct GgufMemory {
-    /// K+V cache per token at f16, full-attention layers only.
+    /// K+V cache per token at f16, of the layers that look at the whole context.
     pub kv_kib_token: u64,
-    /// Fixed state of the recurrent layers.
+    /// What does not grow with the context: the state of the recurrent layers and the window of the layers that have one.
     pub state_mib: u64,
     pub ctx_max: Option<u32>,
+    /// The model repeats some of its layers: split over cards, official llama.cpp gives it compute buffers that the count of
+    /// the weights and the cache knows nothing of, so only the engine says whether a split fits (`fit_check`).
+    pub looped: bool,
     /// The numbers are an estimate, because the header lacks something the count needs (an architecture the count
     /// doesn't know yet, a missing field): what is missing, in technical words. `None` when they are counted.
     pub estimated: Option<String>,
@@ -404,22 +443,32 @@ const WIDEST_EMBEDDING: u64 = 8192;
 const STATE_VALUES_PER_WIDTH: u64 = 1024;
 /// More layers than any model has: a `block_count` beyond this, or beyond the layers the tensors name, is not believed.
 const MAX_BLOCKS: u64 = 4096;
+/// The cells a sliding-window cache holds besides the window: the engine's batch (`-ub`, 512 unless an argument says
+/// otherwise; the plan passes none).
+const ENGINE_BATCH: u64 = 512;
 /// The numbers beyond which a header is absurd: they stay this large (the model fits nowhere) without making the
 /// plan's arithmetic overflow.
 const MAX_KV_KIB_TOKEN: u64 = 1 << 30;
 const MAX_STATE_MIB: u64 = 1 << 30;
 
-/// The memory any model asks beyond the weights, from its header. With an f16 cache and no sliding windows: the
-/// estimate is on the high side. What the header doesn't let count takes the most a layer can ask (an attention
-/// layer: `attention_bound`; a recurrent one: `STATE_VALUES_PER_WIDTH`), and `estimated` says what was missing.
+/// What a layer or a state that the header does not let count takes instead, and what was missing (the first of them).
+fn known<T>(missing: &mut Option<String>, counted: Result<T>, bound: impl FnOnce() -> T) -> T {
+    counted.unwrap_or_else(|e| {
+        missing.get_or_insert_with(|| format!("{e:#}"));
+        bound()
+    })
+}
+
+/// The memory any model asks beyond the weights, from its header. With an f16 cache: the estimate is on the high side.
+/// A layer with a sliding window (`attention.sliding_window` and `attention.sliding_window_pattern`, which says which
+/// layers have it: one value per layer, or a period as in llama.cpp's `set_swa_pattern`, where the last layer of every
+/// `n` is full and `0` means all have the window) asks a fixed amount, the window and the engine's batch, not an amount for each token; the layers a
+/// looped model repeats each ask their own cache (`GgufHeader::cache_slots`). A model that gives a window without
+/// saying which layers have it counts them all as full. What the header doesn't let count takes the most a layer can ask
+/// (an attention layer: `attention_bound`; a recurrent one: `STATE_VALUES_PER_WIDTH`), and `estimated` says what was
+/// missing.
 pub fn model_memory(h: &GgufHeader) -> GgufMemory {
     let mut missing: Option<String> = None;
-    let mut known = |counted: Result<u64>, bound: &dyn Fn() -> u64| {
-        counted.unwrap_or_else(|e| {
-            missing.get_or_insert_with(|| format!("{e:#}"));
-            bound()
-        })
-    };
     let width = || h.int_opt("embedding_length").unwrap_or(WIDEST_EMBEDDING);
     // The layers the tensors name; without a believable `block_count`, those are the layers.
     let named = h.tensors.iter().filter_map(|(n, _)| n.strip_prefix("blk.")?.split_once('.')?.0.parse::<u64>().ok()).filter(|&il| il < MAX_BLOCKS).max().map_or(0, |m| m + 1);
@@ -427,23 +476,48 @@ pub fn model_memory(h: &GgufHeader) -> GgufMemory {
         anyhow::ensure!(n <= named, "{}.block_count is {n}, beyond the {named} layers the tensors name", h.arch);
         Ok(n)
     });
-    let n_block = known(block_count, &|| named) as usize;
+    let n_block = known(&mut missing, block_count, || named) as usize;
     let n_mtp = h.int_opt("nextn_predict_layers").unwrap_or(0);
-    let n_layers = known((n_block as u64).checked_sub(n_mtp).context("more MTP layers than layers"), &|| n_block as u64) as usize;
+    let n_layers = known(&mut missing, (n_block as u64).checked_sub(n_mtp).context("more MTP layers than layers"), || n_block as u64) as usize;
     let recurrent = recurrent_layers(h, n_layers);
-    let n_recurrent = recurrent.iter().filter(|&&r| r).count() as u64;
-    let mut kv_bytes: u64 = 0;
-    for il in (0..n_block).filter(|&il| !recurrent.get(il).copied().unwrap_or(false)) {
+    let is_recurrent = |il: usize| recurrent.get(il).copied().unwrap_or(false);
+    let window = h.int_opt("attention.sliding_window").filter(|&w| w > 0);
+    let pattern = h.vectors.get(&format!("{}.attention.sliding_window_pattern", h.arch));
+    let period = h.int_opt("attention.sliding_window_pattern");
+    let has_window = |il: usize| {
+        window.is_some()
+            && match (pattern, period) {
+                (Some(p), _) => p.get(il) == Some(&1),
+                (None, Some(n)) => n == 0 || (il as u64) % n < n - 1,
+                (None, None) => false,
+            }
+    };
+    let slots = known(&mut missing, h.cache_slots(n_block), || (0..n_block).collect());
+    // A repeated recurrent layer keeps its own state, like a repeated attention layer its own cache.
+    let n_recurrent = slots.iter().filter(|&&il| is_recurrent(il)).count() as u64;
+    let (mut kv_bytes, mut window_bytes): (u64, u64) = (0, 0);
+    for &il in &slots {
+        if is_recurrent(il) {
+            continue;
+        }
         // A vector of KV heads with 0 says that layer has no attention (short convolution).
         if h.per_layer("attention.head_count_kv", il) != Some(0) {
-            kv_bytes = kv_bytes.saturating_add(known(layer_cache(h, il, "f16", "f16"), &|| attention_bound(h, il, width())));
+            let layer = known(&mut missing, layer_cache(h, il, "f16", "f16"), || attention_bound(h, il, width()));
+            if has_window(il) {
+                window_bytes = window_bytes.saturating_add(layer);
+            } else {
+                kv_bytes = kv_bytes.saturating_add(layer);
+            }
         }
     }
-    let state = if n_recurrent > 0 { n_recurrent.saturating_mul(known(layer_state(h), &|| width().saturating_mul(STATE_VALUES_PER_WIDTH * 4))) } else { 0 };
+    let state = if n_recurrent > 0 { n_recurrent.saturating_mul(known(&mut missing, layer_state(h), || width().saturating_mul(STATE_VALUES_PER_WIDTH * 4))) } else { 0 };
+    // `llama_kv_cache_iswa`: the window of one sequence and a batch, padded to 256 cells
+    let cells = window.map_or(0, |w| w.saturating_add(ENGINE_BATCH).next_multiple_of(256));
     GgufMemory {
         kv_kib_token: kv_bytes.div_ceil(1024).min(MAX_KV_KIB_TOKEN),
-        state_mib: state.div_ceil(1 << 20).min(MAX_STATE_MIB),
+        state_mib: state.saturating_add(window_bytes.saturating_mul(cells)).div_ceil(1 << 20).min(MAX_STATE_MIB),
         ctx_max: h.int_opt("context_length").and_then(|c| u32::try_from(c).ok()),
+        looped: slots.len() > n_block,
         estimated: missing,
     }
 }
@@ -567,6 +641,22 @@ mod tests {
         assert_eq!(active_permille(&read_header(&p).unwrap()), None, "no experts");
     }
 
+    /// llama.cpp keeps a piece that holds only the per-layer embedding table on the processor, read from the disk row by row:
+    /// no other piece, and no file that holds the table with the rest, is taken off the cards.
+    #[test]
+    fn a_piece_with_only_the_per_layer_table_stays_on_the_cpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("piece.gguf");
+        let piece = |tensors: &[(&str, u64)]| {
+            test_util::write_with(&p, "", &[("split.no", 1)], &[], &[], tensors);
+            parse_piece(std::io::BufReader::new(File::open(&p).unwrap()), p.metadata().unwrap().len()).unwrap().stays_on_cpu()
+        };
+        assert!(piece(&[("per_layer_token_embd.weight", 4096)]));
+        assert!(!piece(&[("blk.2.ssm_out.weight", 400), ("blk.3.attn_k.weight", 600)]));
+        assert!(!piece(&[("blk.2.ssm_out.weight", 400), ("per_layer_token_embd.weight", 4096)]), "the table with other tensors goes where they go");
+        assert!(!piece(&[]), "a piece without tensors holds nothing");
+    }
+
     #[test]
     fn reads_shape_and_sizes() {
         let dir = tempfile::tempdir().unwrap();
@@ -635,7 +725,7 @@ mod tests {
         assert_eq!(h.strings["general.name"], "Test 4B");
         let m = model_memory(&h);
         // 8 KV heads x (80 + 80) x 2 bytes = 2560 B per layer and token, x 36 layers = 90 KiB
-        assert_eq!(m, GgufMemory { kv_kib_token: 90, state_mib: 0, ctx_max: Some(40960), estimated: None });
+        assert_eq!(m, GgufMemory { kv_kib_token: 90, state_mib: 0, ctx_max: Some(40960), looped: false, estimated: None });
     }
 
     #[test]
@@ -863,6 +953,7 @@ mod tests {
             let h = read_header(Path::new(f)).unwrap();
             let truth = model_memory(&h);
             assert!(truth.estimated.is_none(), "{f}: {truth:?}");
+            println!("{f}: {truth:?}");
             let prefix = format!("{}.", h.arch);
             let keys: Vec<String> = h.ints.keys().chain(h.vectors.keys()).filter(|k| k.starts_with(&prefix)).cloned().collect();
             let mut estimated = 0;
@@ -927,5 +1018,117 @@ mod tests {
         assert_eq!((piece.arch.as_str(), piece.tensors.as_slice()), ("", [("blk.7.ssm_a".to_string(), 64)].as_slice()));
         let e = parse_header(std::io::Cursor::new(&bytes), bytes.len() as u64).unwrap_err();
         assert!(e.to_string().contains("general.architecture"), "{e:#}");
+    }
+
+    /// A header as the loader reads it, without a file: architecture `x`, the integers and vectors given, and `layers`
+    /// attention layers (8 KV heads of 128 on keys and values: 4 KiB per token at f16).
+    fn header(ints: &[(&str, u64)], vectors: &[(&str, Vec<u64>)], layers: usize) -> GgufHeader {
+        let kv = [("block_count", layers as u64), ("attention.head_count", 24), ("attention.head_count_kv", 8), ("attention.key_length", 128), ("attention.value_length", 128)];
+        GgufHeader {
+            arch: "x".into(),
+            ints: kv.iter().chain(ints).map(|(k, v)| (format!("x.{k}"), *v)).collect(),
+            strings: HashMap::new(),
+            vectors: vectors.iter().map(|(k, v)| (format!("x.{k}"), v.clone())).collect(),
+            tensors: (0..layers).map(|il| (format!("blk.{il}.attn_k.weight"), 10)).collect(),
+            dims: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_boolean_vector_is_kept_like_an_integer_one() {
+        let flags = [7u32.to_le_bytes().as_slice(), 3u64.to_le_bytes().as_slice(), &[1, 0, 1]].concat();
+        let bytes = raw(0, &[("general.architecture", T_STRING, [1u64.to_le_bytes().as_slice(), b"x"].concat()), ("x.flags", T_ARRAY, flags)]);
+        let h = parse_piece(std::io::Cursor::new(&bytes), bytes.len() as u64).unwrap();
+        assert_eq!(h.vectors["x.flags"], [1, 0, 1]);
+    }
+
+    /// The layers with a sliding window ask a fixed amount, and the repeated layers of a looped model each ask their own
+    /// cache: the shape of Inkling 2 Mini (24 layers, the full ones at every sixth, layers 6 to 17 three times).
+    #[test]
+    fn a_looped_model_with_sliding_windows_counts_its_full_slots_per_token_and_its_windows_once() {
+        let pattern: Vec<u64> = [1, 1, 1, 1, 1, 0].repeat(4);
+        let ints = [("attention.sliding_window", 1024), ("loop.start", 6), ("loop.end", 18), ("loop.count", 3)];
+        let m = model_memory(&header(&ints, &[("attention.sliding_window_pattern", pattern)], 24));
+        // 4 full layers in the file and 2 in each of the 2 repeated passes: 8 slots of 4 KiB
+        assert_eq!(m.kv_kib_token, 32);
+        // 40 slots with a window of 1024 + 512 cells of 4 KiB: 240 MiB
+        assert_eq!((m.state_mib, m.estimated), (240, None));
+    }
+
+    #[test]
+    fn a_sliding_window_layer_does_not_grow_with_the_context() {
+        let pattern: Vec<u64> = [1, 1, 1, 1, 1, 0].repeat(2);
+        let m = model_memory(&header(&[("attention.sliding_window", 4096)], &[("attention.sliding_window_pattern", pattern)], 12));
+        // 2 full layers; 10 windows of 4096 + 512 cells of 4 KiB: 180 MiB
+        assert_eq!((m.kv_kib_token, m.state_mib, m.estimated), (8, 180, None));
+    }
+
+    /// A window the header gives without saying which layers have it is not guessed: every layer counts as a full one.
+    #[test]
+    fn a_window_without_the_layers_that_have_it_counts_every_layer_as_full() {
+        let m = model_memory(&header(&[("attention.sliding_window", 4096)], &[], 12));
+        assert_eq!((m.kv_kib_token, m.state_mib, m.estimated), (48, 0, None));
+    }
+
+    /// A model that repeats layers says so, and one that does not, or repeats the stack once, does not.
+    #[test]
+    fn a_model_that_repeats_layers_is_looped() {
+        assert!(model_memory(&header(&[("loop.start", 2), ("loop.end", 4), ("loop.count", 3)], &[], 6)).looped);
+        assert!(model_memory(&header(&[("num_loops", 3)], &[], 4)).looped);
+        assert!(!model_memory(&header(&[("num_loops", 1)], &[], 4)).looped);
+        assert!(!model_memory(&header(&[], &[], 4)).looped);
+    }
+
+    #[test]
+    fn repeated_layers_each_ask_their_own_cache() {
+        // layers 2 and 3 of 6, 3 times: 4 more slots
+        let m = model_memory(&header(&[("loop.start", 2), ("loop.end", 4), ("loop.count", 3)], &[], 6));
+        assert_eq!((m.kv_kib_token, m.estimated), (40, None));
+        // the whole stack of 4 layers, 3 times
+        let m = model_memory(&header(&[("num_loops", 3)], &[], 4));
+        assert_eq!((m.kv_kib_token, m.estimated), (48, None));
+        let m = model_memory(&header(&[("num_loops", 1)], &[], 4));
+        assert_eq!(m.kv_kib_token, 16);
+    }
+
+    #[test]
+    fn a_window_period_marks_all_but_the_last_layer_of_every_period_and_zero_marks_them_all() {
+        // period 6 on 12 layers, as `set_swa_pattern`: layers 5 and 11 are full
+        let m = model_memory(&header(&[("attention.sliding_window", 4096), ("attention.sliding_window_pattern", 6)], &[], 12));
+        assert_eq!((m.kv_kib_token, m.state_mib, m.estimated), (8, 180, None));
+        let m = model_memory(&header(&[("attention.sliding_window", 4096), ("attention.sliding_window_pattern", 0)], &[], 12));
+        assert_eq!((m.kv_kib_token, m.state_mib), (0, 216));
+        let m = model_memory(&header(&[("attention.sliding_window", 4096), ("attention.sliding_window_pattern", 1)], &[], 12));
+        assert_eq!((m.kv_kib_token, m.state_mib), (48, 0));
+    }
+
+    #[test]
+    fn a_loop_with_only_some_of_its_keys_is_an_estimate_that_says_so() {
+        let m = model_memory(&header(&[("loop.start", 2), ("loop.end", 4)], &[], 6));
+        assert!(m.estimated.as_deref().is_some_and(|e| e.contains("only some of loop.start")), "{m:?}");
+    }
+
+    #[test]
+    fn a_repeated_recurrent_layer_keeps_its_own_state() {
+        let mut once = header(&[("ssm.state_size", 128), ("ssm.inner_size", 6144), ("ssm.conv_kernel", 4), ("ssm.group_count", 16)], &[], 4);
+        once.tensors.push(("blk.1.ssm_out.weight".into(), 10));
+        let mut looped = once.clone();
+        looped.ints.extend([("x.loop.start".to_string(), 0), ("x.loop.end".to_string(), 2), ("x.loop.count".to_string(), 3)]);
+        // layer 1 is recurrent; the loop runs it twice more, so its state is there three times
+        let (one, three) = (model_memory(&once).state_mib, model_memory(&looped).state_mib);
+        assert!(one > 0 && three >= 3 * one - 2 && three <= 3 * one, "{one} {three}");
+    }
+
+    /// A loop the layers cannot hold is an estimate that says so; one with absurd passes stays large, never small, and
+    /// does not allocate for them.
+    #[test]
+    fn a_loop_that_does_not_fit_the_layers_is_an_estimate_and_an_absurd_one_stays_large() {
+        let m = model_memory(&header(&[("loop.start", 4), ("loop.end", 2), ("loop.count", 3)], &[], 6));
+        assert!(m.estimated.as_deref().is_some_and(|e| e.contains("x.loop")), "{m:?}");
+        assert_eq!(m.kv_kib_token, 24);
+        let m = model_memory(&header(&[("loop.start", 1), ("loop.end", 2), ("loop.count", u32::MAX.into())], &[], 6));
+        assert_eq!((m.kv_kib_token, m.estimated), ((6 + MAX_BLOCKS as u64) * 4, None));
+        let m = model_memory(&header(&[("num_loops", u64::MAX)], &[], 6));
+        assert_eq!(m.kv_kib_token, (6 + MAX_BLOCKS as u64) * 4);
     }
 }

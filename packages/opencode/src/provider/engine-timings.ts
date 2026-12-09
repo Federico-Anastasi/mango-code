@@ -4,6 +4,8 @@
 // `eval time`). The ai-sdk provider does not keep them: this extractor collects them and hands them over as
 // end-of-step metadata, which the processor saves on the message.
 
+import { speedChanged } from "./engine-speed-changes"
+
 export type EngineTimings = {
   promptTokens: number
   promptMs: number
@@ -20,10 +22,16 @@ export type EngineLive = EngineTimings & { updatedAt: number }
  */
 export type EngineReading = { doneTokens: number; totalTokens: number; ms: number }
 
-// After this much silence a stream is considered closed (cancelled by the user or crashed).
-const STALE_MS = 5000
-
 let live: EngineLive | undefined
+let reading: EngineReading | undefined
+
+/** The numbers of the stream are over: it ended, or its request left the queue (stopped, crashed). */
+export function forgetLive() {
+  if (!live && !reading) return
+  live = undefined
+  reading = undefined
+  speedChanged()
+}
 
 function num(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
@@ -79,10 +87,29 @@ export function withPrefixRead(timings: EngineTimings | undefined, headers: Reco
 }
 
 /** Live speed of the stream in progress, or undefined if the engine is not writing. */
-export function liveTimings(now = Date.now()): EngineLive | undefined {
-  if (!live) return
-  if (now - live.updatedAt > STALE_MS) live = undefined
+export function liveTimings(): EngineLive | undefined {
   return live
+}
+
+/** The context being read before the answer, or undefined when the engine is not reading it. */
+export function readingNow(): EngineReading | undefined {
+  return reading
+}
+
+/**
+ * From the engine's `prompt_progress` field (`return_progress` asks for it, in the chunks of a stream): only the tokens that
+ * really need reading count, not the part already in the engine's cache.
+ */
+export function parseProgress(value: unknown): EngineReading | undefined {
+  if (!value || typeof value !== "object") return
+  const raw = value as Record<string, unknown>
+  const total = num(raw.total)
+  const processed = num(raw.processed)
+  const cache = num(raw.cache)
+  const ms = num(raw.time_ms)
+  if (total === undefined || processed === undefined || cache === undefined || ms === undefined) return
+  if (processed >= total) return
+  return { doneTokens: Math.max(0, processed - cache), totalTokens: Math.max(1, total - cache), ms }
 }
 
 function chunkTimings(chunk: unknown) {
@@ -101,13 +128,20 @@ export function engineTimingsExtractor(providerID: string) {
       let last: EngineTimings | undefined
       return {
         processChunk(chunk: unknown) {
+          const progress = parseProgress((chunk as { prompt_progress?: unknown } | undefined)?.prompt_progress)
+          if (progress) {
+            reading = progress
+            return speedChanged()
+          }
           const timings = chunkTimings(chunk)
           if (!timings) return
           last = timings
           live = { ...timings, updatedAt: Date.now() }
+          reading = undefined
+          speedChanged()
         },
         buildMetadata() {
-          live = undefined
+          forgetLive()
           return last ? { [providerID]: { timings: last } } : undefined
         },
       }
@@ -135,25 +169,6 @@ export function setEngineOrigin(baseURL: string) {
 
 /** The engine's address, known after the first request to the local model. */
 export const engineOriginUrl = () => engineOrigin
-
-/** From the engine's slot list (`/slots?lite=1`): the prefill in progress, or undefined. */
-export function parseReading(slots: unknown): EngineReading | undefined {
-  if (!Array.isArray(slots)) return
-  for (const slot of slots) {
-    if (!slot || typeof slot !== "object") continue
-    const raw = slot as Record<string, unknown>
-    const total = num(raw.n_prompt_tokens)
-    const done = num(raw.n_past_prompt)
-    const cached = num(raw.n_prompt_tokens_cache)
-    const ms = num(raw.t_prompt_ms)
-    // The engine's `state` field stays "idle" while the prompt loads: `is_processing` is what counts.
-    // With the prefill finished (done = total) the engine is already decoding.
-    if (raw.is_processing !== true) continue
-    if (total === undefined || done === undefined || cached === undefined || ms === undefined) continue
-    if (done >= total) continue
-    return { doneTokens: Math.max(0, done - cached), totalTokens: Math.max(1, total - cached), ms }
-  }
-}
 
 /**
  * Why the engine is not answering yet: the GPUs are on loan to another app (`who`, since `since`), or the model
@@ -183,26 +198,4 @@ export function engineWait(): Promise<EngineWait | undefined> {
     .then(parseWait)
     // An engine without a manager (llama-server alone): no wait to report.
     .catch(() => undefined)
-}
-
-let readingRequest: Promise<EngineReading | undefined> | undefined
-
-// The engine answers between one prefill block and the next: with blocks of 2048 tokens that is a few seconds.
-const ENGINE_SLOTS_TIMEOUT_MS = 8000
-
-/**
- * Prefill in progress in the engine. One request at a time: the engine answers between one compute block and
- * the next, and several pages asking together must not queue up.
- */
-export function readingProgress(): Promise<EngineReading | undefined> {
-  if (!engineOrigin) return Promise.resolve(undefined)
-  readingRequest ??= fetch(`${engineOrigin}/slots?lite=1`, { headers: engineHeaders(), signal: AbortSignal.timeout(ENGINE_SLOTS_TIMEOUT_MS) })
-    .then((response) => (response.ok ? response.json() : undefined))
-    .then(parseReading)
-    // Engine stopped or without the endpoint: no progress, and the page shows only the time.
-    .catch(() => undefined)
-    .finally(() => {
-      readingRequest = undefined
-    })
-  return readingRequest
 }

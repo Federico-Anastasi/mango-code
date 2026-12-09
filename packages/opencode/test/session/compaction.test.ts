@@ -67,7 +67,7 @@ function createModel(opts: {
   } as Provider.Model
 }
 
-function createUserMessage(sessionID: SessionID, text: string) {
+function createUserMessage(sessionID: SessionID, text: string, synthetic = false) {
   return Effect.gen(function* () {
     const ssn = yield* SessionNs.Service
     const msg = yield* ssn.updateMessage({
@@ -84,6 +84,7 @@ function createUserMessage(sessionID: SessionID, text: string) {
       sessionID,
       type: "text",
       text,
+      ...(synthetic ? { synthetic } : {}),
     })
     return msg
   })
@@ -718,6 +719,58 @@ describe("session.compaction.complete", () => {
       expect(first).toContain(texts.missing.replace("{{missing}}", "3"))
       expect(first).toContain("request 5 ")
       expect(first).not.toContain("request 2 ")
+    }),
+  )
+
+  it.instance("keeps the latest words of the user whole even when they alone do not fit, and the messages the loop wrote after them", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const start = yield* createUserMessage(session.id, "[START] wait for instructions")
+      yield* createCall(session.id, start.id, directory, { tool: "terminal", input: { command: "ls" }, output: "ok" })
+      // about 7,000 tokens: more than the 6,000 the messages of the user may take
+      const task = yield* createUserMessage(session.id, `the task ${"y".repeat(28_000)}`)
+      yield* createCall(session.id, task.id, directory, { tool: "terminal", input: { command: "ls" }, output: "ok" })
+      const reminder = yield* createUserMessage(session.id, "Turn finished without a message to the manager.", true)
+      const end = yield* createCall(session.id, reminder.id, directory, { tool: "terminal", input: { command: "ls" }, output: BIG })
+      const { ask, reply } = yield* askForSummary(session.id, directory, { text: "summary" })
+      yield* finish({ sessionID: session.id, root: directory, ask: ask as SessionV1.User, reply })
+
+      const all = yield* ssn.messages({ sessionID: session.id })
+      const part = all.find((item) => item.info.id === ask.id)!.parts[0] as SessionV1.CompactionPart
+      expect(part.tail_start_id).toBe(end.id)
+      expect(part.users_from_id).toBe(task.id)
+
+      const seen = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
+      const model = yield* MessageV2.toModelMessagesEffect(seen, createModel({ context: 100_000, output: 32_000 }))
+      const asText = (content: unknown) =>
+        typeof content === "string" ? content : (content as { type: string; text?: string }[]).map((item) => item.text ?? "").join("\n")
+      const first = asText(model[0]!.content)
+      expect(first).toContain("[START]")
+      expect(first).toContain("the task yyyy")
+      expect(first).toContain("Turn finished without a message")
+      expect(first).not.toContain(texts.missing.replace("{{missing}}", "1"))
+    }),
+  )
+
+  it.instance("does not keep whole latest words of the user that take more than half the context", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const start = yield* createUserMessage(session.id, "[START] wait for instructions")
+      yield* createCall(session.id, start.id, directory, { tool: "terminal", input: { command: "ls" }, output: "ok" })
+      // about 60,000 tokens: more than half of the model's 100,000
+      const task = yield* createUserMessage(session.id, `the task ${"y".repeat(240_000)}`)
+      const end = yield* createCall(session.id, task.id, directory, { tool: "terminal", input: { command: "ls" }, output: BIG })
+      const { ask, reply } = yield* askForSummary(session.id, directory, { text: "summary" })
+      yield* finish({ sessionID: session.id, root: directory, ask: ask as SessionV1.User, reply })
+
+      const all = yield* ssn.messages({ sessionID: session.id })
+      const part = all.find((item) => item.info.id === ask.id)!.parts[0] as SessionV1.CompactionPart
+      expect(part.tail_start_id).toBe(end.id)
+      expect(part.users_from_id).not.toBe(task.id)
     }),
   )
 

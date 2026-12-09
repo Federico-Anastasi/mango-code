@@ -150,6 +150,7 @@ function ControlledPromptInput() {
       )
     },
     view: {
+      images: () => true,
       add: {
         onAttach: () => addAttachment("architecture.txt", "text/plain"),
       },

@@ -3,10 +3,12 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-// mango-code: folders too broad to be a project. A project is where the agent works, takes snapshots and makes a git
+// mango-code: folders too broad to be a project. A project is where the agent works and makes a git
 // repository: on the Desktop, in Documents, Downloads, the user's folder, a drive root or OneDrive it would swallow the
 // files of the whole PC. The rule sits here, in the agent, so that the app, the phone and any other client share it
 // (see shared/mango-project-folder.ts for the route the web UI asks, and project.ts, session.ts for where it holds).
+// The folder that holds the projects (MANGO_PROJECTS_FOLDER, which the app sets) is one of them: a repository around it
+// would swallow every project made in it.
 
 // Folders that Windows lets the user move (OneDrive moves Desktop, Documents and Pictures into its own folder, with
 // the names of the user's language): asked to the system, not guessed from the profile folder.
@@ -59,7 +61,7 @@ export function broadFolders() {
     path.dirname(home),
     home,
     ...["Desktop", "Documents", "Downloads"].map((name) => path.join(home, name)),
-    ...[process.env.OneDrive, process.env.OneDriveConsumer, process.env.OneDriveCommercial].flatMap((item) => item ?? []),
+    ...[process.env.OneDrive, process.env.OneDriveConsumer, process.env.OneDriveCommercial, process.env.MANGO_PROJECTS_FOLDER].flatMap((item) => item ?? []),
     ...profile.filter((entry) => /^OneDrive( - .+)?$/i.test(entry.name)).map((entry) => path.join(home, entry.name)),
   ]
 }
@@ -72,13 +74,33 @@ function key(directory: string) {
   return real.normalize("NFC").toLowerCase()
 }
 
+export function sameFolder(a: string, b: string) {
+  return key(a) === key(b)
+}
+
+/** True for `directory` and every folder inside it. */
+export function insideFolder(directory: string, folder: string) {
+  const [inner, outer] = [key(directory), key(folder)]
+  return inner === outer || inner.startsWith(outer + path.sep)
+}
+
+/** True for a folder made directly inside the projects folder: a project of the app. */
+export function inProjectsFolder(directory: string) {
+  const root = process.env.MANGO_PROJECTS_FOLDER
+  return !!root && sameFolder(path.dirname(path.resolve(directory)), root)
+}
+
 /** True for a drive root, the user's folder, Desktop, Documents, Downloads and the like, OneDrive: not a project. */
 export function isBroadFolder(directory: string, folders = broadFolders()) {
   const target = key(directory)
   return target === key(path.parse(path.resolve(directory)).root) || folders.some((folder) => key(folder) === target)
 }
 
-/** The app opens projects as git repositories (MANGO_PROJECTS_GIT); only there is a broad folder refused. */
+/**
+ * The app opens projects as git repositories (MANGO_PROJECTS_GIT); only there is a broad folder refused. The folder that
+ * holds the projects is the exception: conversations already made in it keep working.
+ */
 export function refusesBroadFolder(directory: string) {
-  return process.env.MANGO_PROJECTS_GIT === "1" && isBroadFolder(directory)
+  const projects = process.env.MANGO_PROJECTS_FOLDER
+  return process.env.MANGO_PROJECTS_GIT === "1" && isBroadFolder(directory) && !(projects && sameFolder(directory, projects))
 }

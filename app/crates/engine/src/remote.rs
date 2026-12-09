@@ -140,14 +140,16 @@ pub fn answer(code: &Code) -> Answer {
 /// Asks the PC whether it answers, on a thread of its own, and writes it in `reachable` (a refused key is an answer) until
 /// nobody holds `reachable` any more. Every `every`; after a refused key every `refused_every`, so the other PC's log
 /// does not get a refusal every few seconds, and `every` again as soon as the answer changes. A new key is a new watch.
-pub fn watch(code: Code, reachable: Weak<AtomicBool>, every: Duration, refused_every: Duration) -> std::thread::JoinHandle<()> {
+pub fn watch(code: Code, reachable: Weak<AtomicBool>, every: Duration, refused_every: Duration, changed: impl Fn() + Send + 'static) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut wait = every;
         loop {
             std::thread::sleep(wait);
             let answer = answer(&code);
             let Some(r) = reachable.upgrade() else { return };
-            r.store(answer != Answer::No, Ordering::SeqCst);
+            if r.swap(answer != Answer::No, Ordering::SeqCst) != (answer != Answer::No) {
+                changed();
+            }
             wait = if answer == Answer::Refused { refused_every } else { every };
         }
     })

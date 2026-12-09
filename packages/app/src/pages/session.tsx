@@ -57,12 +57,11 @@ import { useSettings } from "@/context/settings"
 import { useSync } from "@/context/sync"
 import { useTabs } from "@/context/tabs"
 import { phoneChanges } from "@/utils/phone-changes"
-import { PromptInput } from "@/components/prompt-input"
 import { PromptInputV2Composer, usePromptInputV2Controller } from "@/components/prompt-input-v2"
 import { useSettingsCommand } from "@/components/settings-page/open"
 import { setCursorPosition } from "@/components/prompt-input/editor-dom"
 import { promptLength } from "@/components/prompt-input/history"
-import { type FollowupDraft, sendFollowupDraft } from "@/components/prompt-input/submit"
+import { sendFollowupDraft } from "@/components/prompt-input/submit"
 import {
   createPromptInputController,
   createSessionComposerController,
@@ -90,20 +89,14 @@ import { reviewDiffNeedsLoad, reviewDiffRequests } from "@/pages/session/v2/revi
 import { useComposerCommands } from "@/pages/session/use-composer-commands"
 import { useSessionCommands } from "@/pages/session/use-session-commands"
 import { useSessionHashScroll } from "@/pages/session/use-session-hash-scroll"
-import { Identifier } from "@/utils/id"
 import { diffs as list } from "@/utils/diffs"
-import { Persist, persisted } from "@/utils/persist"
-import { extractPromptFromParts } from "@/utils/prompt"
-import { readCommentMetadata } from "@/utils/comment-note"
+import { extractCommentsFromParts, extractPromptFromParts } from "@/utils/prompt"
 import { formatServerError, isLocalSessionNotFoundError, isSessionNotFoundError } from "@/utils/server-errors"
 import { legacySessionHref, requireServerKey, sessionHref } from "@/utils/session-route"
 import { createSessionOwnership } from "./session/session-ownership"
 import { createSessionLineage } from "./session/session-lineage"
 import { folderKey } from "@/utils/path-key"
 
-type FollowupItem = FollowupDraft & { id: string }
-type FollowupEdit = Pick<FollowupItem, "id" | "prompt" | "context">
-const emptyFollowups: FollowupItem[] = []
 
 type ChangeMode = "git" | "branch" | "turn"
 type VcsMode = "git" | "branch"
@@ -176,20 +169,15 @@ function TargetSessionSettingsCommand() {
 export function SessionRouteErrorBoundary(
   props: ParentProps<{ sessionID?: string; serverKey?: ServerConnection.Key }>,
 ) {
-  const settings = useSettings()
   return (
     <ErrorBoundary
-      fallback={(error) =>
-        settings.general.newLayoutDesigns() ? (
-          <SessionRouteFrame>
-            <SessionPanelFrame newLayout>
-              <SessionErrorFallback error={error} sessionID={props.sessionID} serverKey={props.serverKey} />
-            </SessionPanelFrame>
-          </SessionRouteFrame>
-        ) : (
-          <ErrorPage error={error} />
-        )
-      }
+      fallback={(error) => (
+        <SessionRouteFrame>
+          <SessionPanelFrame>
+            <SessionErrorFallback error={error} sessionID={props.sessionID} serverKey={props.serverKey} />
+          </SessionPanelFrame>
+        </SessionRouteFrame>
+      )}
     >
       {props.children}
     </ErrorBoundary>
@@ -324,18 +312,8 @@ function SessionRouteFrame(props: ParentProps) {
   return <div class="relative size-full overflow-hidden flex flex-col">{props.children}</div>
 }
 
-function SessionPanelFrame(props: ParentProps<{ newLayout: boolean }>) {
-  return (
-    <div
-      classList={{
-        "flex-1 min-h-0 flex flex-col": true,
-        "bg-v2-background-bg-deep overflow-hidden": props.newLayout,
-        "bg-background-stronger": !props.newLayout,
-      }}
-    >
-      {props.children}
-    </div>
-  )
+function SessionPanelFrame(props: ParentProps) {
+  return <div class="flex-1 min-h-0 flex flex-col bg-v2-background-bg-deep overflow-hidden">{props.children}</div>
 }
 
 export default function Page() {
@@ -360,7 +338,6 @@ export default function Page() {
   const reviewMode = () => view().review.mode() ?? "git"
   const reviewFile = () => view().review.file()
   const sessionOwnership = createSessionOwnership(sessionKey)
-  const newSessionDesign = createMemo(() => settings.general.newLayoutDesigns())
 
   createEffect(() => {
     if (!prompt.ready()) return
@@ -434,7 +411,7 @@ export default function Page() {
   const isDesktop = createMediaQuery("(min-width: 768px)")
   const size = createSizing()
   const desktopReviewOpen = createMemo(() => isDesktop() && view().reviewPanel.opened())
-  const desktopV2ReviewOpen = createMemo(() => newSessionDesign() && desktopReviewOpen() && !!params.id)
+  const desktopV2ReviewOpen = createMemo(() => desktopReviewOpen() && !!params.id)
   const desktopFileTreeOpen = createMemo(
     () =>
       isDesktop() &&
@@ -443,8 +420,7 @@ export default function Page() {
         opened: layout.fileTree.opened(),
       }),
   )
-  const desktopSessionResizeOpen = createMemo(() => (newSessionDesign() ? desktopV2ReviewOpen() : desktopReviewOpen()))
-  const desktopSidePanelOpen = createMemo(() => desktopSessionResizeOpen() || desktopFileTreeOpen())
+  const desktopSidePanelOpen = createMemo(() => desktopV2ReviewOpen() || desktopFileTreeOpen())
   let panelRow: HTMLDivElement | undefined
   const [panelRowWidth, setPanelRowWidth] = createSignal<number>()
   createResizeObserver(
@@ -452,14 +428,14 @@ export default function Page() {
     ({ width }) => setPanelRowWidth(width),
   )
   const splitReview = createMemo(
-    () => (newSessionDesign() ? desktopV2ReviewOpen() : desktopReviewOpen()) && layout.review.diffStyle() === "split",
+    () => desktopV2ReviewOpen() && layout.review.diffStyle() === "split",
   )
   // The observer reports the content-box width, which already excludes the row
   // padding; only the flex gap between the panels remains to subtract.
   const sessionPanelAvailable = createMemo(() => {
     const width = panelRowWidth()
     if (width === undefined) return undefined
-    return width - (settings.general.newLayoutDesigns() ? 8 : 0)
+    return width - 8
   })
   const sessionPanelMax = createMemo(() => {
     const available = sessionPanelAvailable()
@@ -477,10 +453,10 @@ export default function Page() {
   )
   const sessionPanelWidth = createMemo(() => {
     if (!desktopSidePanelOpen()) return "100%"
-    if (desktopSessionResizeOpen()) return `${sessionPanelResizedWidth()}px`
+    if (desktopV2ReviewOpen()) return `${sessionPanelResizedWidth()}px`
     return `calc(100% - ${layout.fileTree.width()}px)`
   })
-  const centered = createMemo(() => isDesktop() && (newSessionDesign() || !desktopReviewOpen()))
+  const centered = createMemo(() => isDesktop())
 
   function normalizeTab(tab: string) {
     if (!tab.startsWith("file://")) return tab
@@ -575,21 +551,6 @@ export default function Page() {
     deferRender: false,
   })
 
-  const [followup, setFollowup] = persisted(
-    Persist.serverWorkspace(serverSDK().scope, sdk().directory, "followup", ["followup.v1"]),
-    createStore<{
-      items: Record<string, FollowupItem[] | undefined>
-      failed: Record<string, string | undefined>
-      paused: Record<string, boolean | undefined>
-      edit: Record<string, FollowupEdit | undefined>
-    }>({
-      items: {},
-      failed: {},
-      paused: {},
-      edit: {},
-    }),
-  )
-
   createComputed((prev) => {
     const key = sessionKey()
     if (key !== prev) {
@@ -641,7 +602,7 @@ export default function Page() {
   const wantsReview = createMemo(() =>
     isDesktop()
       ? desktopFileTreeOpen() ||
-        (desktopReviewOpen() && (activeTab() === "review" || (newSessionDesign() && !!activeFileTab())))
+        (desktopReviewOpen() && (activeTab() === "review" || !!activeFileTab()))
       : phoneChanges.opened(),
   )
   const vcsMode = createMemo<VcsMode | undefined>(() => {
@@ -1251,25 +1212,6 @@ export default function Page() {
     </div>
   )
 
-  const reviewPanel = () => (
-    <div
-      classList={{
-        "flex flex-col h-full overflow-hidden contain-strict": true,
-        "bg-v2-background-bg-base": settings.general.newLayoutDesigns(),
-        "bg-background-stronger": !settings.general.newLayoutDesigns(),
-      }}
-    >
-      <div class="relative pt-2 flex-1 min-h-0 overflow-hidden">
-        {reviewContent({
-          diffStyle: layout.review.diffStyle(),
-          onDiffStyleChange: layout.review.setDiffStyle,
-          loadingClass: "px-6 py-4 text-text-weak",
-          emptyClass: "h-full pb-64 -mt-4 flex flex-col items-center justify-center text-center gap-6",
-        })}
-      </div>
-    </div>
-  )
-
   createEffect(
     on(
       activeFileTab,
@@ -1593,120 +1535,16 @@ export default function Page() {
 
   const busy = (sessionID: string) => sync().data.session_working(sessionID)
 
-  const queuedFollowups = createMemo(() => {
-    const id = params.id
-    if (!id) return emptyFollowups
-    return followup.items[id] ?? emptyFollowups
-  })
-
-  const editingFollowup = createMemo(() => {
-    const id = params.id
-    if (!id) return
-    return followup.edit[id]
-  })
-
-  const followupMutation = useMutation(() => ({
-    mutationFn: async (input: { sessionID: string; id: string; manual?: boolean }) => {
-      const owner = sessionOwnership.capture()
-      const item = (followup.items[input.sessionID] ?? []).find((entry) => entry.id === input.id)
-      if (!item) return
-
-      if (input.manual) setFollowup("paused", input.sessionID, undefined)
-      setFollowup("failed", input.sessionID, undefined)
-
-      const ok = await sendFollowupDraft({
-        api: sdk().api.session,
-        sync: sync(),
-        serverSync: serverSync(),
-        draft: item,
-        optimisticBusy: folderKey(item.sessionDirectory) === folderKey(sdk().directory),
-      }).catch((err) => {
-        setFollowup("failed", input.sessionID, input.id)
-        fail(err)
-        return false
-      })
-      if (!ok) return
-
-      setFollowup("items", input.sessionID, (items) => (items ?? []).filter((entry) => entry.id !== input.id))
-      if (input.manual) owner.run(resumeScroll)
-    },
-  }))
-
-  const followupBusy = (sessionID: string) =>
-    followupMutation.isPending && followupMutation.variables?.sessionID === sessionID
-
-  const sendingFollowup = createMemo(() => {
-    const id = params.id
-    if (!id) return
-    if (!followupBusy(id)) return
-    return followupMutation.variables?.id
-  })
-
-  const queueEnabled = createMemo(() => {
-    const id = params.id
-    if (!id) return false
-    return settings.general.followup() === "queue" && busy(id) && !composer.blocked() && !isChildSession()
-  })
-
-  const followupText = (item: FollowupDraft) => {
-    const text = item.prompt
-      .map((part) => {
-        if (part.type === "image") return `[image:${part.filename}]`
-        if (part.type === "file") return `[file:${part.path}]`
-        if (part.type === "agent") return `@${part.name}`
-        return part.content
-      })
-      .join("")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => !!line)
-
-    if (text) return text
-    return `[${language.t("common.attachment")}]`
-  }
-
-  const queueFollowup = (draft: FollowupDraft) => {
-    setFollowup("items", draft.sessionID, (items) => [
-      ...(items ?? []),
-      { id: Identifier.ascending("message"), ...draft },
-    ])
-    setFollowup("failed", draft.sessionID, undefined)
-    setFollowup("paused", draft.sessionID, undefined)
-  }
-
-  const followupDock = createMemo(() => queuedFollowups().map((item) => ({ id: item.id, text: followupText(item) })))
-
-  const sendFollowup = (sessionID: string, id: string, opts?: { manual?: boolean }) => {
-    if (sync().session.get(sessionID)?.parentID) return Promise.resolve()
-    const item = (followup.items[sessionID] ?? []).find((entry) => entry.id === id)
-    if (!item) return Promise.resolve()
-    if (followupBusy(sessionID)) return Promise.resolve()
-
-    return followupMutation.mutateAsync({ sessionID, id, manual: opts?.manual })
-  }
-
-  const editFollowup = (id: string) => {
-    const sessionID = params.id
-    if (!sessionID) return
-    if (followupBusy(sessionID)) return
-
-    const item = queuedFollowups().find((entry) => entry.id === id)
-    if (!item) return
-
-    setFollowup("items", sessionID, (items) => (items ?? []).filter((entry) => entry.id !== id))
-    setFollowup("failed", sessionID, (value) => (value === id ? undefined : value))
-    setFollowup("edit", sessionID, {
-      id: item.id,
-      prompt: item.prompt,
-      context: item.context,
+  // What the server says about the conversation outside of a turn, such as the files a redo could not put back.
+  createEffect(() => {
+    const stop = sdk().event.listen((e) => {
+      const event = e.details
+      if (event.type !== "session.error" || !params.id || event.properties.sessionID !== params.id) return
+      if (busy(params.id) || event.properties.error?.name !== "UnknownError") return
+      showToast({ variant: "default", description: event.properties.error.data.message })
     })
-  }
-
-  const clearFollowupEdit = () => {
-    const id = params.id
-    if (!id) return
-    setFollowup("edit", id, undefined)
-  }
+    onCleanup(stop)
+  })
 
   const halt = (sessionID: string) =>
     busy(sessionID)
@@ -1721,6 +1559,8 @@ export default function Page() {
       const target = sync()
       const last = target.session.get(input.sessionID)?.revert
       const value = draft(input.messageID)
+      const comments = extractCommentsFromParts(sync().data.part[input.messageID] ?? [])
+      const box = prompt.capture()
       await runPromptRollbackMutation({
         capturePrompt: prompt.capture,
         optimistic: (prompt) => {
@@ -1728,7 +1568,8 @@ export default function Page() {
           prompt.set(value)
         },
         request: () => halt(input.sessionID).then(() => session.revert.stage(input)),
-        complete: () => undefined,
+        // the box's words were replaced: its review comments are this message's, not the ones of an earlier undo
+        complete: () => box.context.replaceComments(comments),
         rollback: () => roll(input.sessionID, last, target),
         fail,
       })
@@ -1746,6 +1587,8 @@ export default function Page() {
       if (index < 0) return
       const next = userMessages()[index + 1]
       const last = target.session.get(sessionID)?.revert
+      const comments = extractCommentsFromParts(next ? (sync().data.part[next.id] ?? []) : [])
+      const box = prompt.capture()
 
       await runPromptRollbackMutation({
         capturePrompt: prompt.capture,
@@ -1761,7 +1604,7 @@ export default function Page() {
           !next
             ? halt(sessionID).then(() => session.revert.clear({ sessionID }))
             : halt(sessionID).then(() => session.revert.stage({ sessionID, messageID: next.id }).then(() => undefined)),
-        complete: () => undefined,
+        complete: () => box.context.replaceComments(comments),
         rollback: () => roll(sessionID, last, target),
         fail,
       })
@@ -1789,6 +1632,15 @@ export default function Page() {
     return userMessages()
       .slice(index)
       .map((item) => ({ id: item.id, text: line(item.id) }))
+  })
+
+  const revertNotes = createMemo(() => {
+    const revert = info()?.revert
+    return [
+      revert?.oldHistory ? language.t("session.revertDock.oldHistory") : undefined,
+      revert?.commands ? language.t("session.revertDock.commands") : undefined,
+      revert?.changed?.length ? language.t("session.revertDock.changed", { files: revert.changed.join(", ") }) : undefined,
+    ].filter((note) => note !== undefined)
   })
 
   // attachment bytes are embedded as a data URL, so downloading always works;
@@ -1827,23 +1679,7 @@ export default function Page() {
     if (!sessionID || message?.role !== "user" || retrying === userMessageID) return
     retrying = userMessageID
     const model = local.model.current()
-    const context = words
-      ? []
-      : (sync().data.part[userMessageID] ?? []).flatMap((part) => {
-          const comment = part.type === "text" && part.synthetic ? readCommentMetadata(part.metadata) : undefined
-          if (!comment) return []
-          return [
-            {
-              key: `retry:${part.id}`,
-              type: "file" as const,
-              path: comment.path,
-              selection: comment.selection,
-              comment: comment.comment,
-              preview: comment.preview,
-              commentOrigin: comment.origin,
-            },
-          ]
-        })
+    const context = words ? [] : extractCommentsFromParts(sync().data.part[userMessageID] ?? [])
     sendFollowupDraft({
       api: sdk().api.session,
       sync: sync(),
@@ -1879,22 +1715,6 @@ export default function Page() {
     event.preventDefault()
     openFind()
   }
-
-  createEffect(() => {
-    const sessionID = params.id
-    if (!sessionID) return
-
-    const item = queuedFollowups()[0]
-    if (!item) return
-    if (followupBusy(sessionID)) return
-    if (followup.failed[sessionID] === item.id) return
-    if (followup.paused[sessionID]) return
-    if (isChildSession()) return
-    if (composer.blocked()) return
-    if (busy(sessionID)) return
-
-    void sendFollowup(sessionID, item.id)
-  })
 
   createResizeObserver(
     () => promptDock,
@@ -2047,7 +1867,7 @@ export default function Page() {
         </Switch>
       </div>
 
-      <Show when={(params.id || !newSessionDesign()) && !mobileChanges()}>
+      <Show when={params.id && !mobileChanges()}>
         {(_) => {
           const controller = createSessionComposerRegionController({
             state: composer,
@@ -2060,19 +1880,11 @@ export default function Page() {
               collapsed: () => view().todoCollapsed.get(),
               onToggle: () => view().todoCollapsed.set(!view().todoCollapsed.get()),
             },
-            followup: () =>
-              params.id && !isChildSession()
-                ? {
-                    items: followupDock(),
-                    sending: sendingFollowup(),
-                    onSend: (id) => void sendFollowup(params.id!, id, { manual: true }),
-                    onEdit: editFollowup,
-                  }
-                : undefined,
             revert: () =>
               rolled().length > 0
                 ? {
                     items: rolled(),
+                    notes: revertNotes(),
                     restoring: restoring(),
                     disabled: reverting(),
                     onRestore: restore,
@@ -2098,65 +1910,25 @@ export default function Page() {
           return (
             <SessionComposerRegion
               controller={controller}
-              promptInput={
-                <Show
-                  when={newSessionDesign()}
-                  fallback={
-                    <PromptInput
-                      controls={inputController()}
-                      ref={(el) => {
-                        inputRef = el
-                      }}
-                      newSessionWorktree={newSessionWorktree()}
-                      onNewSessionWorktreeReset={() => setStore("newSessionWorktree", "main")}
-                      onSubmit={() => {
-                        comments.clear()
-                        resumeScroll()
-                      }}
-                      edit={editingFollowup()}
-                      onEditLoaded={clearFollowupEdit}
-                      shouldQueue={queueEnabled}
-                      onQueue={queueFollowup}
-                      onAbort={() => {
-                        const id = params.id
-                        if (!id) return
-                        setFollowup("paused", id, true)
-                      }}
-                    />
-                  }
-                >
-                  {(_) => {
-                    const controller = usePromptInputV2Controller({
-                      get controls() {
-                        return inputController()
-                      },
-                      ref: (el) => {
-                        inputRef = el
-                      },
-                      get newSessionWorktree() {
-                        return newSessionWorktree()
-                      },
-                      onNewSessionWorktreeReset: () => setStore("newSessionWorktree", "main"),
-                      onSubmit: () => {
-                        comments.clear()
-                        resumeScroll()
-                      },
-                      get edit() {
-                        return editingFollowup()
-                      },
-                      onEditLoaded: clearFollowupEdit,
-                      shouldQueue: queueEnabled,
-                      onQueue: queueFollowup,
-                      onAbort: () => {
-                        const id = params.id
-                        if (!id) return
-                        setFollowup("paused", id, true)
-                      },
-                    })
-                    return <PromptInputV2Composer controller={controller} borderUnderlay />
-                  }}
-                </Show>
-              }
+              promptInput={untrack(() => {
+                const controller = usePromptInputV2Controller({
+                  get controls() {
+                    return inputController()
+                  },
+                  ref: (el) => {
+                    inputRef = el
+                  },
+                  get newSessionWorktree() {
+                    return newSessionWorktree()
+                  },
+                  onNewSessionWorktreeReset: () => setStore("newSessionWorktree", "main"),
+                  onSubmit: () => {
+                    comments.clear()
+                    resumeScroll()
+                  },
+                })
+                return <PromptInputV2Composer controller={controller} borderUnderlay />
+              })}
             />
           )
         }}
@@ -2178,24 +1950,18 @@ export default function Page() {
             width: sessionPanelWidth(),
           }}
         >
-          {settings.general.newLayoutDesigns() ? (
-            <Show when={sessionPanelKey()} keyed>
-              {(_) => (
-                <SessionPanelFrame newLayout>
-                  <ErrorBoundary fallback={sessionErrorFallback}>{sessionPanelContent()}</ErrorBoundary>
-                </SessionPanelFrame>
-              )}
-            </Show>
-          ) : (
-            <SessionPanelFrame newLayout={false}>{sessionPanelContent()}</SessionPanelFrame>
-          )}
+          <Show when={sessionPanelKey()} keyed>
+            {(_) => (
+              <SessionPanelFrame>
+                <ErrorBoundary fallback={sessionErrorFallback}>{sessionPanelContent()}</ErrorBoundary>
+              </SessionPanelFrame>
+            )}
+          </Show>
 
-          <Show when={desktopSessionResizeOpen()}>
+          <Show when={desktopV2ReviewOpen()}>
             <div onPointerDown={() => size.start()}>
               <ResizeHandle
-                classList={{
-                  "-end-1": settings.general.newLayoutDesigns(),
-                }}
+                class="-end-1"
                 direction="horizontal"
                 size={sessionPanelResizedWidth()}
                 min={SESSION_PANEL_WIDTH_MIN}
@@ -2209,55 +1975,35 @@ export default function Page() {
           </Show>
         </div>
 
-        <Show when={!newSessionDesign() && desktopSidePanelOpen()}>
-          <Suspense>
-            <SessionSidePanel
-              canReview={canReview}
-              diffs={reviewDiffs}
-              diffsReady={reviewReady}
-              empty={reviewEmptyText}
-              hasReview={hasReview}
-              reviewHasFocusableContent={hasReview}
-              reviewCount={reviewCount}
-              reviewPanel={reviewPanel}
-              activeDiff={activeReviewFile()}
-              focusReviewDiff={focusReviewDiff}
-              reviewSnap={ui.reviewSnap}
-              size={size}
-            />
-          </Suspense>
-        </Show>
-        <Show when={newSessionDesign()}>
-          <Show when={isDesktop() && (desktopV2ReviewOpen() || desktopFileTreeOpen())}>
-            <div class="min-w-0 h-full flex flex-1 flex-col">
-              <div class="min-h-0 flex-1">
-                <Suspense>
-                  <SessionSidePanel
-                    canReview={canReview}
-                    diffs={reviewDiffs}
-                    diffsReady={reviewReady}
-                    empty={reviewEmptyText}
-                    hasReview={hasReview}
-                    reviewHasFocusableContent={() => hasReview() || reviewV2State.sidebarOpened()}
-                    reviewCount={reviewCount}
-                    reviewPanel={reviewPanelV2}
-                    reviewSidebarToggle={(disabled) => (
-                      <SessionReviewV2SidebarToggle
-                        opened={reviewV2State.sidebarOpened()}
-                        disabled={disabled}
-                        onToggle={reviewV2State.toggleSidebar}
-                      />
-                    )}
-                    fileBrowserState={reviewV2State}
-                    activeDiff={activeReviewFile()}
-                    focusReviewDiff={focusReviewDiff}
-                    reviewSnap={ui.reviewSnap}
-                    size={size}
-                  />
-                </Suspense>
-              </div>
+        <Show when={isDesktop() && (desktopV2ReviewOpen() || desktopFileTreeOpen())}>
+          <div class="min-w-0 h-full flex flex-1 flex-col">
+            <div class="min-h-0 flex-1">
+              <Suspense>
+                <SessionSidePanel
+                  canReview={canReview}
+                  diffs={reviewDiffs}
+                  diffsReady={reviewReady}
+                  empty={reviewEmptyText}
+                  hasReview={hasReview}
+                  reviewHasFocusableContent={() => hasReview() || reviewV2State.sidebarOpened()}
+                  reviewCount={reviewCount}
+                  reviewPanel={reviewPanelV2}
+                  reviewSidebarToggle={(disabled) => (
+                    <SessionReviewV2SidebarToggle
+                      opened={reviewV2State.sidebarOpened()}
+                      disabled={disabled}
+                      onToggle={reviewV2State.toggleSidebar}
+                    />
+                  )}
+                  fileBrowserState={reviewV2State}
+                  activeDiff={activeReviewFile()}
+                  focusReviewDiff={focusReviewDiff}
+                  reviewSnap={ui.reviewSnap}
+                  size={size}
+                />
+              </Suspense>
             </div>
-          </Show>
+          </div>
         </Show>
       </div>
     </SessionRouteFrame>

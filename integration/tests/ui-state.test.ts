@@ -15,7 +15,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { b64, freePort, start, waitUntil, type Environment } from "./environment";
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "mango-ui-state-"));
 const site = path.join(base, "remembered-site");
@@ -45,22 +45,6 @@ afterEach(() => {
 const readJson = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
 const stateFile = () => path.join(env!.data, "ui-state.json");
 const state = () => readJson(stateFile());
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await (async () => condition())().catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(200);
-  }
-}
-
-async function freePort() {
-  const s = net.createServer();
-  await new Promise<void>((ok) => s.listen(0, "127.0.0.1", ok));
-  const port = (s.address() as net.AddressInfo).port;
-  await new Promise<void>((ok) => s.close(() => ok()));
-  return port;
-}
 
 /** Another program takes the port: listening on it, as soon as the app that held it has let it go. */
 async function hold(port: number) {
@@ -100,8 +84,7 @@ test("the projects and the draft are the same when another program holds the por
 
   const { MangoCode, find } = await import("../client/mango-code");
   const id = await new MangoCode((await find(env.data))!).createSession(site, { title: "draft" });
-  const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(site))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-  const conversation = (agent: string) => `${agent}/${b64}/session/${id}`;
+  const conversation = (agent: string) => `${agent}/${b64(site)}/session/${id}`;
   await p.send("Page.navigate", { url: conversation(env.agent) });
   await waitUntil(() => p!.evaluate(`!!document.querySelector('[contenteditable="true"]')`), "the composer");
   await p.evaluate(`(() => { const el = document.querySelector('[contenteditable="true"]'); el.focus(); document.execCommand('insertText', false, 'a draft that stays'); })()`);
@@ -324,8 +307,7 @@ test("a state that cannot be written is told in the window and written again by 
 
   const { MangoCode, find } = await import("../client/mango-code");
   const id = await new MangoCode((await find(env.data))!).createSession(site, { title: "unsaved" });
-  const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(site))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-  await p.send("Page.navigate", { url: `${env.agent}/${b64}/session/${id}` });
+  await p.send("Page.navigate", { url: `${env.agent}/${b64(site)}/session/${id}` });
   await waitUntil(() => p!.evaluate(`!!document.querySelector('[contenteditable="true"]')`), "the composer");
 
   // The temporary file the app writes first cannot be created: a folder is in its place.

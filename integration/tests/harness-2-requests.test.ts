@@ -34,7 +34,6 @@ async function requests(project: string, said: string, script: unknown[]): Promi
       .filter((b) => (b.tools?.length ?? 0) > 0);
   } finally {
     env.close();
-    Bun.sleepSync(1500);
   }
 }
 

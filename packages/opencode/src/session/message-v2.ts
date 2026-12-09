@@ -606,10 +606,28 @@ export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: Ses
   }
 })
 
+/** The turns that ended because their message was larger than the context of the model (the error carries the sizes):
+ *  the model never read it, so a later request leaves the turn out, as it leaves out an answer that is not there. The turn
+ *  of the latest message stays: it is the one being asked. In any order. */
+export function withoutTooLong(msgs: WithParts[]) {
+  const last = latest(msgs).user?.id
+  const refused = new Set(
+    msgs.flatMap((msg) =>
+      msg.info.role === "assistant" &&
+      msg.info.error?.name === "ContextOverflowError" &&
+      msg.info.error.data.tokens !== undefined &&
+      msg.info.parentID !== last
+        ? [msg.info.parentID]
+        : [],
+    ),
+  )
+  return msgs.filter((msg) => !refused.has(msg.info.role === "user" ? msg.info.id : msg.info.parentID))
+}
+
 /** The conversation the model reads: `msgs` newest first, as `stream` gives them; from the latest summary on it is put
  *  together as `compacted.ts` says, and the messages are in the order the model reads them, not the order they were made. */
 export function filterCompacted(msgs: Iterable<WithParts>) {
-  return rebuild([...msgs].reverse())
+  return rebuild(withoutTooLong([...msgs]).reverse())
 }
 
 export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -635,6 +653,25 @@ export function latest(msgs: WithParts[]) {
       : m.parts.filter((p): p is CompactionPart | SubtaskPart => p.type === "compaction" || p.type === "subtask"),
   )
   return { user, assistant, finished, tasks }
+}
+
+/**
+ * The messages the user sent that no step of the model has been given: those after the last user message an answer
+ * was made for (an answer's `parentID`). What the loop writes itself (a wake, a summary request) and what the Team
+ * delivers are not among them.
+ */
+export function unread(msgs: WithParts[]) {
+  const parents = new Set(msgs.flatMap((msg) => (msg.info.role === "assistant" ? [msg.info.parentID] : [])))
+  const given = msgs.filter((msg) => parents.has(msg.info.id))
+  const last = given.reduce<Info | undefined>((best, msg) => (isAfter(msg.info, best) ? msg.info : best), undefined)
+  return msgs.filter(
+    (msg) =>
+      msg.info.role === "user" &&
+      (!last || isAfter(msg.info, last)) &&
+      msg.parts.some((part) => (part.type === "text" && !part.synthetic && !part.ignored) || part.type === "file") &&
+      // a report of the Team is not the user's to take back: it stays for the manager to read
+      !msg.parts.some((part) => part.type === "text" && part.metadata?.team !== undefined),
+  )
 }
 
 function isAfter(info: Info, other?: Info) {
@@ -827,6 +864,7 @@ function classifyError(
           {
             message: parsed.message,
             responseBody: parsed.responseBody,
+            ...ProviderError.overflowSizes(parsed.responseBody),
           },
           { cause: e },
         ).toObject()

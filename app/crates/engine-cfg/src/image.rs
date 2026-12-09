@@ -132,6 +132,8 @@ pub struct ImageView {
     pub license: Option<String>,
     /// Its files and the image engine are on disk: a picture can be asked.
     pub present: bool,
+    /// Its files are on the disk: downloading it brings only the image engine, and `bytes` is the engine's.
+    pub weights_on_disk: bool,
     /// What a download brings here: its files and the image engine, those that are not on the disk yet. For a model that
     /// is there, what its files weigh.
     pub bytes: u64,
@@ -173,6 +175,7 @@ pub fn image_views(paths: &Paths, hw: &Hardware) -> Result<ImageViews> {
             label: cfg.label,
             license: cfg.license,
             present,
+            weights_on_disk: weights,
             bytes,
             place: place.clone(),
         });

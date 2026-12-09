@@ -5,14 +5,14 @@
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-// The library is carried inside the agent as text, to be served to the page that draws.
-import * as pdfjsText from "unpdf/pdfjs" with { type: "text" }
+import { pdfLibrary } from "./pdf-library" with { type: "macro" }
 import type { Picture } from "./contracts"
 import { LOOK_SIDE } from "./look"
 import { stop } from "./terminal"
 import { connect } from "./world/browser"
 
-const pdfjs = (pdfjsText as unknown as { default: string }).default
+// The library is carried inside the agent as text, to be served to the page that draws.
+export const pdfjs = pdfLibrary()
 const DRAWING_SECONDS = 60
 const STARTING_SECONDS = 15
 

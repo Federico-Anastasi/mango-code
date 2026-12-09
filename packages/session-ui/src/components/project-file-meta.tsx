@@ -1,7 +1,7 @@
 import { createEffect, createSignal, onCleanup, Show } from "solid-js"
 import { useI18n } from "@opencode-ai/ui/context/i18n"
 import { useData } from "../context"
-import { formatFileSize, projectFileKind, projectFileKindKey, projectFileProblem } from "./project-file"
+import { formatFileSize, previewKind, projectFileKind, projectFileKindKey, projectFileProblem } from "./project-file"
 
 const PROBLEM_TEXT = {
   missing: "ui.file.missing",
@@ -14,8 +14,9 @@ const PROBLEM_TEXT = {
 type Info = { size: number } | { problem: ReturnType<typeof projectFileProblem> }
 
 /**
- * Type and size of a project file, with "Open" and, where there is a folder to show, "Show in folder". Without the desktop app
- * or the phone port (a normal browser) there is no way to touch the disk: only the type is shown, no buttons.
+ * Type and size of a project file, with "Open" (only for the types the preview panel shows) and, where there is a folder to
+ * show, "Show in folder". Without the desktop app or the phone port (a normal browser) there is no way to touch the disk:
+ * only the type is shown, no buttons.
  * The buttons are `span`, not `button`: they also sit inside the clickable header of a file.
  */
 export function ProjectFileMeta(props: { path: string; details?: boolean }) {
@@ -77,9 +78,11 @@ export function ProjectFileMeta(props: { path: string; details?: boolean }) {
           when={problem() !== "missing"}
           fallback={<span data-slot="project-file-problem">{i18n.t("ui.file.missing")}</span>}
         >
-          <span data-slot="project-file-action" {...press("open")}>
-            {i18n.t("ui.file.open")}
-          </span>
+          <Show when={previewKind(props.path)}>
+            <span data-slot="project-file-action" {...press("open")}>
+              {i18n.t("ui.file.open")}
+            </span>
+          </Show>
           <Show when={data.files?.reveal}>
             <span data-slot="project-file-action" {...press("reveal")}>
               {i18n.t("ui.file.reveal")}

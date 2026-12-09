@@ -2,7 +2,7 @@
 // the real one would, and writes to MANGO_TEAM_DIR/fake-<name>.jsonl what reached it (arguments, folder, environment,
 // messages). At the end of a session's first message it writes the link of its role, like the `chat.message` hook of
 // the real plugin. After a message that is not the one it starts with it says on `/session/status` that the session is
-// working. It is built with `bun build --compile` into an executable, because the plugin starts it with
+// working, and its todo list is always the same three. It is built with `bun build --compile` into an executable, because the plugin starts it with
 // `serve --hostname … --port …` like the real agent.
 
 import fs from "node:fs";
@@ -36,6 +36,12 @@ Bun.serve({
     if (url.pathname === "/global/health") return Response.json({ healthy: true });
     if (req.method === "POST" && url.pathname === "/session") return Response.json({ id: `ses_${name}`, title: "x" });
     if (req.method === "GET" && url.pathname === "/session/status") return Response.json(Object.fromEntries([...working].map((id) => [id, { type: "busy" }])));
+    if (req.method === "GET" && /^\/session\/[^/]+\/todo$/.test(url.pathname))
+      return Response.json([
+        { content: "Check the links", status: "pending", priority: "medium" },
+        { content: "Write the cart page", status: "in_progress", priority: "high" },
+        { content: "Read the files", status: "completed", priority: "low" },
+      ]);
     const m = url.pathname.match(/^\/session\/([^/]+)\/prompt_async$/);
     if (req.method === "POST" && m) {
       const body = (await req.json()) as { parts: { text: string }[] };

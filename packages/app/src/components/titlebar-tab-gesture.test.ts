@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { canOpenTabRename, canStartTabDrag, forwardTabRef, isTabCloseTarget } from "./titlebar-tab-gesture"
+import { canOpenTabRename, canStartTabDrag, isTabCloseTarget } from "./titlebar-tab-gesture"
 
 describe("titlebar tab gestures", () => {
   test("excludes close controls from tab gestures", () => {
@@ -11,13 +11,6 @@ describe("titlebar tab gestures", () => {
     expect(isTabCloseTarget(close)).toBe(true)
     expect(isTabCloseTarget(button)).toBe(true)
     expect(isTabCloseTarget(link)).toBe(false)
-  })
-
-  test("forwards component refs", () => {
-    const element = document.createElement("div")
-    let received: HTMLDivElement | undefined
-    forwardTabRef((value) => (received = value), element)
-    expect(received).toBe(element)
   })
 
   test("does not reopen rename while a save is pending", () => {

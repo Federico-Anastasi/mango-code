@@ -1,28 +1,26 @@
 ---
-description: git commit and push
-model: opencode/kimi-k2.5
+description: commit the current work with a `type(scope): summary` message
 subtask: true
 ---
 
-commit and push
+Commit the work below. Do not push.
 
-make sure it includes a prefix like
-docs:
-tui:
-core:
-ci:
-ignore:
-wip:
+The message is `type(scope): summary`:
 
-For anything in the packages/web use the docs: prefix.
+- `type` is one of `feat`, `fix`, `docs`, `chore`, `refactor`, `test`.
+- `scope` is optional: the package or area that changed, for example `app`, `opencode`, `core`, `ui`, `launcher`,
+  `integration`.
+- `summary` is one line in English, in the imperative, with no final period.
 
-prefer to explain WHY something was done from an end user perspective instead of
-WHAT was done.
+After the first line, a short paragraph explains why the change was made, from the point of view of whoever uses the
+product, not what the diff does. No generic phrases such as "improved the agent": say what the user sees differently.
 
-do not do generic messages like "improved agent experience" be very specific
-about what user facing changes were made
+Do not add attribution lines. Do not commit secrets, generated configs, logs or binaries. If there are conflicts, do not
+resolve them: stop and say which files.
 
-if there are conflicts DO NOT FIX THEM. notify me and I will fix them
+## GIT STATUS --short
+
+!`git status --short`
 
 ## GIT DIFF
 
@@ -31,7 +29,3 @@ if there are conflicts DO NOT FIX THEM. notify me and I will fix them
 ## GIT DIFF --cached
 
 !`git diff --cached`
-
-## GIT STATUS --short
-
-!`git status --short`

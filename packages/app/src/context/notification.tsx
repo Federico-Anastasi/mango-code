@@ -12,6 +12,8 @@ import { decode64 } from "@/utils/base64"
 import { EventSessionError } from "@opencode-ai/sdk/v2"
 import { Persist, persisted } from "@/utils/persist"
 import { playSoundById } from "@/utils/sound"
+import { createRequestAlerts } from "./notification-request"
+import { getFilename } from "@opencode-ai/core/util/path"
 import { useGlobal } from "./global"
 import { ServerConnection, useServer } from "./server"
 import { type DraftTab, useTabs } from "./tabs"
@@ -403,8 +405,28 @@ function createServerNotificationState(input: {
     })
   }
 
+  const alertRequest = createRequestAlerts({
+    settings,
+    play: (sound) => void playSoundById(sound),
+    notify: (type, directory, sessionID) => {
+      void lookup(directory, sessionID).then((session) => {
+        if (meta.disposed) return
+        const untitled = language.t("session.untitled")
+        const values = { sessionTitle: sessionTitle(session?.title, untitled) ?? untitled, projectName: getFilename(directory) }
+        const kind = type === "permission.asked" ? "permission" : "question"
+        void platform.notify(language.t(`notification.${kind}.title`), language.t(`notification.${kind}.description`, values), () =>
+          input.navigate(`/${base64Encode(directory)}/session/${sessionID}`),
+        )
+      })
+    },
+  })
+
   const unsub = serverSDK().event.listen((e) => {
     const event = e.details
+    if (event.type === "permission.asked" || event.type === "question.asked") {
+      alertRequest(event.type, e.name, event.properties.sessionID)
+      return
+    }
     if (event.type !== "session.idle" && event.type !== "session.error") return
 
     const directory = e.name

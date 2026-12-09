@@ -1,7 +1,7 @@
 // «Use a server» on the first start, in the app's real window, on a computer with no model: the welcome offers it beside
 // the models to download; the address of a server without a key starts the app again with the server's model as the
 // default, nothing is downloaded, the Home is the usual one and a conversation goes to the server. Fake engine as the
-// server, no GPU. The photos are kept in the environment's folder, or in the one `MANGO_TEST_SCREENSHOTS` names.
+// server, no GPU. The photos are kept in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -11,26 +11,10 @@ import os from "node:os";
 import path from "node:path";
 import { MangoCode, find, type Step } from "../client/mango-code";
 import { windowPage, type Page } from "./cdp";
-import { FAKE_ENGINE_EXE, removeRoot, saveScreenshot, start, type Environment } from "./environment";
+import { FAKE_ENGINE_EXE, freePort, photo, removeRoot, start, waitUntil, type Environment } from "./environment";
 
 const MODEL = "first-model";
 const SAID = "Hello from the server.";
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(300);
-  }
-}
-
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
 
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8"));
 
@@ -67,13 +51,12 @@ beforeAll(async () => {
   p = await windowPage(env.cdp!, env.agent, 120_000);
 }, 200_000);
 
-afterAll(async () => {
+afterAll(() => {
   p?.close();
   env?.close();
   if (server?.pid) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"]);
-  await Bun.sleep(1500);
-  if (env) removeRoot(env.root);
-  fs.rmSync(serverDir, { recursive: true, force: true });
+  // the server that was stopped may hold its folder for a moment
+  removeRoot(serverDir);
 }, 60_000);
 
 test("a server chosen on the first start is the default: nothing is downloaded, the Home is the usual one, the conversation goes to it", async () => {
@@ -87,8 +70,7 @@ test("a server chosen on the first start is the default: nothing is downloaded, 
     el.value = ${JSON.stringify(`127.0.0.1:${serverPort}`)};
     el.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
-  const shot = await p.send("Page.captureScreenshot", { format: "png" });
-  saveScreenshot(env, "mango-servers-first-start", shot.result.data);
+  await photo(p, "mango-servers-first-start");
   const before = serviceWritten();
   await p.evaluate(`document.querySelector('[data-action="mango-server-connect"]').click()`);
 

@@ -67,7 +67,6 @@ Every field is optional.
   "logLevel": "DEBUG" | "INFO" | "WARN" | "ERROR",
   "share": "manual" | "auto" | "disabled",
   "autoupdate": true | false | "notify",
-  "snapshot": true,
   "instructions": ["AGENTS.md", "docs/style.md"],
 
   "skills": {
@@ -134,7 +133,6 @@ Every field is optional.
   },
 
   "formatter": false,
-  "lsp": false,
 
   "experimental": {
     "primary_tools": ["edit"],
@@ -217,7 +215,7 @@ Local `path` values may be relative to the declaring config, absolute, or use
 `description` and `hidden` fields.
 
 - Only references with a `description` are advertised to agents in system context.
-- `hidden: true` removes a reference from TUI `@` autocomplete only. It remains available to agents and by direct path.
+- `hidden: true` removes a reference from the `@` autocomplete only. It remains available to agents and by direct path.
 - Reference directories are automatically allowed through the external-directory boundary; normal read/edit/tool permissions still apply.
 - String shorthand is supported: use `"docs": "../docs"` for local paths or `"effect": "Effect-TS/effect"` for Git repositories.
 
@@ -410,7 +408,7 @@ rules last.
 everything" and is rarely what the user wants.
 
 Known permission keys: `read, edit, glob, grep, list, bash, task,
-external_directory, todowrite, question, webfetch, websearch, lsp, doom_loop,
+external_directory, todowrite, question, webfetch, websearch, doom_loop,
 skill`. Some of these (`todowrite,
 question, webfetch, websearch, doom_loop`) only accept a flat
 action, not a per-pattern object.

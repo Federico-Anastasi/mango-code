@@ -12,15 +12,21 @@
 //! Object (see the app's `supervisor.rs`), so it dies with it.
 
 pub mod tune;
+mod fit;
 pub mod bench;
 pub mod http;
 pub mod prefix;
+mod slots;
 pub mod share;
 pub mod remote;
+pub mod launch;
 pub mod loan;
+pub mod measure;
+pub mod measure_send;
 
 use anyhow::{bail, Context, Result};
-use engine_cfg::{EnginePlan, Gpu};
+pub use fit::{check as check_fit, DoesNotFit};
+use engine_cfg::{EnginePlan, Gpu, NotHere};
 use mango_common::{tail, tr, user_error};
 use serde::Serialize;
 use std::io::Write;
@@ -40,6 +46,12 @@ const RELEASED_WAIT: Duration = Duration::from_secs(30 * 60);
 const LOG_MAX: u64 = 1024 * 1024;
 /// How long `release` lets in-flight requests finish before stopping the engine (and cutting them).
 pub const RELEASE_WAIT: Duration = Duration::from_secs(60);
+/// How long the conversations other than the last to work must have been quiet for the engine with several slots to go back to
+/// one. A conversation that is waiting for a tool or for its user is quiet for seconds and a few minutes; going back and taking
+/// slots again each time would restart the engine for nothing, and a conversation alone loses a quarter of its speed on some models
+/// with several slots, so the time is a few minutes: arbitrary, short enough that the speed comes back while the user is still at
+/// the same work, long enough that the others have most likely gone.
+pub const ONE_SLOT_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Produces the engine plan: model key, internal port, GPUs not to use.
 pub type Planner = dyn Fn(&str, u16, &[u32]) -> Result<EnginePlan> + Send + Sync;
@@ -47,10 +59,19 @@ pub type Planner = dyn Fn(&str, u16, &[u32]) -> Result<EnginePlan> + Send + Sync
 pub type GpuMeter = dyn Fn() -> Vec<(u32, u64, u64)> + Send + Sync;
 /// Before a model starts on the cards: what other programs hold there, when the model as planned does not fit beside it
 /// (`engine_cfg::taken_before_start`). Given the model, the GPUs lent to another job and the memory used on each GPU.
-pub type RoomCheck = dyn Fn(&str, &[u32], &[(u32, u64, u64)]) -> Result<Option<engine_cfg::CardsTaken>> + Send + Sync;
+pub type RoomCheck = dyn Fn(&EnginePlan, &[u32], &[(u32, u64, u64)]) -> Result<Option<engine_cfg::CardsTaken>> + Send + Sync;
 /// The fields a chat request to a model (its key) is given when it does not carry them: the style of the answers and
 /// the reasoning the user chose for it.
 pub type RequestDefaults = dyn Fn(&str) -> Result<serde_json::Map<String, serde_json::Value>> + Send + Sync;
+
+/// Told of the conversation replies the engine wrote to their end, if it wants to be: the model that answered and the engine's own
+/// `timings` of the reply. It is called by the thread that served the request, after the reply was sent: it must not wait.
+pub trait ReplyObserver: Send + Sync {
+    /// Whether the next replies are of interest; asked before the request is forwarded, so that nothing of a reply is kept for
+    /// an observer that does not want it.
+    fn wanted(&self) -> bool;
+    fn replied(&self, manager: &EngineManager, model: &str, timings: &serde_json::Value);
+}
 
 /// The requested model doesn't start on this PC as it is (unknown, missing files, doesn't fit in memory): the plan
 /// refuses it before starting anything, and retrying is useless until the user changes something.
@@ -162,7 +183,14 @@ impl std::error::Error for BeingRemoved {}
 
 /// The answer to give is 422, which the agent does not retry, instead of a 5xx, which it does.
 pub(crate) fn not_to_retry(e: &anyhow::Error) -> bool {
-    e.is::<WillNotStart>() || e.is::<Superseded>() || e.is::<BeingRemoved>() || e.is::<TakenByOthers>()
+    e.is::<WillNotStart>() || e.is::<NotHere>() || e.is::<Superseded>() || e.is::<BeingRemoved>() || e.is::<TakenByOthers>() || e.is::<DoesNotFit>()
+}
+
+/// What an engine of ours holds on each of `gpus`: the memory in use once it is loaded less what was in use before it started
+/// (`before` and `after` as `GpuMeter` reads them). A card the readings do not tell holds nothing here.
+fn held_by_engine(before: &[(u32, u64, u64)], after: &[(u32, u64, u64)], gpus: &[Gpu]) -> Vec<(u32, u64)> {
+    let used = |readings: &[(u32, u64, u64)], i: u32| readings.iter().find(|u| u.0 == i).map(|u| u.1);
+    gpus.iter().filter_map(|g| Some((g.index, used(after, g.index)?.saturating_sub(used(before, g.index)?)))).collect()
 }
 
 /// What llama.cpp writes in the log when memory isn't enough (CUDA, Vulkan, RAM).
@@ -208,8 +236,8 @@ pub struct PublicState {
     pub error: Option<String>,
     /// While `starting`: what is loading, where, and for how long.
     pub loading: Option<PublicLoading>,
-    /// The last start that failed, until a model starts or the user picks another: the model that was running, if
-    /// any, stays in `model`.
+    /// The last start that failed, until a model starts, the user picks another or that model is taken off the computer:
+    /// the model that was running, if any, stays in `model`. A request for a model that is not on the computer is no start.
     pub failed: Option<PublicFailure>,
     /// The model the user picked that has not begun to load yet: it waits for the answer in progress of the running one.
     pub chosen: Option<String>,
@@ -217,8 +245,9 @@ pub struct PublicState {
     /// the one the conversations stay on. It goes when the engine is on that model again, when a request that is not a
     /// side one starts a model, when a model is picked, or when that model is taken off the computer.
     pub conversation_model: Option<String>,
-    /// One line for the user about the running model, in the app's language: the memory of its cards could not be read,
-    /// so nobody looked at whether another program holds it. The model runs; the line stays as long as it does.
+    /// One line for the user about the running model, in the app's language: the memory of its cards could not be read, so nobody
+    /// looked at whether another program holds it; it got less context than it asked for, and why; it runs on the processor in
+    /// place of its cards, and why. The model runs; the line stays as long as it does.
     pub notice: Option<String>,
 }
 
@@ -280,7 +309,8 @@ pub struct PublicGpu {
 struct Running {
     plan: EnginePlan,
     child: Child,
-    slot: Option<Arc<prefix::Slot>>,
+    /// The engine's slots, if the manager keeps its files (`EnginePlan::slots`).
+    slots: Option<Arc<slots::Slots>>,
     /// See `PublicState::notice`.
     notice: Option<String>,
     /// It runs the fallback of the plan it was started for (`EnginePlan::fallback`): the processor in place of the
@@ -328,17 +358,31 @@ struct State {
     recheck: bool,
     /// The models that must not start: they are being taken off the computer (`StartBlock`).
     blocked: Vec<String>,
+    /// The model whose engine is to run with several slots, because several conversations work together (`slots`): it is started that
+    /// way, and the running engine is started again that way, until the conversations are left to one. Another model starting,
+    /// the engine stopping, exiting or lending its cards end it.
+    more_slots: Option<String>,
 }
 
 struct Inner {
+    /// What this manager's engine holds on the cards is told to `engine_cfg::hardware` under this number.
+    owner: u64,
     release_wait_ms: AtomicU64,
+    one_slot_after_ms: AtomicU64,
     planner: Box<Planner>,
     measure: Box<GpuMeter>,
     request_defaults: std::sync::OnceLock<Box<RequestDefaults>>,
+    observer: std::sync::OnceLock<Arc<dyn ReplyObserver>>,
+    /// Told after every change of the manager's state (`EngineManager::add_change_observer`).
+    on_change: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    /// How many asks (a request, a choice, a loan) found the cards lent, since the manager began: see `EngineManager::demands`.
+    demands: AtomicU64,
     room: std::sync::OnceLock<Box<RoomCheck>>,
     /// The last engine of ours that closed (`close`), when, and its GPUs: its memory goes back to them with a delay. Apart
     /// from `st`, so that an engine closes also while the state is locked.
     freed: Mutex<Option<(Instant, Vec<u32>)>>,
+    /// Set while one loan wants the cards alone (the computer's measure): the sentence that every other `lend` answers with.
+    alone: Mutex<Option<String>>,
     /// The loopback ports of the engine processes alive, from their start until they have exited: apart from `st`, because a
     /// process stops (and saves the conversation) after it has left the state.
     ports: Mutex<Vec<u16>>,
@@ -358,15 +402,21 @@ pub struct Permit {
     m: EngineManager,
     pub url: String,
     pub key: String,
-    /// The running engine's slot, if the manager keeps its files (`EnginePlan::slots`).
-    pub(crate) slot: Option<Arc<prefix::Slot>>,
+    /// The running engine's slots, if the manager keeps its files (`EnginePlan::slots`).
+    pub(crate) slots: Option<Arc<slots::Slots>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        engine_cfg::hardware::forget_own_memory(self.owner);
+    }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut s = self.m.lock();
         s.in_flight = s.in_flight.saturating_sub(1);
-        self.m.0.cv.notify_all();
+        self.m.changed();
     }
 }
 
@@ -388,13 +438,20 @@ impl Drop for StartBlock {
 impl EngineManager {
     /// `logs`: the engine log folder (`engine.log`).
     pub fn new(planner: Box<Planner>, measure: Box<GpuMeter>, logs: &Path) -> EngineManager {
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         let m = EngineManager(Arc::new(Inner {
+            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             release_wait_ms: AtomicU64::new(RELEASE_WAIT.as_millis() as u64),
+            one_slot_after_ms: AtomicU64::new(ONE_SLOT_AFTER.as_millis() as u64),
             planner,
             measure,
             request_defaults: std::sync::OnceLock::new(),
+            observer: std::sync::OnceLock::new(),
+            on_change: Mutex::new(Vec::new()),
+            demands: AtomicU64::new(0),
             room: std::sync::OnceLock::new(),
             freed: Mutex::new(None),
+            alone: Mutex::new(None),
             ports: Mutex::new(Vec::new()),
             defaults_errors: Mutex::new(std::collections::HashMap::new()),
             logs: logs.to_path_buf(),
@@ -436,7 +493,7 @@ impl EngineManager {
                 "reason": "the process that had asked for the GPUs closed without calling «resume»",
             }));
         }
-        self.0.cv.notify_all();
+        self.changed();
         if resume {
             let m = self.clone();
             let _ = std::thread::Builder::new().name("engine-resume".into()).spawn(move || m.resume_after_loan());
@@ -455,6 +512,36 @@ impl EngineManager {
     /// themselves. Set once, by whoever starts the manager and knows the user's choices.
     pub fn set_request_defaults(&self, defaults: Box<RequestDefaults>) {
         let _ = self.0.request_defaults.set(defaults);
+    }
+
+    /// From now on `observer` is told of the conversation replies. Set once, by whoever starts the manager.
+    pub fn set_reply_observer(&self, observer: Arc<dyn ReplyObserver>) {
+        let _ = self.0.observer.set(observer);
+    }
+
+    /// From now on `observer` is told after every change of the state that wakes the waiters: a request that ended, a model that loaded,
+    /// a loan that ended. It is called by whoever made the change, with the manager's lock held: it must only pass the news on (send it
+    /// to a thread), never wait or call the manager. Each observer is told, in the order they were added.
+    pub fn add_change_observer(&self, observer: Box<dyn Fn() + Send + Sync>) {
+        self.0.on_change.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::from(observer));
+    }
+
+    /// Wakes the waiters of the state and tells the observers of the change.
+    fn changed(&self) {
+        self.0.cv.notify_all();
+        let observers = self.0.on_change.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        observers.iter().for_each(|observer| observer());
+    }
+
+    /// How many times something asked for the engine or the cards and found them lent: a request or a model picked that had to wait
+    /// for them, a loan refused because they are held alone. Whoever lends them reads it before and after, to know that someone wants
+    /// them back.
+    pub fn demands(&self) -> u64 {
+        self.0.demands.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reply_observer(&self) -> Option<&Arc<dyn ReplyObserver>> {
+        self.0.observer.get()
     }
 
     /// From now on a model that goes on the cards starts only if `check` finds room for it beside the other programs; `retry`
@@ -498,6 +585,12 @@ impl EngineManager {
     /// Changes the maximum time `release` waits for in-flight requests (see `RELEASE_WAIT`).
     pub fn set_release_wait(&self, d: Duration) {
         self.0.release_wait_ms.store(d.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Changes how long the conversations other than the last to work must be quiet for the engine to go back to one slot
+    /// (see `ONE_SLOT_AFTER`); it counts for the engines started after.
+    pub fn set_one_slot_after(&self, d: Duration) {
+        self.0.one_slot_after_ms.store(d.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// One line per control call in `manager.log` (logs folder): JSON, with local time.
@@ -552,7 +645,7 @@ impl EngineManager {
             s.failed = None;
             s.conversation_model = None;
         }
-        self.0.cv.notify_all();
+        self.changed();
         let (m, key) = (self.clone(), key.to_string());
         let _ = std::thread::Builder::new().name("engine-choice".into()).spawn(move || {
             if let Err(e) = m.use_with(Some(&key), &mut |_| {}, true, check, Asker::Other) {
@@ -584,6 +677,7 @@ impl EngineManager {
         let stops = s.stops;
         // The choice has begun to start, or its model was already there: from then on it is a request like the others.
         let mut begun = !choice;
+        let mut asked_for_it = false;
         loop {
             let want = match key.map(str::to_string).or_else(|| s.wanted.clone()) {
                 Some(k) => k,
@@ -600,7 +694,7 @@ impl EngineManager {
             if let (false, Err(e)) = (runs, refuse_blocked(&s, &want)) {
                 if !begun && s.chosen.as_deref() == Some(want.as_str()) {
                     s.chosen = None;
-                    self.0.cv.notify_all();
+                    self.changed();
                 }
                 return Err(e);
             }
@@ -624,6 +718,8 @@ impl EngineManager {
                 let exited = s.running.as_mut().and_then(|a| a.child.try_wait().ok().flatten());
                 if let Some(st) = exited {
                     let a = s.running.take().expect("running engine");
+                    // The engine that starts again begins with one slot: the conversations ask for more if they still need them.
+                    s.more_slots = None;
                     let key = a.plan.key.clone();
                     let log = self.0.logs.join(format!("{}.log", a.plan.spec.name));
                     let code = st.code();
@@ -647,12 +743,12 @@ impl EngineManager {
                 Phase::Running if runs && (!s.stale || s.blocked.contains(&want)) => {
                     if !begun {
                         s.chosen = None;
-                        self.0.cv.notify_all();
+                        self.changed();
                     }
                     s.in_flight += 1;
                     let url = s.running.as_ref().map(|a| a.plan.url.clone()).unwrap_or_default();
-                    let slot = s.running.as_ref().and_then(|a| a.slot.clone());
-                    return Ok(Permit { m: self.clone(), url, key: want, slot });
+                    let slots = s.running.as_ref().and_then(|a| a.slots.clone());
+                    return Ok(Permit { m: self.clone(), url, key: want, slots });
                 }
                 Phase::Starting => {
                     if !begun {
@@ -662,7 +758,7 @@ impl EngineManager {
                         } else {
                             s.stop_load = true;
                         }
-                        self.0.cv.notify_all();
+                        self.changed();
                     }
                     s = self.wait(s, Duration::from_secs(1));
                 }
@@ -699,6 +795,10 @@ impl EngineManager {
                     };
                 }
                 Phase::Releasing | Phase::Released => {
+                    if !asked_for_it {
+                        asked_for_it = true;
+                        self.0.demands.fetch_add(1, Ordering::SeqCst);
+                    }
                     if choice {
                         self.park(&mut s, want);
                         return Err(anyhow::Error::new(Parked));
@@ -741,7 +841,7 @@ impl EngineManager {
         }
         s.wanted = Some(key);
         s.wanted_by_choice = true;
-        self.0.cv.notify_all();
+        self.changed();
     }
 
     fn wait<'a>(&self, s: MutexGuard<'a, State>, d: Duration) -> MutexGuard<'a, State> {
@@ -763,19 +863,39 @@ impl EngineManager {
         refuse_blocked(&s, key)?;
         let before = moment(&s);
         let excluded = if s.all { None } else { Some(s.excluded.clone()) };
+        let more = s.more_slots.as_deref() == Some(key);
         drop(s);
         let plan = match &excluded {
             None => Err(anyhow::anyhow!(tr!(
                 "le schede video sono tutte liberate per un altro lavoro",
                 "all the graphics cards are released for another job"
             ))),
-            Some(excluded) => self.plan(key, excluded).map_err(|e| anyhow::Error::new(WillNotStart(format!("{e:#}")))),
+            Some(excluded) => match self.plan(key, excluded) {
+                Err(e) if asker != Asker::Other && e.is::<NotHere>() => Err(e),
+                plan => plan.map_err(|e| anyhow::Error::new(WillNotStart(format!("{e:#}")))),
+            },
         };
+        // The engine of a model whose conversations work together starts with the slots its plan can take, if it still can.
+        let plan = plan.map(|p| if more { p.with_more_slots().unwrap_or(p) } else { p });
+        let grown = plan.as_ref().is_ok_and(|p| p.slots.as_ref().is_some_and(|c| c.parallel > 1));
         let mut s = self.lock();
         if moment(&s) != before {
             return Err(anyhow::Error::new(Moved));
         }
         refuse_blocked(&s, key)?;
+        // A request that names a model no longer on the computer (the agent trying again an answer that its removal cut) is
+        // refused and nothing else: no start has failed, and what waits for the engine does not wait for that model.
+        let plan = match plan {
+            Err(e) if e.is::<NotHere>() => {
+                // A running engine that was to start again, for more slots, cannot: it keeps serving as it is.
+                if s.running.as_ref().is_some_and(|a| a.plan.key == key) {
+                    s.stale = false;
+                    s.more_slots = None;
+                }
+                return Err(e);
+            }
+            plan => plan,
+        };
         let wanted_before = s.wanted.clone();
         let stale_before = s.stale;
         let conversations_before = s.conversation_model.clone();
@@ -799,10 +919,13 @@ impl EngineManager {
         }
         s.error = None;
         s.stale = false;
+        if !grown {
+            s.more_slots = None;
+        }
         // From here the state tells what is loading: the save and the stop of the model before are part of the wait.
         s.loading = plan.as_ref().ok().map(|plan| (plan.clone(), Instant::now()));
         let mut old = s.running.take();
-        self.0.cv.notify_all();
+        self.changed();
         drop(s);
         let outcome = match plan {
             Err(e) => Err(e),
@@ -813,8 +936,8 @@ impl EngineManager {
                 let room = if check { self.room_for(&plan, excluded.as_deref().unwrap_or_default()) } else { Ok(()) };
                 let notice = self.unread_cards(&plan);
                 let processor = plan.fallback.clone();
-                let started = room.and_then(|()| self.start_process(plan, tick)).map(|mut a| {
-                    a.notice = notice;
+                let started = room.and_then(|()| self.start_process(plan, excluded.as_deref().unwrap_or_default(), tick, &|| self.lock().stop_load)).map(|mut a| {
+                    a.notice = [notice, a.notice.take()].into_iter().flatten().reduce(|unread, less| format!("{unread} {less}"));
                     a
                 });
                 match (started, processor) {
@@ -833,11 +956,15 @@ impl EngineManager {
                 s.running = Some(a);
                 s.failed = None;
                 self.recheck_after_load(&mut s);
-                self.0.cv.notify_all();
+                self.changed();
                 Ok(s)
             }
             Err(e) => {
                 let stopped = e.is::<LoadStopped>();
+                // An engine with several slots that does not start is not asked for again: the next request starts one with one.
+                if grown && old.is_none() {
+                    s.more_slots = None;
+                }
                 if stopped {
                     s.stops += 1;
                     s.last_stopped = Some(key.to_string());
@@ -861,7 +988,7 @@ impl EngineManager {
                     None => s.phase = if stopped { Phase::Stopped } else { Phase::Error },
                 }
                 self.recheck_after_load(&mut s);
-                self.0.cv.notify_all();
+                self.changed();
                 Err(e)
             }
         }
@@ -887,17 +1014,15 @@ impl EngineManager {
         (self.0.planner)(key, port, excluded)
     }
 
-    /// Before `plan` starts on the cards: when other programs hold memory it counts on, it does not start (`TakenByOthers`).
+    /// Before `plan` starts: when other programs hold memory it counts on, it does not start (`TakenByOthers`). A plan on the processor
+    /// is looked at too: in «automatic» a program that holds the cards sends the model there, and the user decides that, not the app.
     /// A check that fails is logged (`room`) and does not keep it from starting. On the GPUs of an engine of ours stopped less than `FREED_WITHIN` ago the memory is read again until
     /// that has passed: what the engine still holds there is not another program's. `lent`: the GPUs lent to another job.
     fn room_for(&self, plan: &EnginePlan, lent: &[u32]) -> Result<()> {
         let Some(check) = self.0.room.get() else { return Ok(()) };
-        if plan.gpus_used.is_empty() {
-            return Ok(());
-        }
         loop {
             let used = (self.0.measure)();
-            let taken = match check(&plan.key, lent, &used) {
+            let taken = match check(plan, lent, &used) {
                 Ok(None) => return Ok(()),
                 Ok(Some(taken)) => taken,
                 Err(e) => {
@@ -930,8 +1055,8 @@ impl EngineManager {
     fn on_the_processor(&self, processor: EnginePlan, failed: anyhow::Error, tick: &mut dyn FnMut(u64)) -> Result<Running> {
         self.log(serde_json::json!({ "event": "fallback", "model": processor.key, "error": format!("{failed:#}") }));
         self.lock().loading = Some((processor.clone(), Instant::now()));
-        self.0.cv.notify_all();
-        let mut a = self.start_process(processor, tick)?;
+        self.changed();
+        let mut a = self.start_process(processor, &[], tick, &|| self.lock().stop_load)?;
         a.fell_back = true;
         a.notice = Some(match failed.downcast_ref::<TakenByOthers>() {
             Some(refused) => format!("{} {}", refused.sentence, tr!("Gira sul processore.", "It runs on the processor.")),
@@ -958,9 +1083,70 @@ impl EngineManager {
         ))
     }
 
-    fn start_process(&self, plan: EnginePlan, tick: &mut dyn FnMut(u64)) -> Result<Running> {
+    /// The memory used on `gpus` (as `GpuMeter` reads it) just before an engine starts there. What an engine of ours that closed there
+    /// less than `FREED_WITHIN` ago held goes back with a delay: the reading is repeated until it stops falling. Empty without
+    /// cards, and when the memory cannot be read.
+    fn settled_memory(&self, gpus: &[Gpu]) -> Vec<(u32, u64, u64)> {
+        if gpus.is_empty() {
+            return Vec::new();
+        }
+        let freeing = || self.0.freed.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(at, cards)| at.elapsed() < FREED_WITHIN && gpus.iter().any(|g| cards.contains(&g.index)));
+        let used_on_gpus = |used: &[(u32, u64, u64)]| used.iter().filter(|u| gpus.iter().any(|g| g.index == u.0)).map(|u| u.1).sum::<u64>();
+        let mut used = (self.0.measure)();
+        while freeing() {
+            std::thread::sleep(Duration::from_millis(200));
+            let next = (self.0.measure)();
+            let settled = used_on_gpus(&next) >= used_on_gpus(&used);
+            used = next;
+            if settled {
+                break;
+            }
+        }
+        used
+    }
+
+    /// The context a plan on dedicated cards starts with: the engine's own memory fit says how much the cards hold now, and the plan
+    /// asks for no more than that (`fit::context`). What the user sees from here on (the state, the row of the model) is that
+    /// context. A fit that cannot be had is an error: the old estimate does not stand in for it.
+    fn fit_context(&self, plan: &mut EnginePlan, log: &std::fs::File, stop: &dyn Fn() -> bool) -> Result<()> {
+        let t0 = Instant::now();
+        let (asked, q8_before) = (plan.wanted_context(), plan.q8_cache());
+        let fitted = fit::context(plan, &self.0.logs, log, stop).inspect_err(|e| {
+            if !e.is::<LoadStopped>() {
+                self.log(serde_json::json!({ "event": "fit", "model": plan.key, "asked": asked, "error": format!("{e:#}") }));
+            }
+        })?;
+        plan.with_context(fitted);
+        let cache = if plan.q8_cache() != q8_before { "q8_0, more context than f16" } else if plan.q8_cache() { "q8_0" } else { "f16" };
+        self.log(serde_json::json!({ "event": "fit", "model": plan.key, "asked": asked, "ctx": fitted, "cache": cache, "ms": t0.elapsed().as_millis() as u64 }));
+        // The load in progress shows the context it will have, not the estimate.
+        let mut s = self.lock();
+        if let Some((loading, _)) = s.loading.as_mut().filter(|(l, _)| l.url == plan.url) {
+            loading.ctx = fitted;
+        }
+        drop(s);
+        self.changed();
+        Ok(())
+    }
+
+    /// Starts the process of `plan` and waits until it answers. `stop` ends the wait when the load is no longer wanted (`LoadStopped`).
+    /// `lent`: the GPUs lent to another job.
+    fn start_process(&self, mut plan: EnginePlan, lent: &[u32], tick: &mut dyn FnMut(u64), stop: &dyn Fn() -> bool) -> Result<Running> {
         let log = self.0.logs.join(format!("{}.log", plan.spec.name));
         let out = mango_common::fresh_log(&log).with_context(|| format!("log {}", log.display()))?;
+        let before = self.settled_memory(&plan.gpus_used);
+        if plan.fit.is_some() {
+            // The cards do not hold the model: another program takes the blame only if the room check says the model would
+            // stay on its cards without what that program holds; otherwise it is the size of the model.
+            self.fit_context(&mut plan, &out, stop).map_err(|e| {
+                let taken = self.0.room.get().filter(|_| e.is::<DoesNotFit>()).and_then(|check| check(&plan, lent, &before).ok().flatten());
+                match taken {
+                    Some(taken) => anyhow::Error::new(TakenByOthers { sentence: taken.sentence, detail: format!("{e:#}") }),
+                    None => e,
+                }
+            })?;
+        }
+        let notice = (plan.ctx < plan.wanted_context()).then(|| engine_cfg::less_context_sentence(&plan, &before));
         let mut cmd = Command::new(&plan.spec.exe);
         cmd.args(&plan.spec.args)
             .stdin(Stdio::null())
@@ -983,25 +1169,21 @@ impl EngineManager {
         if let Some(note) = plan.slots.as_ref().and_then(prefix::trim) {
             self.log(serde_json::json!({ "event": "slot files", "model": plan.key, "note": note }));
         }
-        let slot = plan.slots.clone().map(|c| Arc::new(prefix::Slot::new(c)));
-        let mut a = Running { plan, child, slot, notice: None, fell_back: false };
-        match wait_healthy(&mut a, &log, tick, &|| self.lock().stop_load) {
+        let slots = plan.slots.clone().map(|c| Arc::new(slots::Slots::new(c)));
+        let mut a = Running { plan, child, slots, notice, fell_back: false };
+        match wait_healthy(&mut a, &log, tick, stop) {
             Ok(()) => {
                 let loaded = t0.elapsed();
-                // The conversation used last: the on-disk memory restores it before the engine says it's ready;
-                // the other engines restore it with the plan's startup call. If it fails the engine works anyway
-                // (it rereads everything) and the log says so.
+                // The profiles' engines restore the conversation used last with the plan's startup call (the on-disk memory does
+                // it before the engine says it's ready); if it fails the engine works anyway (it rereads everything) and the
+                // log says so. The official engine restores nothing now: each conversation comes back when its request does.
                 let mut line = serde_json::json!({ "event": "restore", "model": a.plan.key });
                 match (&a.plan.spec.startup_post, &a.plan.slots) {
                     (Some(c), _) => match c.send() {
                         Ok(v) => line["token"] = v["n_restored"].clone(),
                         Err(e) => line["error"] = format!("{e:#}").into(),
                     },
-                    (None, Some(cache)) => {
-                        for (k, v) in prefix::restore_last(cache, &a.plan.url).as_object().into_iter().flatten() {
-                            line[k] = v.clone();
-                        }
-                    }
+                    (None, Some(_)) => line["conversations"] = a.slots.as_ref().map_or(0, |slots| slots.conversations()).into(),
                     (None, None) => line["token"] = cached_tokens(&a.plan.url).into(),
                 }
                 // The start has two slow parts, told apart: the model loading (until the engine answers) and the conversation
@@ -1010,6 +1192,12 @@ impl EngineManager {
                 line["restore_ms"] = ((t0.elapsed() - loaded).as_millis() as u64).into();
                 line["ms"] = (t0.elapsed().as_millis() as u64).into();
                 self.log(line);
+                if let Some(slots) = a.slots.as_ref().filter(|s| s.swaps()) {
+                    self.watch_slots(slots.clone());
+                }
+                if !before.is_empty() {
+                    engine_cfg::hardware::set_own_memory(self.0.owner, held_by_engine(&before, &(self.0.measure)(), &a.plan.gpus_used));
+                }
                 Ok(a)
             }
             Err(e) => {
@@ -1031,6 +1219,10 @@ impl EngineManager {
 
     /// `release` for whoever gives the GPUs back by itself with `give_back`: the answer is the loan's number.
     pub fn lend(&self, gpus: Option<&[u32]>, who: Requester) -> Result<u64> {
+        if let Some(sentence) = self.0.alone.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            self.0.demands.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("{sentence}");
+        }
         let mut s = self.lock();
         while matches!(s.phase, Phase::Starting | Phase::Releasing) {
             s = self.wait(s, Duration::from_secs(1));
@@ -1064,6 +1256,7 @@ impl EngineManager {
                 s = self.wait(s, left);
             }
             let to_stop = s.running.take();
+            s.more_slots = None;
             s.reduced = false;
             // The phase stays `releasing` until the engine is stopped: a request arriving during the save would
             // start an engine (on the remaining GPUs) that would read from disk the conversation from before the
@@ -1077,7 +1270,7 @@ impl EngineManager {
                 s.phase = Phase::Released;
             }
             drop(s);
-            self.0.cv.notify_all();
+            self.changed();
         } else {
             if s.running.is_none() {
                 s.phase = Phase::Released;
@@ -1101,7 +1294,7 @@ impl EngineManager {
             if s.loans.len() == before || !s.loans.is_empty() {
                 recompute_excluded(&mut s);
                 drop(s);
-                self.0.cv.notify_all();
+                self.changed();
                 return Ok(self.state());
             }
         }
@@ -1134,6 +1327,7 @@ impl EngineManager {
                 // `starting` until the old one is stopped: a request arriving while it saves would start another,
                 // which would read from disk the conversation from before the save.
                 s.phase = Phase::Starting;
+                s.more_slots = None;
                 s.running.take()
             } else {
                 None
@@ -1141,7 +1335,7 @@ impl EngineManager {
             if s.phase == Phase::Released {
                 s.phase = Phase::Stopped;
             }
-            self.0.cv.notify_all();
+            self.changed();
             (s.wanted.clone(), to_stop)
         };
         if let Some(a) = to_stop {
@@ -1151,7 +1345,7 @@ impl EngineManager {
                 s.phase = Phase::Stopped;
             }
             drop(s);
-            self.0.cv.notify_all();
+            self.changed();
         }
         if let Some(k) = wanted {
             drop(self.use_with(Some(&k), tick, false, true, Asker::Other)?);
@@ -1225,11 +1419,68 @@ impl EngineManager {
         self.lock().phase
     }
 
+    /// A conversation has to work together with the one that is at work on the engine's one slot: the engine is to be started again
+    /// with the slots its plan can take, as soon as no request is in it (`stale`: the requests that arrive meanwhile wait for the
+    /// restart, and the ones that are being served finish). `true` if the engine of `key` is going to restart that way, and the
+    /// caller is to ask again for its engine once it has given up the permit it holds; `false` if it cannot have more slots.
+    pub(crate) fn want_more_slots(&self, key: &str) -> bool {
+        let mut s = self.lock();
+        let can = s.phase == Phase::Running
+            && s.running.as_ref().is_some_and(|a| a.plan.key == key && a.plan.slots.as_ref().is_some_and(|c| c.parallel == 1 && c.growth.is_some()));
+        if !can {
+            return false;
+        }
+        if s.more_slots.as_deref() != Some(key) {
+            s.more_slots = Some(key.to_string());
+            self.log(serde_json::json!({ "event": "slots", "action": "more", "model": key }));
+        }
+        // Also when it was asked before: a reload that found the plan unchanged may have cleared `stale` meanwhile.
+        s.stale = true;
+        self.changed();
+        true
+    }
+
+    /// Only one conversation is left at work on an engine with several slots (`Slots::wait_for_one`): the engine is started again
+    /// with one, as soon as no request is in it, like any other reload. Nothing if the engine is no longer that one.
+    fn back_to_one_slot(&self, slots: &Arc<slots::Slots>) {
+        let key = {
+            let mut s = self.lock();
+            let Some(a) = s.running.as_ref().filter(|a| s.phase == Phase::Running && a.slots.as_ref().is_some_and(|x| Arc::ptr_eq(x, slots))) else { return };
+            let key = a.plan.key.clone();
+            s.more_slots = None;
+            s.stale = true;
+            key
+        };
+        self.log(serde_json::json!({ "event": "slots", "action": "one", "model": key }));
+        self.changed();
+        self.reload(&key);
+    }
+
+    /// Looks after an engine that has several slots: when only one conversation is left at work it goes back to one.
+    fn watch_slots(&self, slots: Arc<slots::Slots>) {
+        slots.ready();
+        let quiet = Duration::from_millis(self.0.one_slot_after_ms.load(Ordering::Relaxed));
+        let weak = Arc::downgrade(&self.0);
+        let watching = std::thread::Builder::new().name("engine-slots".into()).spawn(move || {
+            if !slots.wait_for_one(quiet) {
+                return;
+            }
+            if let Some(inner) = weak.upgrade() {
+                EngineManager(inner).back_to_one_slot(&slots);
+            }
+        });
+        if let Err(e) = watching {
+            self.log(serde_json::json!({ "event": "slots", "error": e.to_string() }));
+        }
+    }
+
     /// Stops the engine: first the conversation is saved in the on-disk memory (`shutdown_post`), then the process.
     /// The save's outcome, tokens and time go in the log.
     fn stop_process(&self, mut a: Running) {
-        if let (Some(slot), true) = (&a.slot, matches!(a.child.try_wait(), Ok(None))) {
-            self.log(prefix::save_last(slot, &a.plan.url));
+        if let (Some(slots), true) = (&a.slots, matches!(a.child.try_wait(), Ok(None))) {
+            for line in slots.save_all(&a.plan.url) {
+                self.log(line);
+            }
         } else if let Some(c) = &a.plan.spec.shutdown_post {
             if matches!(a.child.try_wait(), Ok(None)) {
                 let t0 = Instant::now();
@@ -1253,12 +1504,36 @@ impl EngineManager {
     /// The only place an engine process of ours ends: stopped, a load that failed or was stopped, one that exited by itself.
     /// Its GPUs are noted as `freed`: what it held there goes back with a delay, and is not another program's (`room_for`).
     fn close(&self, mut a: Running) {
+        if let Some(slots) = &a.slots {
+            slots.close();
+        }
         let _ = a.child.kill();
         let _ = a.child.wait();
+        engine_cfg::hardware::release_own_memory(self.0.owner, FREED_WITHIN);
         if let Some(port) = port_of(&a.plan.url) {
             self.0.ports.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != port);
         }
         *self.0.freed.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), a.plan.gpus_used.iter().map(|g| g.index).collect()));
+    }
+
+    /// While `sentence` is set no other loan is made: `lend` answers with it. The computer's measure holds the cards alone so.
+    pub(crate) fn alone(&self, sentence: Option<String>) {
+        *self.0.alone.lock().unwrap_or_else(|e| e.into_inner()) = sentence;
+    }
+
+    /// Waits until the memory an engine of ours held on the cards has had `FREED_WITHIN` to go back, or `stop` says to stop;
+    /// `false` when it stopped.
+    pub(crate) fn wait_until_freed(&self, stop: &dyn Fn() -> bool) -> bool {
+        loop {
+            let left = self.0.freed.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Duration::ZERO, |(at, _)| FREED_WITHIN.saturating_sub(at.elapsed()));
+            if left.is_zero() {
+                return true;
+            }
+            if stop() {
+                return false;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
     }
 
     /// The memory used on each GPU (as `GpuMeter` reads it) once an engine of ours closed less than `FREED_WITHIN` ago has had
@@ -1300,7 +1575,12 @@ impl EngineManager {
             }
         };
         let cards = |p: &EnginePlan| p.gpus_used.iter().map(|g| g.index).collect::<Vec<_>>();
-        let same = |p: &EnginePlan| p.ctx == now.ctx && cards(p) == cards(&now);
+        // the threads too: a model on the processor started again with others runs at another speed
+        let threads = |p: &EnginePlan| p.spec.args.windows(2).find(|w| w[0] == "-t" || w[0] == "--threads").map(|w| w[1].clone());
+        // A model that started with less context than it asked (the engine's memory fit) starts again at any choice: the fit measures
+        // again, after the user closed the program that held its cards.
+        let cut = now.ctx < now.wanted_context();
+        let same = |p: &EnginePlan| !cut && p.wanted_context() == now.wanted_context() && cards(p) == cards(&now) && threads(p) == threads(&now);
         let plan = self.plan(&now.key, &excluded);
         {
             let mut s = self.lock();
@@ -1331,7 +1611,7 @@ impl EngineManager {
                 Ok(_) => s.stale = true,
             }
         }
-        self.0.cv.notify_all();
+        self.changed();
         let (m, key) = (self.clone(), now.key.clone());
         // Without the thread the model stays `stale`: the next request for it loads it again.
         if let Err(e) = std::thread::Builder::new().name("engine-reload".into()).spawn(move || m.reload(&key)) {
@@ -1366,48 +1646,70 @@ impl EngineManager {
     /// it gets `BeingRemoved` (422 on the port) instead. It is for taking the model off the computer: take the guard,
     /// stop the engine if it runs the model (`unload`), delete the files, drop the guard. The guard stops nothing itself:
     /// a model running when it is taken answers until `unload`, one loading finishes loading. The conversations no longer
-    /// stay on it (`PublicState::conversation_model`).
+    /// stay on it (`PublicState::conversation_model`), and a start of it that failed is no longer told.
     pub fn block_starts(&self, key: &str) -> StartBlock {
         let mut s = self.lock();
         s.blocked.push(key.to_string());
         if s.conversation_model.as_deref() == Some(key) {
             s.conversation_model = None;
         }
+        if s.failed.as_ref().is_some_and(|f| f.model == key) {
+            s.failed = None;
+        }
         drop(s);
+        self.changed();
         StartBlock { m: self.clone(), key: key.to_string() }
     }
 
-    /// Stops the engine and forgets its model: the model was taken off the computer.
+    /// Stops the engine, which saves its conversations, and forgets its model.
     pub fn unload(&self) {
         self.stop();
+        self.forget_wanted();
+    }
+
+    /// Stops the engine at once and forgets its model: the model was taken off the computer, and what was kept of its
+    /// conversations goes with it. Nothing is saved: the engine saves a slot only when its answer is over.
+    pub fn discard(&self) {
+        if let Some(a) = self.take_running() {
+            self.close(a);
+        }
+        self.changed();
+        self.forget_wanted();
+    }
+
+    fn forget_wanted(&self) {
         let mut s = self.lock();
         s.wanted = None;
         s.failed = None;
         s.error = None;
+        drop(s);
+        self.changed();
     }
 
     /// Stops the engine (app shutdown, or the engine of another PC taking its place): a model that is loading stops
     /// loading and a model picked is no longer wanted; a running one saves the conversation (if it has the on-disk
     /// memory) and stops.
     pub fn stop(&self) {
-        let a = {
-            let mut s = self.lock();
-            s.chosen = None;
-            s.recheck = false;
-            s.wanted_by_choice = false;
-            while s.phase == Phase::Starting {
-                s.stop_load = true;
-                self.0.cv.notify_all();
-                s = self.wait(s, Duration::from_millis(200));
-            }
-            s.phase = Phase::Stopped;
-            s.reduced = false;
-            s.running.take()
-        };
-        if let Some(a) = a {
+        if let Some(a) = self.take_running() {
             self.stop_process(a);
         }
-        self.0.cv.notify_all();
+        self.changed();
+    }
+
+    fn take_running(&self) -> Option<Running> {
+        let mut s = self.lock();
+        s.chosen = None;
+        s.recheck = false;
+        s.wanted_by_choice = false;
+        while s.phase == Phase::Starting {
+            s.stop_load = true;
+            self.changed();
+            s = self.wait(s, Duration::from_millis(200));
+        }
+        s.phase = Phase::Stopped;
+        s.reduced = false;
+        s.more_slots = None;
+        s.running.take()
     }
 }
 
@@ -1427,12 +1729,30 @@ fn wait_healthy(a: &mut Running, log: &Path, tick: &mut dyn FnMut(u64), stop: &d
             }
         }
         if let Ok(Some(st)) = a.child.try_wait() {
+            if let Some(code) = mango_common::load_failure::library_failure(&st) {
+                let label = &a.plan.label;
+                return Err(user_error(
+                    &tr!(
+                        "Al motore di {label} manca un file, o un suo file non è quello giusto: non può partire. Apri i log di Mango Code per i dettagli.",
+                        "The engine of {label} is missing a file, or one of its files is not the right one: it cannot start. Open the Mango Code logs for details."
+                    ),
+                    tr!(
+                        "il motore non ha caricato una libreria (codice {:#x}).
+{}",
+                        "the engine could not load a library (code {:#x}).
+{}",
+                        code,
+                        tail(log, 12)
+                    ),
+                ));
+            }
             let what = if OUT_OF_MEMORY.iter().any(|m| tail(log, 40).contains(m)) {
+                let processor = engine_cfg::on_the_processor();
                 tr!(
                     "Il modello non è entrato in memoria mentre si caricava. Chiudi i programmi che ne occupano tanta (giochi, altri \
-                     modelli) e riprova, oppure scegli un modello più piccolo.",
+                     modelli) e riprova, scegli un modello più piccolo, oppure {processor}.",
                     "The model did not fit in memory while loading. Close the programs that use a lot of it (games, other \
-                     models) and try again, or choose a smaller model."
+                     models) and try again, choose a smaller model, or {processor}."
                 )
             } else {
                 tr!(
@@ -1534,6 +1854,18 @@ mod tests {
 
     fn manager_without_models(dir: &Path) -> EngineManager {
         EngineManager::new(Box::new(|key, _, _| bail!("no model in the tests ({key})")), Box::new(Vec::new), dir)
+    }
+
+    /// What the engine holds on a card is what came with it: the memory in use after the load less what was in use before; the
+    /// cards without a reading, before or after, are not there.
+    #[test]
+    fn an_engine_holds_what_the_memory_in_use_gained_with_it() {
+        let gpu = |i| Gpu { index: i, name: format!("GPU {i}"), vendor: engine_cfg::Vendor::Nvidia, memory_mib: 8192, shared_mib: 0, cuda_driver: None, cc: None, used_mib: None };
+        let before = [(0, 345, 8192), (1, 0, 8192)];
+        let after = [(0, 6600, 8192), (1, 10, 8192), (2, 9000, 8192)];
+        assert_eq!(held_by_engine(&before, &after, &[gpu(0), gpu(1), gpu(2), gpu(3)]), [(0, 6255), (1, 10)]);
+        assert_eq!(held_by_engine(&before, &[(0, 100, 8192)], &[gpu(0)]), [(0, 0)], "the other programs gave memory back: not negative");
+        assert!(held_by_engine(&before, &[], &[gpu(0)]).is_empty());
     }
 
     /// The automatic resume starts when the last loan has ended, but it runs on a separate thread: a loan born

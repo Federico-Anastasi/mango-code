@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, describe, expect, test } from "bun:test"
+import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { Server } from "../../src/server/server"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances } from "../fixture/fixture"
@@ -14,6 +15,14 @@ afterEach(async () => {
   await resetDatabase()
 })
 
+// The server built here keeps the app's stream open (it was built with MANGO_CONTROL_URL set): it is closed with the file,
+// or it goes on asking the control servers of the next files.
+afterAll(async () => {
+  await HttpApiApp.webHandler().dispose()
+  HttpApiApp.webHandler.reset()
+  Server.Default.reset()
+})
+
 /** A fake control server: answers every request with what `reply` says, and remembers what it received. */
 function control(reply: (path: string) => { status: number; body: unknown } | Promise<never>) {
   const seen: { method: string; path: string; body: string; origin: string | null }[] = []
@@ -22,6 +31,8 @@ function control(reply: (path: string) => { status: number; body: unknown } | Pr
     hostname: "127.0.0.1",
     async fetch(request) {
       const path = new URL(request.url).pathname
+      // the stream of the state, which the server opens by itself when it is built with MANGO_CONTROL_URL: not a route
+      if (path === "/control/events") return new Response(null, { status: 404 })
       seen.push({ method: request.method, path, body: await request.text(), origin: request.headers.get("origin") })
       const answer = await reply(path)
       return Response.json(answer.body, { status: answer.status })

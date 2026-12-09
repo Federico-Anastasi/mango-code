@@ -4,6 +4,7 @@ import {
   arrivingRows,
   contextIssue,
   diskLabel,
+  diskSpace,
   downloadLine,
   parseContext,
   parseSamplingValue,
@@ -36,6 +37,7 @@ describe("the lines of the models", () => {
       bytes_per_second: 1024 * 1024,
       error: null,
       engine_only: false,
+      waiting_for: null,
     }
     expect(downloadLine(download, language)).toContain('mango.eta.minutes {"count":10}')
     // while it comes, the line says the work goes on
@@ -52,6 +54,11 @@ describe("the lines of the models", () => {
     expect(downloadLine({ ...download, engine_only: true }, language)).toStartWith("mango.engine.updating · ")
     expect(downloadLine({ ...download, state: "waiting", engine_only: true }, language)).toStartWith(
       "mango.engine.updating · ",
+    )
+    // one that waits says which download it waits for, when it waits for one
+    expect(downloadLine({ ...download, state: "waiting" }, language)).toEndWith("settings.models.download.waiting")
+    expect(downloadLine({ ...download, state: "waiting", waiting_for: "Big" }, language)).toEndWith(
+      'settings.models.download.waitingFor {"model":"Big"}',
     )
   })
 
@@ -130,9 +137,30 @@ describe("the lines of the models", () => {
   })
 
   test("the space of the models names the drive of their folder, or the folder where it has none", () => {
-    const disk = { path: "c:\\Mango\\models", used_bytes: 41e9, free_bytes: 1 }
-    expect(diskLabel(disk, t)).toContain('"drive":"C:"')
-    expect(diskLabel({ ...disk, path: "/home/ada/models" }, t)).toContain('"drive":"/home/ada/models"')
+    const disk = { path: "c:\\Mango\\models", used_bytes: 41e9, free_bytes: 1, drives: [] }
+    expect(diskSpace(disk, t)).toContain('"drive":"C:"')
+    expect(diskSpace({ ...disk, path: "/home/ada/models" }, t)).toContain('"drive":"/home/ada/models"')
+    expect(diskLabel(disk, t)).toStartWith("settings.models.disk ")
+  })
+
+  test("models kept on other drives are counted where they are, each drive named", () => {
+    const disk = {
+      path: "c:\\Mango\\models",
+      used_bytes: 66e9,
+      free_bytes: 1,
+      drives: [
+        { drive: "D:", bytes: 60e9 },
+        { drive: "C:", bytes: 6e9 },
+      ],
+    }
+    const flat = (key: string | number, params?: Record<string, unknown>) =>
+      params ? `${key}(${Object.values(params).join(", ")})` : `${key}`
+    expect(diskSpace(disk, flat as never)).toMatch(
+      /^settings\.models\.space\.many\(61 GB, settings\.computer\.modelsFolder\.size\(\d+ GB, D:\), settings\.computer\.modelsFolder\.size\(.+ GB, C:\)\)$/,
+    )
+    const alone = diskSpace({ ...disk, drives: [{ drive: "D:", bytes: 66e9 }] }, flat as never)
+    expect(alone).toStartWith("settings.computer.modelsFolder.size(")
+    expect(alone).toEndWith(", D:)")
   })
 
   test("the versions of a repo in thirds of weight; a single one keeps its name", () => {
@@ -158,9 +186,9 @@ describe("the lines of the models", () => {
       recommended: true,
       with_images: { ...fit, bytes: 2 ** 31, context: 32768, gpus: ["RTX 3060 Ti", "GTX 1080"] },
     }
-    // how many cards, as the catalog's rows say it: the context of a larger one on two cards does not look random
-    expect(variantLine(variant, false, true, language)).toEndWith(" · mango.where.cards.one · 40K")
-    expect(variantLine(variant, true, true, language)).toEndWith(' · mango.where.cards.other {"count":2} · 32K')
+    // which cards, as the catalog's rows say it: the context of a larger one on two cards does not look random
+    expect(variantLine(variant, false, true, language)).toEndWith(" · RTX 3060 Ti · 40K")
+    expect(variantLine(variant, true, true, language)).toEndWith(' · mango.where.cards.named {"count":2,"cards":"RTX 3060 Ti + GTX 1080"} · 32K')
     expect(variantLine(variant, true, false, language)).not.toContain("Q4_K_M")
     // with images it does not fit: no context
     const tight = { ...variant, with_images: { ...fit, placement: null, context: null } }
@@ -197,7 +225,7 @@ describe("the lines of the models", () => {
     )
   })
 
-  test("«In arrivo» has one row for the engine, however many engines come", () => {
+  test("«Arriving» has one row for the engine, however many engines come", () => {
     const row = (model: string, engine_only: boolean) => ({
       model,
       label: model,
@@ -207,6 +235,7 @@ describe("the lines of the models", () => {
       bytes_per_second: 0,
       error: null,
       engine_only,
+      waiting_for: null,
     })
     const list = [row("a", false), row("b", true), row("c", true), row("d", false)]
     expect(arrivingRows(list).map((download) => download.model)).toEqual(["a", "b", "d"])

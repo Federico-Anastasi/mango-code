@@ -28,11 +28,13 @@ pub struct Route {
     pub resume_from: Option<usize>,
     /// Refuses with this status and, if not empty, this `X-Error-Code` (as Hugging Face does).
     pub refusal: Option<(u16, &'static str)>,
+    /// A request with `Range` is refused with this status; one without gets the file.
+    pub range_refusal: Option<u16>,
 }
 
 impl Route {
     pub fn file(body: Vec<u8>) -> Route {
-        Route { body, interrupt_at: None, stall_at: None, pause_every: None, ignore_range: false, resume_from: None, refusal: None }
+        Route { body, interrupt_at: None, stall_at: None, pause_every: None, ignore_range: false, resume_from: None, refusal: None, range_refusal: None }
     }
 
     pub fn refuse(status: u16, error_code: &'static str) -> Route {
@@ -149,6 +151,9 @@ fn reply(rq: tiny_http::Request, v: Route, range: Option<String>, released: &Arc
             "" => rq.respond(r),
             c => rq.respond(r.with_header(Header::from_bytes("X-Error-Code", c).unwrap())),
         };
+    }
+    if let Some(status) = v.range_refusal.filter(|_| range.is_some()) {
+        return rq.respond(Response::empty(status));
     }
     let total = v.body.len();
     let from = range

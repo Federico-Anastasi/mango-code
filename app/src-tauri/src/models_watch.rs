@@ -487,19 +487,43 @@ mod tests {
         silence(&changes);
     }
 
-    /// One virtual drive at a time: two tests would pick the same free letter.
-    static DRIVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// One virtual drive at a time on the whole computer: the mutex has a name, so a `cargo test` running beside this one cannot
+    /// pick the letter this one has unplugged for a moment. Taken and let go by the same thread.
+    struct Turn(HANDLE);
+
+    impl Turn {
+        fn take() -> Turn {
+            use windows::core::w;
+            use windows::Win32::System::Threading::CreateMutexW;
+            unsafe {
+                let mutex = CreateMutexW(None, false, w!("Local\\mango-code-test-virtual-drive")).expect("the mutex of the virtual drives");
+                // A thread that died holding it leaves it abandoned: the next one gets it all the same.
+                WaitForSingleObject(mutex, INFINITE);
+                Turn(mutex)
+            }
+        }
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            use windows::Win32::System::Threading::ReleaseMutex;
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
 
     /// A virtual drive for a test: the letter of a drive nobody uses, mapped to a folder, and unmapped when it is dropped.
     struct Drive {
         letter: String,
         folder: PathBuf,
-        _turn: std::sync::MutexGuard<'static, ()>,
+        _turn: Turn,
     }
 
     impl Drive {
         fn map(to: &Path) -> Drive {
-            let turn = DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+            let turn = Turn::take();
             let free = ('H'..='Z').rev().map(|c| format!("{c}:")).find(|d| !Path::new(&format!("{d}\\")).exists()).expect("a free drive letter");
             let drive = Drive { letter: free, folder: to.to_path_buf(), _turn: turn };
             drive.remap();

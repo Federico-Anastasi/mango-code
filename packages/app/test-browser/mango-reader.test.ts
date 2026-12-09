@@ -73,10 +73,19 @@ afterEach(() => {
   stops = []
 })
 
+// What the agent's event stream says to the reader: `say` is an event of it.
+let say: (type: string, properties?: unknown) => void = () => {}
+
 function read(url: string) {
   return createRoot((dispose) => {
     stops.push(dispose)
-    return createReader(() => ({ url, http: {} }))
+    return createReader(
+      () => ({ url, http: {} }),
+      (handler) => {
+        say = handler
+        return () => {}
+      },
+    )
   })
 }
 
@@ -97,7 +106,7 @@ describe("the app's state, read through the agent", () => {
     expect(reader.catalog()?.map((m) => m.key)).toEqual(["3.6"])
   })
 
-  test("the computer is read with the catalog; one that does not read is asked again at every read until it reads", async () => {
+  test("the computer is read with the catalog; one that does not read is asked again at each announcement until it reads", async () => {
     const fake = await agent()
     stops.push(fake.stop)
     fake.answers.state.push(state(1, { phase: "none" }))
@@ -107,17 +116,17 @@ describe("the app's state, read through the agent", () => {
     await until(() => reader.computerFailed())
     expect(reader.computer()).toBeUndefined()
     expect(fake.asked.models).toBe(1)
-    // a read of the state (the window shown again) asks the computer again, not the catalog
+    // an announced state asks the computer again, not the catalog
     fake.answers.computer.splice(0, 1, computer)
-    document.dispatchEvent(new Event("visibilitychange"))
+    say("mango.state", state(2, { phase: "none" }).body)
     await until(() => reader.computer() !== undefined)
     expect(reader.computer()?.cpu).toBe("Intel Core i7")
     expect(reader.computerFailed()).toBe(false)
     expect(fake.asked.models).toBe(1)
     // read, it waits for the catalog's revision
     const asked = fake.asked.computer
-    document.dispatchEvent(new Event("visibilitychange"))
-    await until(() => fake.asked.state === 3)
+    say("mango.state", state(3, { phase: "none" }).body)
+    await Bun.sleep(100)
     expect(fake.asked.computer).toBe(asked)
   })
 

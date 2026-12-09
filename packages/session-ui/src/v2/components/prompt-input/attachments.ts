@@ -2,11 +2,10 @@ import { onMount } from "solid-js"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import type { PromptInputV2Attachment, PromptInputV2Prompt } from "./types"
 
+const imageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+
 const accepted = [
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
+  ...imageTypes,
   "application/pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -66,6 +65,36 @@ const accepted = [
   ".zsh",
 ]
 
+/** What the file picker lists: without pictures when the model cannot see them. */
+export const acceptedAttachments = (images: boolean) =>
+  images ? accepted : accepted.filter((item) => !imageTypes.includes(item))
+
+const typeExtensions = new Map([
+  ["image/png", ["png"]],
+  ["image/jpeg", ["jpg", "jpeg"]],
+  ["image/gif", ["gif"]],
+  ["image/webp", ["webp"]],
+  ["application/pdf", ["pdf"]],
+  ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", ["docx"]],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ["xlsx"]],
+  ["application/vnd.openxmlformats-officedocument.presentationml.presentation", ["pptx"]],
+  ["text/*", ["txt", "text", "md", "markdown", "log", "csv"]],
+  ["application/json", ["json"]],
+  ["application/ld+json", ["jsonld"]],
+  ["application/toml", ["toml"]],
+  ["application/x-toml", ["toml"]],
+  ["application/x-yaml", ["yaml", "yml"]],
+  ["application/yaml", ["yaml", "yml"]],
+  ["application/xml", ["xml"]],
+])
+
+/** What a picker that lists files by extension (the desktop app's) shows: the same files as `acceptedAttachments`. */
+export const acceptedExtensions = (images: boolean) => [
+  ...new Set(acceptedAttachments(images).flatMap((item) => (item.startsWith(".") ? [item.slice(1)] : (typeExtensions.get(item) ?? [])))),
+]
+
+type Added = "added" | "image" | "unsupported"
+
 type PromptTarget = {
   current: () => PromptInputV2Prompt
   cursor: () => number | undefined
@@ -73,15 +102,13 @@ type PromptTarget = {
 }
 
 export type PromptInputV2AttachmentConfig = {
-  picker?: (
-    options: { defaultPath?: string; multiple?: boolean; accept?: string[] },
-    onFile: (file: File) => Promise<unknown>,
-  ) => Promise<void>
-  directory: () => string
   isDialogActive: () => boolean
   warn: () => void
+  /** A picture was left out because the model cannot see it. */
+  refuseImages: () => void
   duplicate: () => void
-  onError: (error: unknown) => void
+  /** A picker of the platform in place of the page's file input: the files chosen, or null. It does not reject. */
+  pick?: (images: boolean) => Promise<File[] | null>
   readClipboardImage?: () => Promise<File | null>
   getPathForFile?: (file: File) => string
   store?: (file: File) => Promise<{ id: string; url: string }>
@@ -94,6 +121,8 @@ export function createPromptInputV2Attachments(
     focusEditor: () => void
     addPart: (part: PromptInputV2Prompt[number]) => boolean
     setDraggingType: (type: "image" | "@mention" | null) => void
+    /** Whether the model sees pictures: if not, none is attached. */
+    images: () => boolean
   },
 ) {
   const capture = () => {
@@ -102,13 +131,11 @@ export function createPromptInputV2Attachments(
     if (!editor) return
     return { prompt, cursor: prompt.cursor() ?? cursorPosition(editor) }
   }
-  const add = async (file: File, toast = true, target = capture(), clipboard = false) => {
-    if (!target) return false
+  const add = async (file: File, target = capture(), clipboard = false): Promise<Added> => {
+    if (!target) return "unsupported"
     const mime = await attachmentMime(file)
-    if (!mime) {
-      if (toast) input.warn()
-      return false
-    }
+    if (!mime) return "unsupported"
+    if (mime.startsWith("image/") && !input.images()) return "image"
     const blob = input.store ? await input.store(file) : await blobReference(file)
     const sourcePath = input.getPathForFile?.(file) || undefined
     // Native clipboard images arrive with a fresh timestamped filename on every paste, so identical
@@ -125,7 +152,7 @@ export function createPromptInputV2Attachments(
       )
     if (duplicate) {
       input.duplicate()
-      return true
+      return "added"
     }
     const attachment: PromptInputV2Attachment = {
       type: "image",
@@ -136,15 +163,20 @@ export function createPromptInputV2Attachments(
       blob,
     }
     target.prompt.set([...target.prompt.current(), attachment], target.cursor)
-    return true
+    return "added"
   }
-  const addAttachments = async (files: File[], toast = true, target = capture()) => {
-    const found = await files.reduce(async (result, file) => {
-      const previous = await result
-      return (await add(file, false, target)) || previous
-    }, Promise.resolve(false))
-    if (!found && files.length > 0 && toast) input.warn()
-    return found
+  // A picture left out is always said; a file of a kind nobody reads only when nothing at all was attached.
+  const report = (results: Added[]) => {
+    if (results.includes("image")) input.refuseImages()
+    else if (results.length > 0 && !results.includes("added")) input.warn()
+  }
+  const addAttachments = async (files: File[], target = capture()) => {
+    const results = await files.reduce<Promise<Added[]>>(
+      async (all, file) => [...(await all), await add(file, target)],
+      Promise.resolve([]),
+    )
+    report(results)
+    return results.includes("added")
   }
   const handlePaste = async (event: ClipboardEvent) => {
     const clipboardData = event.clipboardData
@@ -158,14 +190,15 @@ export function createPromptInputV2Attachments(
       const file = item.getAsFile()
       return file ? [file] : []
     })
-    if (files.length > 0) {
-      await addAttachments(files, true, target)
-      return
-    }
+    // read before any await: the clipboard of a paste event is empty once the handler has yielded
     const plainText = clipboardData.getData("text/plain") ?? ""
+    // pictures refused (a model that cannot see them) leave the text that came with them, as Excel and Word copy both
+    if (files.length > 0 && ((await addAttachments(files, target)) || !plainText)) return
     if (input.readClipboardImage && !plainText) {
       const file = await input.readClipboardImage()
-      if (file && (await add(file, true, target, true))) return
+      const result = file ? await add(file, target, true) : undefined
+      if (result) report([result])
+      if (result === "added") return
     }
     if (!plainText) return
     const text = plainText.includes("\r") ? plainText.replace(/\r\n?/g, "\n") : plainText
@@ -213,15 +246,6 @@ export function createPromptInputV2Attachments(
     addAttachments,
     handlePaste,
     handleDrop,
-    pick(fallback: () => void) {
-      if (!input.picker) {
-        fallback()
-        return
-      }
-      void input
-        .picker({ defaultPath: input.directory(), multiple: true, accept: accepted }, (file) => add(file))
-        .catch(input.onError)
-    },
   }
 }
 
@@ -288,7 +312,7 @@ function cursorPosition(editor: HTMLElement) {
   return before.toString().replace(/\u200B/g, "").length
 }
 
-function largePaste(text: string) {
+export function largePaste(text: string) {
   if (text.length >= 8000) return true
   return text.split("\n").length - 1 >= 120
 }

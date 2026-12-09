@@ -1,0 +1,11 @@
+{
+  "name": "mango-code",
+  "owner": { "name": "Mango Code" },
+  "plugins": [
+    {
+      "name": "mango-companions",
+      "source": "./mango-companions",
+      "description": "Companions for Claude Code: sessions of Mango Code that work on their own tasks, with the model the user chose there."
+    }
+  ]
+}

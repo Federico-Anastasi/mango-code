@@ -7,12 +7,30 @@
 //! doesn't fit. The integrated graphics that borrows the PC's memory (`Hardware::borrows_ram`) does not break the rule:
 //! that memory is RAM, but the whole model sits on one device, and the graphics is never added to a dedicated card.
 //!
-//! `llama-server` options used, checked with `--help` and in the sources of build b12110 (`common/arg.cpp`,
+//! **What a card gives**: its memory less what other programs hold on it now (`Gpu::used_mib`, read) and what the engine takes
+//! beyond weights and cache: its context and its compute buffers, as measured (`hardware::ENGINE_OVERHEAD_MIB`). Two counts of
+//! them: with room to spare (`Hardware::model_memory_mib`) and at most (`most_memory_mib`: what the engine needs before a request). A model that fits only in the second is offered with the smallest context and the q8_0
+//! cache (`Placed::tight`), after the plans that fit in the first: the engine's start says whether it holds, and when it does not
+//! the user is told (`engine::wait_healthy`). `auto` tries the cards before the processor in both.
+//!
+//! `llama-server` options used, checked with `--help` and in the sources of build b12986 (`common/arg.cpp`,
 //! `common/fit.cpp`): `-fit off` (by default `-fit` is on and, if the cards' memory isn't enough, moves layers or
 //! experts to RAM), `-ngl all` (every layer on the cards), `-dev none` (nothing on the cards, image encoder
-//! included), `-c`, `-ctk`/`-ctv`, `-fa`, `-t`, `-np`, `--slot-save-path`, `--mmproj`, `--chat-template-file`. With
-//! more cards llama.cpp splits the layers by itself (`-sm layer` is the default). `--cache-disk` and MTP belong to
-//! the profiles' engines; the slot files of this plan are kept by the manager (`engine::prefix`).
+//! included), `-c`, `-ctk`/`-ctv`, `-fa`, `-t`, `-np`, `--kv-unified`, `--cache-ram`, `--no-cache-idle-slots`, `--ctx-checkpoints`,
+//! `--slot-save-path`, `--mmproj`, `--chat-template-file`. With more cards llama.cpp splits the layers by itself (`-sm layer` is the default).
+//! `--cache-disk` belongs to the engines that have it (`disk_memory`) and MTP to the profiles; the slot files of this plan are kept by the manager
+//! (`engine::slots`, `engine::prefix`).
+//!
+//! **Conversations at once**: the engine starts with one slot, which is the fastest for a conversation alone (with several slots
+//! some models, such as those with recurrent layers, lose the reuse of the computation graph between tokens, and a conversation alone
+//! can run a quarter slower). `-np N --kv-unified` makes N slots over one pool of context (`-c`) that they share, so a conversation
+//! alone can still fill it whole; the manager starts the engine that way, with the same context and the same GPUs, only while
+//! several conversations work together (`SlotCache::growth`, `engine::slots`). It schedules the slots: it names the slot of each
+//! conversation in the request, keeps their contexts inside the pool and saves on disk the ones it clears, so the engine's
+//! RAM cache of prompts is off (`--cache-ram 0`, and with it the clearing of idle slots into it, `--no-cache-idle-slots`) and the
+//! copies of its state that each slot keeps in RAM to roll back to are `CHECKPOINTS_PER_SLOT` (`--ctx-checkpoints`; the engine's
+//! default of 32 per slot is not something the plan counts). With one slot the arguments are those of a single conversation,
+//! without these flags. `parallel` below is how many slots the memory leaves room for: what the plan can grow to.
 //!
 //! **Which cards** depends on the model's choice (`choices.rs`), with the cards the user leaves out removed:
 //! - `auto`: the fewest cards that give `AUTO_CTX` tokens of context (65,536 in practice), the fastest first (`by_speed`); cards are
@@ -22,7 +40,11 @@
 //!   the model doesn't fit: the plan says so. `cpu`: the processor.
 //!
 //! The context is the model's target, or the one the user chose if smaller, when it fits; otherwise the largest that
-//! fits. With the Vulkan build the engine numbers its devices in its own order, not `Gpu::index`: it takes all the
+//! fits. On dedicated cards that is an estimate: the plan carries the engine's own memory fit (`fit.rs`), run at the start, which
+//! says how much the cards hold then and may lower the context; where it says that not even `MIN_CTX` fits, the plan's
+//! processor takes the model (`EnginePlan::fallback`, in «automatic» only).
+//!
+//! With the Vulkan build the engine numbers its devices in its own order, not `Gpu::index`: it takes all the
 //! cards, and a card can be left out (or lent) only if all of them are.
 
 use crate::catalog::{ModelCfg, ModelsFile, GENERAL_ENGINE};
@@ -36,11 +58,16 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 /// The context is chosen in multiples of this step.
-const CTX_STEP: u32 = 4096;
+pub(crate) const CTX_STEP: u32 = 4096;
 /// The context `auto` wants from as few cards as it can before adding another. It is compared with the context the
 /// plan really gets, which goes down in multiples of `CTX_STEP` (4096): 61,440 is under it, so "at least 64,000" means
 /// 65,536 tokens in practice. A model whose target is lower wants its target.
 pub(crate) const AUTO_CTX: u32 = 64_000;
+/// The most conversations the engine takes at once: each is a slot over one pool of context shared by all.
+const MAX_PARALLEL: u64 = 4;
+/// How many copies of its state each slot keeps in RAM to roll back to (`--ctx-checkpoints`; the engine's default is 32).
+/// A conversation that goes on asks for one or two, and the manager keeps the others' contexts on disk.
+pub(crate) const CHECKPOINTS_PER_SLOT: u64 = 8;
 const MIB: u64 = 1 << 20;
 
 /// Where a model runs: entirely on the graphics cards or entirely on the processor.
@@ -76,7 +103,9 @@ pub(crate) struct ContextFit {
 
 /// What a model asks of memory, from the catalog.
 struct Needs {
-    /// Weights of the model and of the image encoder, with the encoder's compute.
+    /// Weights of the model and of the image encoder, with the encoder's compute. The files the engine keeps on the
+    /// processor (`ModelFile::on_cpu`) are not counted: it reads their rows from the disk, they occupy neither the cards
+    /// nor the RAM.
     weights_mib: u64,
     kv_f16_bytes_per_token: u64,
     state_mib: u64,
@@ -114,9 +143,9 @@ fn needs(file: &ModelsFile, cfg: &ModelCfg, chosen: Option<u32>) -> Result<Needs
             )
         );
     }
-    let bytes: u64 = cfg.files_for(GENERAL_ENGINE).map(|f| f.size).sum::<u64>() + cfg.encoder_compute_bytes();
+    let bytes: u64 = cfg.files_for(cfg.requires_engine.as_deref().unwrap_or(GENERAL_ENGINE)).map(|f| f.size).sum::<u64>() + cfg.encoder_compute_bytes();
     Ok(Needs {
-        weights_mib: bytes.div_ceil(MIB),
+        weights_mib: (bytes - cfg.on_cpu_bytes(GENERAL_ENGINE)).div_ceil(MIB),
         kv_f16_bytes_per_token: m.kv_kib_token * 1024,
         state_mib: m.state_mib,
         target: cfg.max_context(file).min(chosen.unwrap_or(u32::MAX)),
@@ -161,9 +190,14 @@ fn first_set<T: Copy>(items: &[T], k: usize, accept: impl Fn(&[T]) -> bool) -> O
     }
 }
 
-/// Memory of the cards to count on for weights and cache.
+/// Memory of the cards to count on for weights and cache, with room to spare.
 fn gpus_memory_mib(hw: &Hardware, gpus: &[&Gpu]) -> u64 {
     gpus.iter().map(|g| hw.model_memory_mib(g)).sum()
+}
+
+/// The most the cards can give weights and cache (`Hardware::most_memory_mib`).
+fn gpus_most_mib(hw: &Hardware, gpus: &[&Gpu]) -> u64 {
+    gpus.iter().map(|g| hw.most_memory_mib(g)).sum()
 }
 
 fn ram_memory_mib(hw: &Hardware) -> u64 {
@@ -187,6 +221,35 @@ fn context(f: &Needs, available_mib: u64, placement: Placement) -> Option<Contex
     }
 }
 
+/// The model on cards that give it only `most_mib` (`Hardware::most_memory_mib`): the smallest context the agent works with and
+/// the q8_0 cache, which leave the engine the most memory for its compute buffers. `None` if even that does not fit.
+fn tight_context(f: &Needs, most_mib: u64) -> Option<ContextFit> {
+    let ctx = MIN_CTX.min(f.target);
+    let free = most_mib.checked_sub(f.weights_mib + f.state_mib)? * MIB;
+    let kv = KvType::Q8_0;
+    (free >= kv.bytes_per_token(f.kv_f16_bytes_per_token) * u64::from(ctx)).then_some(ContextFit { ctx, kv, placement: Placement::Gpu })
+}
+
+/// How many conversations the engine takes at once on `fit`: the most, up to `MAX_PARALLEL`, that leave the context as it
+/// is. The context is one pool that a single conversation can use whole; what each further slot adds is the state of the
+/// recurrent layers, which is taken from the memory the context would have used, and the checkpoints of the slot
+/// (`CHECKPOINTS_PER_SLOT` copies of that state, in RAM). `ram_mib` is the RAM the checkpoints may take when the model's
+/// memory is not the RAM (dedicated cards); `None` when it is (the processor, the integrated graphics), and then they are
+/// part of what the context is fitted around. The count takes a checkpoint to weigh the state: a sliding-window model's
+/// checkpoint also holds its window, which the catalog does not say, and is covered by the plan's reserve of RAM.
+fn parallel(f: &Needs, available_mib: u64, fit: ContextFit, ram_mib: Option<u64>) -> u32 {
+    let holds = |n: u64| {
+        let checkpoints = f.state_mib * CHECKPOINTS_PER_SLOT * n;
+        let (shared, fits_ram) = match ram_mib {
+            Some(ram) => (0, checkpoints <= ram),
+            None => (checkpoints, true),
+        };
+        let with = Needs { state_mib: f.state_mib * n + shared, ..*f };
+        fits_ram && context(&with, available_mib, fit.placement) == Some(fit)
+    };
+    (2..=MAX_PARALLEL).rev().find(|&n| holds(n)).unwrap_or(1) as u32
+}
+
 /// The indexes of the cards of the PC that count and that the user left out (`Hardware::names`).
 pub(crate) fn unused_indexes(hw: &Hardware, scope: &Scope) -> Vec<u32> {
     hw.usable().filter(|g| scope.unused.iter().any(|n| hw.names(n, g))).map(|g| g.index).collect()
@@ -202,6 +265,9 @@ fn removable(hw: &Hardware, build: Build, unused: &[u32]) -> bool {
 struct Placed<'a> {
     fit: ContextFit,
     gpus: Vec<&'a Gpu>,
+    /// It fits only if the engine's compute buffers are among the smallest it has shown (`tight_context`): the engine's start
+    /// says whether it holds.
+    tight: bool,
 }
 
 /// What a try on some cards gives: where the model sits, or the cards where it doesn't fit.
@@ -254,7 +320,7 @@ impl<'a> Situation<'a> {
             }
         }
         match context(&self.need, ram_memory_mib(self.hw), Placement::Cpu) {
-            Some(fit) => Ok(Placed { fit, gpus: Vec::new() }),
+            Some(fit) => Ok(Placed { fit, gpus: Vec::new(), tight: false }),
             None => bail!("{}", self.does_not_fit()),
         }
     }
@@ -291,22 +357,35 @@ impl<'a> Situation<'a> {
             WhereChoice::Cpu => unreachable!("the processor is not a try on the cards"),
         };
         set.sort_by_key(|g| g.index);
-        Ok(match context(&self.need, gpus_memory_mib(self.hw, &set), Placement::Gpu) {
-            Some(fit) => Tried::Fits(Placed { fit, gpus: set }),
+        let room = context(&self.need, gpus_memory_mib(self.hw, &set), Placement::Gpu).map(|fit| (fit, false));
+        Ok(match room.or_else(|| tight_context(&self.need, gpus_most_mib(self.hw, &set)).map(|fit| (fit, true))) {
+            Some((fit, tight)) => Tried::Fits(Placed { fit, gpus: set, tight }),
             None => Tried::Short(set),
         })
     }
 
     /// `auto`: the fewest cards that give `AUTO_CTX` tokens (the target, if lower), the fastest first. If not even all
-    /// of them do, the fewest that give the context all of them give.
-    fn auto(&self, mut cards: Vec<&'a Gpu>) -> Tried<'a> {
-        let Some(all) = context(&self.need, gpus_memory_mib(self.hw, &cards), Placement::Gpu) else { return Tried::Short(cards) };
+    /// of them do, the fewest that give the context all of them give. Cards that give it with room to spare come before
+    /// cards that give it only by a small margin (`Placed::tight`).
+    fn auto(&self, cards: Vec<&'a Gpu>) -> Tried<'a> {
+        match self.auto_with(cards, false) {
+            Tried::Short(cards) => self.auto_with(cards, true),
+            fits => fits,
+        }
+    }
+
+    /// `auto` counting the cards' memory with room to spare, or at most (`most`).
+    fn auto_with(&self, mut cards: Vec<&'a Gpu>, most: bool) -> Tried<'a> {
+        let fit = |set: &[&Gpu]| {
+            if most { tight_context(&self.need, gpus_most_mib(self.hw, set)) } else { context(&self.need, gpus_memory_mib(self.hw, set), Placement::Gpu) }
+        };
+        let Some(all) = fit(&cards) else { return Tried::Short(cards) };
         cards.sort_by_key(|g| by_speed(g));
         // Vulkan: the cards can't be told apart from here, so it takes them all.
         if self.build != Build::Vulkan {
             // The goal is compared with the rounded context `c.ctx` (see `AUTO_CTX`), not with the memory in tokens.
             let want = AUTO_CTX.min(self.need.target);
-            let fit_of = |set: &[&Gpu]| context(&self.need, gpus_memory_mib(self.hw, set), Placement::Gpu).filter(|c| c.ctx >= want || *c == all);
+            let fit_of = |set: &[&Gpu]| fit(set).filter(|c| c.ctx >= want || *c == all);
             for k in 1..cards.len() {
                 let Some(mut set) = first_set(&cards, k, |s| fit_of(s).is_some()) else { continue };
                 // A model that fits one card, on a computer that wants small models on all of them.
@@ -315,11 +394,11 @@ impl<'a> Situation<'a> {
                 }
                 let fit = fit_of(&set).expect("the set was accepted");
                 set.sort_by_key(|g| g.index);
-                return Tried::Fits(Placed { fit, gpus: set });
+                return Tried::Fits(Placed { fit, gpus: set, tight: most });
             }
         }
         cards.sort_by_key(|g| g.index);
-        Tried::Fits(Placed { fit: all, gpus: cards })
+        Tried::Fits(Placed { fit: all, gpus: cards, tight: most })
     }
 
     /// The cards named in the choice, among `cards`; a name without a card says why.
@@ -415,14 +494,19 @@ impl<'a> Situation<'a> {
 
     /// The model doesn't fit where the choice puts it: how much it needs and how much there is.
     fn not_in(&self, cards: &[&Gpu]) -> String {
+        let automatic = match self.auto(self.cards(false)) {
+            // No context here: for a model with a profile «Automatic» runs the profile, not this plan.
+            Tried::Fits(_) => tr!(" Con «Automatico» ci sta.", " With «Automatic» it fits."),
+            Tried::Short(_) => String::new(),
+        };
         tr!(
-            "Il modello «{}» non ci sta nelle schede indicate ({}): servono almeno {} GB (pesi e cache per {} token), ne hanno {}. Cambia dove gira, o scegli un modello più piccolo.",
-            "The model «{}» doesn't fit in the cards indicated ({}): at least {} GB are needed (weights and cache for {} tokens), they have {}. Change where it runs, or choose a smaller model.",
+            "Il modello «{}» non ci sta nelle schede indicate ({}): servono almeno {} GB (pesi e cache per {} token), ne hanno {}.{automatic} Cambia dove gira, o scegli un modello più piccolo.",
+            "The model «{}» doesn't fit in the cards indicated ({}): at least {} GB are needed (weights and cache for {} tokens), they have {}.{automatic} Change where it runs, or choose a smaller model.",
             self.cfg.label,
             cards.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", "),
             gb(self.need.minimum_mib()),
             context_label(MIN_CTX.min(self.need.target)),
-            gb(gpus_memory_mib(self.hw, cards))
+            gb(gpus_most_mib(self.hw, cards))
         )
     }
 
@@ -432,7 +516,7 @@ impl<'a> Situation<'a> {
         let placement = if cards.is_empty() {
             tr!(" e la RAM ne ha {}", " and the RAM has {}", gb(ram_memory_mib(self.hw)))
         } else {
-            tr!(", le schede video ne hanno {} e la RAM {}", ", the graphics cards have {} and the RAM {}", gb(gpus_memory_mib(self.hw, &cards)), gb(ram_memory_mib(self.hw)))
+            tr!(", le schede video ne hanno {} e la RAM {}", ", the graphics cards have {} and the RAM {}", gb(gpus_most_mib(self.hw, &cards)), gb(ram_memory_mib(self.hw)))
         };
         tr!(
             "Il modello «{}» non ci sta in questo computer: servono almeno {} GB (pesi e cache per {} token){placement}. Scegli un modello più piccolo.",
@@ -465,6 +549,10 @@ pub(crate) struct GeneralPlan {
     pub env: Vec<(String, String)>,
     /// The hardware's own arguments, after those common to all engines.
     pub args: Vec<String>,
+    /// The conversations the engine takes at once.
+    pub parallel: u32,
+    /// Every weight on dedicated cards: not on the processor, nor on the integrated graphics that borrows the RAM.
+    pub on_cards: bool,
 }
 
 /// A model's general plan. Where the model runs is decided on the cards the user leaves out removed; the cards lent
@@ -477,9 +565,10 @@ pub(crate) fn plan(file: &ModelsFile, cfg: &ModelCfg, hw: &Hardware, lent: &[u32
     let mut args = vec!["-fit".to_string(), "off".to_string()];
     let mut env = Vec::new();
     if placed.fit.placement == Placement::Cpu {
-        args.extend(["-dev".to_string(), "none".to_string(), "-t".to_string(), hw.cpu.cores.to_string()]);
+        args.extend(["-dev".to_string(), "none".to_string(), "-t".to_string(), scope.threads.unwrap_or(hw.cpu.cores).to_string()]);
         args.extend(cache_q8(placed.fit.kv));
-        return Ok(GeneralPlan { ctx: placed.fit.ctx, gpus: Vec::new(), env, args });
+        let parallel = parallel(&s.need, ram_memory_mib(hw), placed.fit, None);
+        return Ok(GeneralPlan { ctx: placed.fit.ctx, gpus: Vec::new(), env, args, parallel, on_cards: false });
     }
     s.check_vulkan(&placed)?;
     if !lent.is_empty() {
@@ -492,10 +581,13 @@ pub(crate) fn plan(file: &ModelsFile, cfg: &ModelCfg, hw: &Hardware, lent: &[u32
     }
     args.extend(["-ngl".to_string(), "all".to_string()]);
     args.extend(cache_q8(placed.fit.kv));
-    Ok(GeneralPlan { ctx: placed.fit.ctx, gpus: placed.gpus.into_iter().cloned().collect(), env, args })
+    let borrowed = placed.gpus.iter().any(|g| hw.borrows_ram(g));
+    // A model that fits only by a small margin takes no memory for more slots.
+    let parallel = if placed.tight { 1 } else { parallel(&s.need, gpus_memory_mib(hw, &placed.gpus), placed.fit, (!borrowed).then(|| ram_memory_mib(hw))) };
+    Ok(GeneralPlan { ctx: placed.fit.ctx, gpus: placed.gpus.into_iter().cloned().collect(), env, args, parallel, on_cards: !borrowed })
 }
 
-fn cache_q8(kv: KvType) -> Vec<String> {
+pub(crate) fn cache_q8(kv: KvType) -> Vec<String> {
     match kv {
         KvType::F16 => Vec::new(),
         KvType::Q8_0 => ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"].map(String::from).to_vec(),
@@ -535,7 +627,7 @@ pub(crate) fn evaluate(file: &ModelsFile, cfg: &ModelCfg, hw: &Hardware, build: 
         Ok(p) => p,
         Err(e) => return unfit(e.to_string()),
     };
-    let (c, used) = (placed.fit, placed.gpus);
+    let (c, used, tight) = (placed.fit, placed.gpus, placed.tight);
     let f = &s.need;
     let kv = (c.kv.bytes_per_token(f.kv_f16_bytes_per_token) * u64::from(c.ctx)).div_ceil(MIB);
     let how_much = tr!(
@@ -552,6 +644,11 @@ pub(crate) fn evaluate(file: &ModelsFile, cfg: &ModelCfg, hw: &Hardware, build: 
             "It fits in the integrated graphics, which uses the RAM: {how_much}, out of {} GB available.",
             gb(gpus_memory_mib(hw, &used))
         ),
+        Placement::Gpu if tight => tr!(
+            "Ci sta nella memoria delle schede video, per poco: {how_much}, su {} GB disponibili. Se all'avvio la memoria non basta, scegli un modello più piccolo o il processore.",
+            "It fits in the graphics cards' memory, by a small margin: {how_much}, out of {} GB available. If the memory is not enough when it starts, choose a smaller model or the processor.",
+            gb(gpus_most_mib(hw, &used))
+        ),
         Placement::Gpu => tr!(
             "Ci sta nella memoria delle schede video: {how_much}, su {} GB disponibili.",
             "It fits in the graphics cards' memory: {how_much}, out of {} GB available.",
@@ -567,7 +664,7 @@ pub(crate) fn evaluate(file: &ModelsFile, cfg: &ModelCfg, hw: &Hardware, build: 
             "Nelle schede video non ci sta (servono almeno {} GB, ne hanno {}): gira sul processore, più lento. Nella RAM: {how_much}, su {} GB disponibili.",
             "It doesn't fit in the graphics cards (at least {} GB are needed, they have {}): it runs on the processor, slower. In RAM: {how_much}, out of {} GB available.",
             gb(f.minimum_mib()),
-            gb(gpus_memory_mib(hw, &cards)),
+            gb(gpus_most_mib(hw, &cards)),
             gb(ram_memory_mib(hw))
         ),
     };

@@ -17,14 +17,17 @@ type Language = Pick<ReturnType<typeof useLanguage>, "t" | "intl">
 
 /**
  * A download in a line: «8.3 of 13.6 GB · about 4 minutes. You can keep working meanwhile.», or what keeps it still;
- * one that brings only the engine the app came with says so first.
+ * one that brings only the engine the app came with says so first; one that waits says which download it waits for.
  */
-export function downloadLine(download: Download, language: Language) {
+export function downloadLine(download: Download, language: Language, installing = false) {
   const t = language.t
   const parts = downloadParts(download, language)
   if (download.state === "failed") return download.error ?? t("settings.models.download.failed")
-  const amount = download.engine_only ? `${t("mango.engine.updating")} · ${parts.amount}` : parts.amount
-  if (download.state === "waiting") return `${amount} · ${t("settings.models.download.waiting")}`
+  const amount = download.engine_only
+    ? `${t(installing ? "mango.engine.installing" : "mango.engine.updating")} · ${parts.amount}`
+    : parts.amount
+  if (download.state === "waiting")
+    return `${amount} · ${download.waiting_for ? t("settings.models.download.waitingFor", { model: download.waiting_for }) : t("settings.models.download.waiting")}`
   if (download.state === "paused") return `${amount} · ${t("settings.models.download.paused")}`
   const meanwhile = t("settings.models.download.meanwhile")
   return parts.eta ? `${amount} · ${parts.eta}. ${meanwhile}` : `${amount}. ${meanwhile}`
@@ -37,13 +40,23 @@ export function downloadLine(download: Download, language: Language) {
 export const arrivingRows = (downloads: Download[]) =>
   downloads.filter((download) => !download.engine_only || download === downloads.find((d) => d.engine_only))
 
-/** «Space used by the models: 41 GB on C:»: the drive of the models' folder, or the folder where it has none. */
-export function diskLabel(disk: Computer["disk"], t: Language["t"], locale?: string) {
-  return t("settings.models.disk", {
-    used: formatFileSize(disk.used_bytes, locale),
-    drive: diskDrive(disk.path),
+/**
+ * What the models take: «41 GB on C:», or, with models kept on several drives, «66 GB (60 GB on D:, 6 GB on C:)», the
+ * largest first. With none counted yet, the drive of the models' folder, or the folder where it has none.
+ */
+export function diskSpace(disk: Computer["disk"], t: Language["t"], locale?: string) {
+  const one = (bytes: number, drive: string) =>
+    t("settings.computer.modelsFolder.size", { size: formatFileSize(bytes, locale), drive })
+  if (disk.drives.length < 2) return one(disk.used_bytes, disk.drives[0]?.drive ?? diskDrive(disk.path))
+  return t("settings.models.space.many", {
+    size: formatFileSize(disk.used_bytes, locale),
+    parts: disk.drives.map((entry) => one(entry.bytes, entry.drive)).join(", "),
   })
 }
+
+/** «Space used by the models: 41 GB on C:». */
+export const diskLabel = (disk: Computer["disk"], t: Language["t"], locale?: string) =>
+  t("settings.models.disk", { used: diskSpace(disk, t, locale) })
 
 /**
  * What «Remove» says of a model, on its button and in the window that asks: the space it frees, or, for a model from files

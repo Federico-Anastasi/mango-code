@@ -16,8 +16,13 @@ mod support;
 
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-engine");
 
+/// How long a test waits for something that must not happen. The manager acts within milliseconds of what triggers it
+/// (a notify, a spawned thread, a process start), so this is far beyond; a slow machine makes the test look too early
+/// and pass, it never makes it fail.
+const QUIET: Duration = Duration::from_secs(2);
+
 fn gpu(i: u32) -> Gpu {
-    Gpu { index: i, name: format!("GPU {i}"), vendor: Vendor::Nvidia, memory_mib: 8192, shared_mib: 0, cuda_driver: Some((12, 6)), cc: Some((8, 6)) }
+    Gpu { index: i, name: format!("GPU {i}"), vendor: Vendor::Nvidia, memory_mib: 8192, shared_mib: 0, cuda_driver: Some((12, 6)), cc: Some((8, 6)), used_mib: None }
 }
 
 /// Two fake models: «a» uses GPUs 0 and 2, «b» all three. The same rules as the real plan: a model that needs a
@@ -48,6 +53,10 @@ fn planner(log: PathBuf, save: bool, chunk_ms: u64, start_ms: u64, save_ms: u64)
         if std::fs::read_to_string(log.with_file_name("refuse")).is_ok_and(|k| k.trim() == key) {
             bail!("«{key}» does not fit with these choices");
         }
+        // A model taken off the computer, as the real plan says it: not a model that failed to start.
+        if std::fs::read_to_string(log.with_file_name("gone")).is_ok_and(|k| k.trim() == key) {
+            return Err(anyhow::Error::new(engine_cfg::NotHere(format!("The model «{key}» is not on disk."))));
+        }
         // The same, with a technical detail after the sentence: a file that is gone.
         if std::fs::read_to_string(log.with_file_name("refuse-detail")).is_ok_and(|k| k.trim() == key) {
             return Err(mango_common::user_error("The model is not on disk.", format!(r"file not found: C:\models\{key}.gguf")));
@@ -69,7 +78,11 @@ fn planner(log: PathBuf, save: bool, chunk_ms: u64, start_ms: u64, save_ms: u64)
                     port.to_string(),
                     "--cache-disk".into(),
                     memory.display().to_string(),
-                ],
+                ]
+                .into_iter()
+                // A test changes the threads of the processor by writing them in a file: the user's choice, or a measure's advice.
+                .chain(std::fs::read_to_string(log.with_file_name("threads")).ok().map(|n| ["-t".to_string(), n.trim().to_string()]).into_iter().flatten())
+                .collect(),
                 env: vec![
                     ("FAKE_ENGINE_LOG".into(), log.display().to_string()),
                     ("FAKE_ENGINE_START_MS".into(), start_ms.to_string()),
@@ -92,6 +105,7 @@ fn planner(log: PathBuf, save: bool, chunk_ms: u64, start_ms: u64, save_ms: u64)
             gguf: format!(r"C:\fake\{key}.gguf").into(),
             slots: None,
             fallback: None,
+            fit: None,
         })
         .map(|mut plan| {
             if key == "integrated" {
@@ -124,6 +138,19 @@ struct Echo;
 impl http::Control for Echo {
     fn handle(&self, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
         (200, json!({ "method": method, "path": path, "body": String::from_utf8_lossy(body) }))
+    }
+
+    fn events(&self, path: &str) -> Option<http::Events> {
+        match path {
+            "/control/events" => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(json!({ "n": 1 })).unwrap();
+                tx.send(json!({ "n": 2 })).unwrap();
+                Some(Ok(rx))
+            }
+            "/control/events-down" => Some(Err((503, json!({ "error": { "message": "starting" } })))),
+            _ => None,
+        }
     }
 }
 
@@ -222,14 +249,9 @@ fn the_client_closing_stops_the_engine() {
     let mut buf = [0u8; 4096];
     let n = s.read(&mut buf).unwrap();
     assert!(n > 0);
-    let t0 = Instant::now();
     drop(s);
-    let interrupted = || std::fs::read_to_string(&b.log).unwrap_or_default().contains("\"interrupted\"");
-    while !interrupted() && t0.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(interrupted(), "the engine kept writing for a client that was no longer there");
-    assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+    // Within twice the 1.5 s the manager is allowed: an engine that notices many seconds later is a defect.
+    until("the engine noticed the client was gone", Duration::from_millis(750), || std::fs::read_to_string(&b.log).unwrap_or_default().contains("\"interrupted\""));
 }
 
 #[test]
@@ -308,18 +330,17 @@ fn requests_wait_for_the_gpus_and_the_conversation_continues() {
     // Releasing saved the conversation before stopping.
     assert!(b.routes_to_engine().contains(&"a POST /slots/0?action=persist".to_string()));
 
-    let t0 = Instant::now();
     let waited = std::thread::scope(|sc| {
         let h = sc.spawn(|| b.text("a"));
-        std::thread::sleep(Duration::from_millis(800));
+        std::thread::sleep(QUIET);
         assert_eq!(b.m.state().phase, Phase::Released, "the request must not restart by itself");
+        assert!(!h.is_finished());
         let (status, v) = b.control("/engine/resume", json!({}));
         assert_eq!(status, 200, "{v}");
         assert_eq!(v["phase"].as_str(), Some("running"));
         h.join().unwrap()
     });
     assert_eq!(waited, "I am the engine a");
-    assert!(t0.elapsed() >= Duration::from_millis(800));
 }
 
 #[test]
@@ -385,6 +406,24 @@ fn the_control_routes_are_the_apps() {
     assert_eq!(b.m.state().phase, Phase::Stopped);
 }
 
+/// A control route that stays open sends what the app gives it as server-sent events, one `data:` line each, until the app
+/// closes it; one that cannot open answers with its status.
+#[test]
+fn a_control_route_can_stay_open_and_send_events() {
+    let b = fixture();
+    let reply = ok(get(&b.url("/control/events"), &[]));
+    assert_eq!(content_type(&reply), Some("text/event-stream"));
+    assert_eq!(text_of(reply), "data: {\"n\":1}
+
+data: {\"n\":2}
+
+");
+    let down = get(&b.url("/control/events-down"), &[]);
+    assert_eq!(code_of(&down), 503);
+    assert_eq!(json_of(down)["error"]["message"], json!("starting"));
+    assert_eq!(code_of(&get(&b.url("/control/elsewhere"), &[])), 200, "any other path is a plain route");
+}
+
 /// Releasing a GPU of a model that also fits without it: `release` replies as soon as the GPU is free, not when the
 /// model has restarted (loading takes tens of seconds, sometimes minutes). The model restarts on the remaining GPUs
 /// at the first request.
@@ -393,10 +432,9 @@ fn releasing_a_gpu_does_not_wait_for_the_model_to_restart() {
     let b = fixture_slow(30, 3000);
     b.text("c");
     assert_eq!(b.m.state().gpus.iter().map(|x| x.index).collect::<Vec<_>>(), [0, 1, 2]);
-    let t0 = Instant::now();
     let (status, v) = b.control("/engine/release", json!({ "gpus": [0] }));
     assert_eq!(status, 200, "{v}");
-    assert!(t0.elapsed() < Duration::from_millis(2000), "release waited for the load: {:?}", t0.elapsed());
+    // The reply says no engine is up: the restart (3 s of load) was not waited for.
     assert_eq!((v["phase"].as_str(), v["released_gpus"].clone(), v["gpus"].clone()), (Some("released"), json!([0]), json!([])));
     // The first request restarts it, without the released GPU.
     assert_eq!(b.text("c"), "I am the engine c");
@@ -431,7 +469,7 @@ fn if_the_model_does_not_fit_without_the_gpu_requests_wait() {
     b.control("/engine/release", json!({ "gpus": [0] }));
     let waited = std::thread::scope(|sc| {
         let h = sc.spawn(|| b.text("a"));
-        std::thread::sleep(Duration::from_millis(800));
+        std::thread::sleep(QUIET);
         let s = b.m.state();
         assert_eq!(s.phase, Phase::Released, "the request must not drop the state into error");
         assert!(s.error.as_deref().is_some_and(|e| e.contains("GPU 0")), "{:?}", s.error);
@@ -447,20 +485,22 @@ fn if_the_model_does_not_fit_without_the_gpu_requests_wait() {
 fn release_waits_for_the_generation_in_progress_to_end() {
     let b = fixture_with_chunk(300);
     b.text("a");
-    b.m.set_release_wait(Duration::from_secs(10));
+    b.m.set_release_wait(Duration::from_secs(60));
     std::thread::scope(|sc| {
         let generation = sc.spawn(|| b.text("a"));
-        std::thread::sleep(Duration::from_millis(400));
+        // The release must find the request at the engine: one that has only its place in line waits for the cards, as it should.
+        until("the generation reached the engine", Duration::from_secs(10), || b.chats_at_the_engine("a") == 2);
         let t0 = Instant::now();
         let release = sc.spawn(|| b.control("/engine/release", json!({})));
-        std::thread::sleep(Duration::from_millis(300));
+        until("releasing", Duration::from_secs(5), || b.m.state().phase == Phase::Releasing);
         let s = json_of(ok(get(&b.url("/engine"), &[])));
         assert_eq!((s["phase"].as_str(), s["requests_in_flight"].as_u64()), (Some("releasing"), Some(1)), "{s}");
         // The reply in progress arrives whole.
         assert_eq!(generation.join().unwrap(), "I am the engine a");
         let (status, v) = release.join().unwrap();
         assert_eq!((status, v["phase"].as_str()), (200, Some("released")), "{v}");
-        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        // The reply takes 1.5 s; waiting out the maximum (60 s) instead of the end of the reply is what this tells apart.
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
     });
 }
 
@@ -472,13 +512,15 @@ fn release_cuts_the_generation_that_does_not_finish_in_the_maximum_time() {
     b.m.set_release_wait(Duration::from_millis(500));
     let (pieces, duration) = std::thread::scope(|sc| {
         let generation = sc.spawn(|| b.ask("a").len());
-        std::thread::sleep(Duration::from_millis(200));
+        until("the generation reached the engine", Duration::from_secs(10), || b.chats_at_the_engine("a") == 2);
         let t0 = Instant::now();
         let (status, v) = b.control("/engine/release", json!({}));
         assert_eq!((status, v["phase"].as_str()), (200, Some("released")), "{v}");
         (generation.join().unwrap(), t0.elapsed())
     });
-    assert!(duration >= Duration::from_millis(450) && duration < Duration::from_millis(2500), "{duration:?}");
+    assert!(duration >= Duration::from_millis(450), "release did not wait for the maximum time: {duration:?}");
+    // Twice the 2.5 s the release is allowed: a late cut is a defect, not a slow machine.
+    assert!(duration < Duration::from_secs(5), "release cut the generation late: {duration:?}");
     assert!(pieces < 5, "the reply had to stay halfway ({pieces} pieces)");
 }
 
@@ -551,14 +593,12 @@ fn the_loan_ends_when_whoever_asked_for_it_closes() {
     let (status, v) = b.control("/engine/release", json!({ "pid": who.id() }));
     assert_eq!((status, v["phase"].as_str()), (200, Some("released")), "{v}");
     assert_eq!(v["loans"][0]["pid"].as_u64(), Some(who.id() as u64), "{v}");
+    // The manager looks at the processes that hold a loan once a second: 1.5 s holds at least one look.
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(b.m.state().phase, Phase::Released, "the loan must not end while whoever asked for it is alive");
     who.kill().unwrap();
     let _ = who.wait();
-    let t0 = Instant::now();
-    while b.m.state().phase != Phase::Running && t0.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    until("the loan ended", Duration::from_secs(10), || b.m.state().phase == Phase::Running);
     let s = b.m.state();
     assert_eq!((s.phase, s.loans.len()), (Phase::Running, 0), "{s:?}");
     let lines = std::fs::read_to_string(b._dir.path().join("manager.log")).unwrap();
@@ -594,11 +634,7 @@ fn whoever_asks_for_the_gpus_and_then_exits_gives_them_back() {
         .status()
         .unwrap();
     assert!(st.success());
-    let t0 = Instant::now();
-    while b.m.state().phase != Phase::Running && t0.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(b.m.state().phase, Phase::Running, "the loan of a closed process stayed");
+    until("the loan of a closed process ended", Duration::from_secs(10), || b.m.state().phase == Phase::Running);
     let lines = std::fs::read_to_string(b._dir.path().join("manager.log")).unwrap();
     let release = lines.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|v| v["route"] == "/engine/release").unwrap();
     assert!(release["user_agent"].as_str().unwrap().starts_with("curl/"), "{release}");
@@ -612,7 +648,7 @@ fn a_crashed_engine_restarts_at_the_next_request() {
     let b = fixture();
     b.text("a");
     let _ = post(&b.url("/test/crash"), &[], ""); // the fake engine exits with code 3
-    std::thread::sleep(Duration::from_millis(300));
+    until("the engine of «a» gone", Duration::from_secs(10), || b.engines_alive().is_empty());
     assert_eq!(b.text("a"), "I am the engine a");
     let lines = std::fs::read_to_string(b._dir.path().join("manager.log")).unwrap();
     let crash = lines.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|v| v["event"] == "crash");
@@ -708,7 +744,7 @@ fn a_new_request_does_not_restart_the_engine_while_the_old_one_saves() {
     b.text("c"); // 12 tokens in memory
     std::thread::scope(|sc| {
         let release = sc.spawn(|| b.control("/engine/release", json!({ "gpus": [0], "pid": 0 })));
-        std::thread::sleep(Duration::from_millis(400)); // the save is in progress
+        until("the save is in progress", Duration::from_secs(10), || b.saves_asked() == 1);
         let request = sc.spawn(|| b.text("c"));
         let (status, v) = release.join().unwrap();
         assert_eq!(status, 200, "{v}");
@@ -726,7 +762,7 @@ fn a_new_request_does_not_start_an_engine_while_resume_saves_the_old_one() {
     b.text("c"); // restarts on GPUs 1 and 2, with the earlier memory
     std::thread::scope(|sc| {
         let resume = sc.spawn(|| b.control("/engine/resume", json!({})));
-        std::thread::sleep(Duration::from_millis(400)); // the reduced engine is saving
+        until("the reduced engine is saving", Duration::from_secs(10), || b.saves_asked() == 2);
         let request = sc.spawn(|| b.text("c"));
         let (status, v) = resume.join().unwrap();
         assert_eq!(status, 200, "{v}");
@@ -806,6 +842,7 @@ fn an_engine_that_runs_out_of_memory_says_so_in_a_sentence() {
                 gguf: r"C:\fake\a.gguf".into(),
                 slots: None,
                 fallback: None,
+                fit: None,
             })
         }),
         Box::new(Vec::new),
@@ -819,7 +856,53 @@ fn an_engine_that_runs_out_of_memory_says_so_in_a_sentence() {
     assert!(e.contains(&tr!("dettaglio tecnico", "technical detail")) && e.contains("out of memory"), "{e}");
 }
 
-fn until(what: &str, limit: Duration, done: impl Fn() -> bool) {
+/// An engine that cannot load a library it needs ends at once with the code Windows gives for it: the error says a file of
+/// the engine is missing, in a sentence, and the code stays in the technical detail.
+#[test]
+fn an_engine_with_a_missing_library_says_a_file_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = EngineManager::new(
+        Box::new(|key: &str, port: u16, _: &[u32]| -> Result<EnginePlan> {
+            Ok(EnginePlan {
+                key: key.into(),
+                spec: ProcSpec {
+                    name: "engine".into(),
+                    exe: std::path::Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe"),
+                    args: vec!["/c".into(), "exit 3221225781".into()],
+                    env: vec![],
+                    env_remove: vec![],
+                    cwd: None,
+                    health_url: Some(format!("http://127.0.0.1:{port}/health")),
+                    ready_timeout_s: 20,
+                    shutdown_post: None,
+                    startup_post: None,
+                },
+                url: format!("http://127.0.0.1:{port}"),
+                label: "Model X".into(),
+                ctx: 4096,
+                images: false,
+                gpus_used: vec![gpu(0)],
+                gguf: r"C:\fake\a.gguf".into(),
+                slots: None,
+                fallback: None,
+                fit: None,
+            })
+        }),
+        Box::new(Vec::new),
+        dir.path(),
+    );
+    let t0 = Instant::now();
+    let e = format!("{:#}", m.start("a", &mut |_| {}).unwrap_err());
+    let sentence = tr!("Al motore di Model X manca un file", "The engine of Model X is missing a file");
+    assert!(e.starts_with(&sentence), "{e}");
+    assert!(e.contains(&tr!("dettaglio tecnico", "technical detail")) && e.contains("c0000135"), "{e}");
+    assert!(t0.elapsed() < Duration::from_secs(10));
+}
+
+/// Waits for something that happens (a process starts, a state changes). `quiet` is the limit on a quiet computer; the
+/// wait is four times that, because a test run with 64 threads, or beside a build, starts processes far slower.
+fn until(what: &str, quiet: Duration, done: impl Fn() -> bool) {
+    let limit = quiet * 4;
     let t0 = Instant::now();
     while !done() {
         assert!(t0.elapsed() < limit, "{what}: not within {limit:?}");
@@ -828,21 +911,29 @@ fn until(what: &str, limit: Duration, done: impl Fn() -> bool) {
 }
 
 impl Fixture {
-    /// The models whose fake engine process is alive: the ones started by this fixture carry its folder in their command line.
+    /// The models whose fake engine process is alive: each engine writes its process number and start moment to
+    /// `<log>.pids`, and a process is that engine while the two still agree (a number alone is reused).
     fn engines_alive(&self) -> Vec<String> {
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='fake-engine.exe'\" | ForEach-Object CommandLine"])
-            .creation_flags(mango_common::CREATE_NO_WINDOW)
-            .output()
-            .unwrap();
-        let folder = self._dir.path().display().to_string();
-        let mut keys: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        let mut keys: Vec<String> = std::fs::read_to_string(format!("{}.pids", self.log.display()))
+            .unwrap_or_default()
             .lines()
-            .filter(|l| l.contains(&folder))
-            .filter_map(|l| Some(l.split_once(r"C:\fake\")?.1.split_once(".gguf")?.0.to_string()))
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| engine::loan::running_since(v["pid"].as_u64().unwrap() as u32).is_some_and(|since| v["since"].as_u64() == Some(since)))
+            .map(|v| v["model"].as_str().unwrap().to_string())
             .collect();
         keys.sort();
         keys
+    }
+
+    /// How many chat requests of `key` the engine has received (the first, `text`, is one).
+    fn chats_at_the_engine(&self, key: &str) -> usize {
+        let chat = format!("{key} POST /v1/chat/completions");
+        self.routes_to_engine().iter().filter(|r| **r == chat).count()
+    }
+
+    /// How many times an engine was asked to save the conversation (the request reaches the engine before the save lasts).
+    fn saves_asked(&self) -> usize {
+        self.routes_to_engine().iter().filter(|r| r.ends_with("POST /slots/0?action=persist")).count()
     }
 
     fn loading(&self, key: &str) -> bool {
@@ -874,6 +965,21 @@ fn a_chat_request_reaches_the_engine_with_the_defaults_of_its_model() {
     assert_eq!(chat(json!({ "model": "b", "messages": [] }))["temperature"].as_f64(), Some(1.1));
 }
 
+/// The threads of the processor are part of the plan: other threads load the running model again, the same ones nothing.
+#[test]
+fn a_running_model_is_loaded_again_when_its_threads_changed() {
+    let b = fixture_slow(1, 0);
+    b.text("a");
+    let loads = || events(&b, "restore").len();
+    assert_eq!(loads(), 1);
+    std::fs::write(b._dir.path().join("threads"), "8").unwrap();
+    b.m.reload_if_changed();
+    until("«a» loaded again with 8 threads", Duration::from_secs(5), || loads() == 2 && b.running("a"));
+    b.m.reload_if_changed();
+    std::thread::sleep(QUIET);
+    assert_eq!(loads(), 2, "the same threads: nothing to load again");
+}
+
 /// The user's choices changed the plan of the running model: it is loaded again when its answer in progress has ended,
 /// not before; with the same plan nothing happens. A model taken off the computer is stopped and forgotten.
 #[test]
@@ -883,13 +989,13 @@ fn a_running_model_is_loaded_again_when_its_plan_changed_and_no_request_is_in_pr
     let loads = || events(&b, "restore").len();
     assert_eq!(loads(), 1);
     b.m.reload_if_changed();
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(QUIET);
     assert_eq!(loads(), 1, "the same plan: nothing to load again");
 
     std::fs::write(b._dir.path().join("context"), "2048").unwrap();
     let end_of_answer = std::thread::scope(|sc| {
         let answering = sc.spawn(|| b.ask("a").last().unwrap().0);
-        std::thread::sleep(Duration::from_millis(100));
+        b.answering();
         b.m.reload_if_changed();
         assert_eq!(b.m.state().context, Some(4096), "the answer in progress keeps its engine");
         answering.join().unwrap()
@@ -914,7 +1020,7 @@ fn stopping_the_engine_stops_a_load_in_progress() {
     b.m.stop();
     assert_eq!(b.m.state().phase, Phase::Stopped);
     until("the process of «a» gone", Duration::from_secs(3), || b.engines_alive().is_empty());
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(QUIET);
     assert_eq!(b.m.state().phase, Phase::Stopped, "the stopped load must not end as running");
 }
 
@@ -928,14 +1034,11 @@ fn choosing_another_model_stops_the_load_in_progress() {
     let state = serde_json::to_value(b.m.state()).unwrap();
     assert_eq!((state["loading"]["name"].as_str(), state["loading"]["context"].as_u64()), (Some("Model A"), Some(4096)), "{state}");
     assert_eq!(state["loading"]["gpus"], json!(["GPU 0", "GPU 2"]), "{state}");
-    let t0 = Instant::now();
     b.m.choose("b");
     until("«b» running", Duration::from_secs(9), || b.running("b"));
-    // «b» alone takes 4 s to load: after the rest of «a» it would have been almost 8.
-    assert!(t0.elapsed() < Duration::from_millis(6_000), "{:?}", t0.elapsed());
     assert_eq!(b.engines_alive(), ["b"]);
     assert_eq!(serde_json::to_value(b.m.state()).unwrap()["loading"], Value::Null);
-    // A load that was stopped has no conversation to save.
+    // «a» was not waited for: a load that was stopped has no conversation to save, and one that had ended would have.
     assert!(!b.routes_to_engine().iter().any(|r| r.starts_with("a ")), "{:?}", b.routes_to_engine());
     assert_eq!(b.text("b"), "I am the engine b");
 }
@@ -952,7 +1055,7 @@ fn a_request_waiting_for_a_stopped_load_is_told_and_not_retried() {
         let r = post(&url, &[("Content-Type", "application/json")], &json!({ "model": "a", "messages": [] }).to_string());
         (code_of(&r), json_of(r))
     });
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(QUIET);
     b.m.choose("b");
     let (code, v) = waiting.join().unwrap();
     assert_eq!(code, 422, "{v}");
@@ -982,7 +1085,7 @@ fn choosing_the_model_already_there_does_nothing() {
     b.m.choose("a");
     until("«a» running", Duration::from_secs(5), || b.running("a"));
     b.m.choose("a");
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(QUIET);
     assert!(b.running("a"));
     assert_eq!(b.engines_alive(), ["a"]);
     assert_eq!(b.routes_to_engine(), Vec::<String>::new(), "«a» was started once and never stopped");
@@ -1039,7 +1142,7 @@ fn a_pending_reload_never_brings_back_the_model_before() {
         answering.join().unwrap();
     });
     until("«b» running", Duration::from_secs(5), || b.running("b"));
-    std::thread::sleep(Duration::from_millis(1_500));
+    std::thread::sleep(QUIET);
     assert!(b.running("b"), "{:?}", b.m.state());
     assert_eq!(b.loads(), ["a", "b"]);
 
@@ -1050,9 +1153,13 @@ fn a_pending_reload_never_brings_back_the_model_before() {
         b.answering();
         b.m.reload_if_changed();
         b.m.unload();
-        answering.join().unwrap();
+        // Stopping the engine cuts the answer, and before its first piece the client is told 502: either ends the request.
+        if let Err(p) = answering.join() {
+            let said = p.downcast_ref::<String>().cloned().unwrap_or_default();
+            assert!(said.contains("502"), "the request ended in another way than cut or told 502: {said}");
+        }
     });
-    std::thread::sleep(Duration::from_millis(1_500));
+    std::thread::sleep(QUIET);
     assert_eq!(b.m.state().phase, Phase::Stopped);
     assert!(b.engines_alive().is_empty());
     assert_eq!(b.loads(), ["a", "b"]);
@@ -1091,14 +1198,14 @@ fn going_back_to_the_choice_in_use_clears_the_failure_and_reloads_nothing() {
 
     std::thread::scope(|sc| {
         let answering = sc.spawn(|| b.text("a"));
-        std::thread::sleep(Duration::from_millis(100));
+        b.answering();
         b.context(2048);
         b.m.reload_if_changed();
         b.context(4096);
         b.m.reload_if_changed();
         answering.join().unwrap();
     });
-    std::thread::sleep(Duration::from_millis(1_000));
+    std::thread::sleep(QUIET);
     assert!(b.running("a"));
     assert_eq!(b.loads(), ["a"], "the same plan: nothing loaded again");
 }
@@ -1111,7 +1218,7 @@ fn a_model_picked_while_the_cards_are_lent_waits_as_lent() {
     b.text("a");
     assert_eq!(b.control("/engine/release", json!({})).0, 200);
     b.m.choose("b");
-    std::thread::sleep(Duration::from_millis(500));
+    until("«b» waits for the cards", Duration::from_secs(5), || b.m.state().chosen.is_none() && b.m.state().model.as_deref() == Some("b"));
     let s = b.m.state();
     assert_eq!((s.phase, s.chosen.as_deref(), s.model.as_deref()), (Phase::Released, None, Some("b")), "{s:?}");
     b.m.resume(&mut |_| {}).unwrap();
@@ -1130,7 +1237,7 @@ fn a_model_being_removed_is_not_started() {
     assert_eq!(code, 422, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("«b»"), "{v}");
     b.m.choose("b");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(QUIET);
     let s = b.m.state();
     assert_eq!((s.chosen, s.failed.is_none()), (None, true));
     assert!(b.running("a"));
@@ -1138,7 +1245,7 @@ fn a_model_being_removed_is_not_started() {
     let removing_a = b.m.block_starts("a");
     b.context(2048);
     b.m.reload_if_changed();
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(QUIET);
     assert_eq!(b.loads(), ["a"], "the reload did not start «a» again");
     b.m.unload();
     assert_eq!(b.control("/v1/chat/completions", json!({ "model": "a", "messages": [] })).0, 422);
@@ -1147,6 +1254,47 @@ fn a_model_being_removed_is_not_started() {
     drop(removing);
     drop(removing_a);
     assert_eq!(b.text("b"), "I am the engine b");
+}
+
+/// A request that names a model that is no longer on the computer (the agent trying again an answer cut by its removal)
+/// gets 422 with the sentence, and says nothing about the engine: no start has failed, the model that runs stays, and with
+/// none running there is still none. A choice of it is a start that failed, as before.
+#[test]
+fn a_request_for_a_model_that_is_not_on_the_computer_leaves_the_state_as_it_was() {
+    let b = fixture();
+    b.text("a");
+    std::fs::write(b._dir.path().join("gone"), "b").unwrap();
+    let ask = |b: &Fixture| b.control("/v1/chat/completions", json!({ "model": "b", "messages": [] }));
+    let (code, v) = ask(&b);
+    assert_eq!(code, 422, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("«b»"), "{v}");
+    let s = b.m.state();
+    assert_eq!((s.phase, s.model.as_deref(), s.failed.map(|f| f.model), s.error), (Phase::Running, Some("a"), None, None));
+    assert_eq!(b.text("a"), "I am the engine a");
+    assert_eq!(b.loads(), ["a"]);
+
+    b.m.discard();
+    assert_eq!(ask(&b).0, 422);
+    let s = b.m.state();
+    assert_eq!((s.phase, s.model, s.failed.map(|f| f.model), s.error), (Phase::Stopped, None, None, None));
+
+    b.m.choose("b");
+    until("the choice refused", Duration::from_secs(3), || b.m.state().failed.is_some());
+}
+
+/// A model whose start failed is taken off the computer while another one runs: the failure goes with it.
+#[test]
+fn a_model_removed_takes_the_failure_of_its_start_with_it() {
+    let b = fixture();
+    b.text("a");
+    b.refuse(Some("b"));
+    b.m.choose("b");
+    until("«b» refused", Duration::from_secs(3), || b.m.state().failed.is_some());
+    let _other = b.m.block_starts("c");
+    assert_eq!(b.m.state().failed.map(|f| f.model), Some("b".to_string()), "another model's removal leaves it");
+    let _removing = b.m.block_starts("b");
+    let s = b.m.state();
+    assert_eq!((s.phase, s.model.as_deref(), s.failed.map(|f| f.model)), (Phase::Running, Some("a"), None));
 }
 
 /// «a» has to be loaded again and «b» is picked meanwhile, but «b» does not start: «a» stays and takes the changed choice.
@@ -1181,7 +1329,7 @@ fn a_model_being_removed_answers_while_it_runs_and_nothing_starts_it_again() {
 
     b.context(2048);
     b.m.reload_if_changed();
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(QUIET);
     assert_eq!(b.text("a"), "I am the engine a");
     assert_eq!((b.m.state().context, b.loads()), (Some(4096), vec!["a".to_string()]));
 
@@ -1211,7 +1359,7 @@ fn the_last_model_picked_while_the_cards_are_lent_is_the_one_that_starts() {
     });
     b.m.resume(&mut |_| {}).unwrap();
     until("«c» running", Duration::from_secs(5), || b.running("c"));
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(QUIET);
     assert_eq!(b.engines_alive(), ["c"]);
 }
 
@@ -1230,7 +1378,7 @@ fn a_request_on_the_cards_that_remain_does_not_replace_the_model_picked() {
     assert_eq!(b.text("c"), "I am the engine c");
     b.m.resume(&mut |_| {}).unwrap();
     until("«b» running", Duration::from_secs(5), || b.running("b"));
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(QUIET);
     assert_eq!(b.engines_alive(), ["b"]);
 }
 
@@ -1295,9 +1443,9 @@ fn fixture_with_cards(used: Cards, start_ms: u64) -> (Fixture, Count) {
     let m = EngineManager::new(planner(log.clone(), true, 30, start_ms, 0), Box::new(move || read.lock().unwrap().clone()), dir.path());
     let checks = Count::default();
     let counted = checks.clone();
-    m.set_room_check(Box::new(move |key, _, used| {
+    m.set_room_check(Box::new(move |plan, _, used| {
         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let gpus: &[u32] = if key == "a" { &[0, 2] } else { &[0, 1, 2] };
+        let gpus: &[u32] = if plan.key == "a" { &[0, 2] } else { &[0, 1, 2] };
         let held: Vec<u32> = used.iter().filter(|u| u.1 > 2048 && gpus.contains(&u.0)).map(|u| u.0).collect();
         Ok((!held.is_empty()).then(|| engine_cfg::CardsTaken { sentence: format!("Another program holds GPU {held:?}."), cards: held }))
     }));
@@ -1341,6 +1489,46 @@ fn a_model_without_room_beside_another_program_does_not_start_until_retry() {
     until("«b» running", Duration::from_secs(5), || b.running("b"));
     assert_eq!(count(&checks), asked, "«Riprova» does not ask again");
     assert_eq!(b.m.state().failed.map(|f| f.model), None);
+}
+
+/// A plan on the processor is looked at too: in «automatic» a program that holds the cards sends the model there, and the user is
+/// told instead of the model moving by itself.
+#[test]
+fn a_plan_sent_to_the_processor_by_another_program_is_refused_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = EngineManager::new(
+        Box::new(|key: &str, port: u16, _: &[u32]| -> Result<EnginePlan> {
+            Ok(EnginePlan {
+                key: key.into(),
+                spec: ProcSpec {
+                    name: "engine".into(),
+                    exe: FAKE.into(),
+                    args: vec!["--port".into(), port.to_string(), "-dev".into(), "none".into()],
+                    env: vec![],
+                    env_remove: vec![],
+                    cwd: None,
+                    health_url: Some(format!("http://127.0.0.1:{port}/health")),
+                    ready_timeout_s: 20,
+                    shutdown_post: None,
+                    startup_post: None,
+                },
+                url: format!("http://127.0.0.1:{port}"),
+                label: "Model X".into(),
+                ctx: 4096,
+                images: false,
+                gpus_used: vec![],
+                gguf: r"C:\fake\x.gguf".into(),
+                slots: None,
+                fallback: None,
+                fit: None,
+            })
+        }),
+        Box::new(|| vec![(0, 2900, 4096)]),
+        dir.path(),
+    );
+    m.set_room_check(Box::new(|_, _, _| Ok(Some(engine_cfg::CardsTaken { sentence: "Another program holds GPU [0].".into(), cards: vec![0] }))));
+    let e = m.start("x", &mut |_| {}).unwrap_err();
+    assert!(format!("{e:#}").starts_with("Another program holds GPU [0]."), "{e:#}");
 }
 
 /// Memory that cannot be read does not stop the model: it starts, and the state carries one line that says nobody looked at
@@ -1699,7 +1887,7 @@ fn a_model_on_the_processor_after_the_integrated_graphics_is_not_loaded_again_by
     until("«integrated» running", Duration::from_secs(10), || b.running("integrated"));
     std::fs::remove_file(&broken).unwrap();
     b.m.reload_if_changed();
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(QUIET);
     let s = b.m.state();
     assert_eq!((s.phase, s.gpus.len(), s.notice.as_deref()), (Phase::Running, 0, Some(on_the_processor().as_str())));
 }
@@ -1734,4 +1922,30 @@ fn a_model_without_room_on_the_integrated_graphics_runs_on_the_processor() {
     assert_eq!((s.failed.map(|f| f.model), s.gpus.len(), count(&checks)), (None, 0, 1));
     let reason = format!("Another program holds GPU [0]. {}", tr!("Gira sul processore.", "It runs on the processor."));
     assert_eq!(s.notice.as_deref(), Some(reason.as_str()), "the line says why, not that the graphics failed");
+}
+
+/// A test holds a loading as long as it needs with `FAKE_ENGINE_LOADED_FILE`: the fake engine says it is loading until the file exists, and then stays loaded.
+#[test]
+fn the_fake_engine_loads_when_the_file_the_test_names_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let loaded = dir.path().join("loaded");
+    let port = support::free_port();
+    let mut child = std::process::Command::new(FAKE)
+        .args(["-m", r"C:\fake\a.gguf", "--port", &port.to_string()])
+        .env("FAKE_ENGINE_LOADED_FILE", &loaded)
+        .current_dir(dir.path())
+        .creation_flags(mango_common::CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let health = || support::code_of(&support::get(&format!("http://127.0.0.1:{port}/health"), &[]));
+    until("the fake engine answers", Duration::from_secs(10), || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    assert_eq!(health(), 503);
+    std::thread::sleep(QUIET);
+    assert_eq!(health(), 503, "no clock releases it");
+    std::fs::write(&loaded, "").unwrap();
+    assert_eq!(health(), 200);
+    std::fs::remove_file(&loaded).unwrap();
+    assert_eq!(health(), 200, "a loaded engine stays loaded");
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

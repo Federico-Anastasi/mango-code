@@ -1,7 +1,7 @@
 // mango-code: the model, the downloads and the catalog as the agent's `/mango/state`, `/mango/models` and
 // `/mango/computer` tell them, read without trusting the shape: what is not right is left out,
 // so a screen shows less and never breaks, and the log says how many models were left out. Only pure functions here: the
-// polling is in `context/mango.tsx`.
+// reading is in `context/mango.tsx`.
 import type { MangoModelChoices } from "@/utils/mango-desktop"
 
 export type Where = { placement: "gpu" | "cpu"; gpus: string[]; context: number }
@@ -10,6 +10,8 @@ export type Proposal = { model: string; label: string; where: Where }
 export type ModelState =
   | { phase: "none" }
   | { phase: "loading"; model: string; label: string; seconds: number; where: Where | null }
+  /** The model picked waits for the answer in progress of `model`, which runs; `next` starts when that answer ends. */
+  | { phase: "switching"; model: string; label: string; where: Where; next: string; nextLabel: string }
   | { phase: "ready"; model: string; label: string; where: Where; notice: string | null }
   | { phase: "failed"; model: string; label: string; reason: string; detail: string | null; taken: string | null; proposal: Proposal | null }
   | { phase: "lent"; model: string; label: string }
@@ -25,6 +27,8 @@ export type Download = {
   error: string | null
   /** The model's files are on the disk: it brings only the engine the app came with. */
   engine_only: boolean
+  /** With `waiting`: the label of the download it waits behind; `null` when it waits for no other. */
+  waiting_for: string | null
 }
 
 export type MangoState = {
@@ -71,7 +75,14 @@ export type CatalogEntry = {
   present: boolean
   /** On the computer, waiting for the new version of its engine, which the update brings: it stays in its row. */
   waitsEngine: boolean
+  /** Its files are on the computer: downloading it brings only its engine, and `bytes` is the engine's. */
+  weightsOnDisk: boolean
+  /** The harness the model is trained on, when the catalog gives it: the user cannot change it. */
+  harness: string | null
+  /** What a download brings here: its files and the engine that are missing; for a model on the computer, its files. */
   bytes: number
+  /** What its files weigh, wherever they are. */
+  fileBytes: number
   verdict: Verdict
   recommended: boolean
   choices: MangoModelChoices
@@ -99,6 +110,8 @@ export type ImageModelEntry = {
   license: string | null
   /** Its files and the image engine are on the computer. */
   present: boolean
+  /** Its files are on the computer: downloading it brings only the image engine, and `bytes` is the engine's. */
+  weightsOnDisk: boolean
   /** What a download brings; for a model that is there, what its files weigh. */
   bytes: number
   /** Where it draws: the cards, or the processor. Whether it fits is not told: it is not measured. */
@@ -111,6 +124,27 @@ export type ImageModels = {
   default: string | null
 }
 
+/** Where a model runs in a measure: the cards by name, none for the processor, and the threads of the processor. */
+export type MeasurePlace = { cards: string[]; threads: number | null }
+
+/**
+ * What the measure proposes, with the two numbers that justify it, in tokens written each second. `gain`: how much more the
+ * proposal writes, as a fraction of what is there. `already`: what is there is the proposal. `applied`: it was taken from here
+ * and can be put back.
+ */
+export type Advice = {
+  id: string
+  kind:
+    | { kind: "threads"; today: number; proposed: number }
+    | { kind: "small_models"; proposed: "one" | "all"; card: string }
+    | { kind: "place"; model: string; place: MeasurePlace }
+  today_tok_s: number
+  proposed_tok_s: number
+  gain: number
+  already: boolean
+  applied: boolean
+}
+
 export type Computer = {
   /** `shared`: the integrated graphics that borrows the PC's memory; `memory_mib` is then what a model can count on. */
   gpus: { name: string; memory_mib: number; shared: boolean; used: boolean; note: string }[]
@@ -118,20 +152,22 @@ export type Computer = {
   cpu: string
   cores: number
   ram_mib: number
-  disk: { path: string; used_bytes: number; free_bytes: number }
+  /** `drives`: the real files of the models by drive, the largest first, those behind links in the folder included. */
+  disk: { path: string; used_bytes: number; free_bytes: number; drives: { drive: string; bytes: number }[] }
   /** `update`: the app came with a new version of the engine, and models on the disk wait for it. */
   engine: { label: string; installed: boolean; update: boolean }
   tailored: { models: number } | null
   /** Cards left out by their number among identical ones (`name #2`) that are not here, while one of that name is. */
   gone: string[]
+  measure: { advice: Advice[] }
 }
 
-const record = (value: unknown) =>
+export const record = (value: unknown) =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
-const text = (value: unknown) => (typeof value === "string" ? value : undefined)
-const count = (value: unknown) =>
+export const text = (value: unknown) => (typeof value === "string" ? value : undefined)
+export const count = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
-const strings = (value: unknown) =>
+export const strings = (value: unknown) =>
   Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []
 
 export function parseWhere(value: unknown): Where | null {
@@ -149,6 +185,12 @@ export function parseModelState(value: unknown): ModelState {
     case "loading":
       if (!model || !label) break
       return { phase: "loading", model, label, seconds: count(raw.seconds) ?? 0, where: parseWhere(raw.where) }
+    case "switching": {
+      const where = parseWhere(raw.where)
+      const next = text(raw.next)
+      if (!model || !label || !where || !next) break
+      return { phase: "switching", model, label, where, next, nextLabel: text(raw.next_label) ?? next }
+    }
     case "ready": {
       const where = parseWhere(raw.where)
       if (!model || !label || !where) break
@@ -203,6 +245,7 @@ export function parseState(value: unknown): MangoState | undefined {
         bytes_per_second: count(d.bytes_per_second) ?? 0,
         error: text(d.error) ?? null,
         engine_only: d.engine_only === true,
+        waiting_for: text(d.waiting_for) ?? null,
       },
     ]
   })
@@ -250,7 +293,10 @@ export function parseCatalog(value: unknown): CatalogEntry[] | undefined {
         placedIn: text(m.placed_in),
         present: m.present,
         waitsEngine: m.waits_engine === true,
+        weightsOnDisk: m.present === true || m.waits_engine === true || m.weights_on_disk === true,
+        harness: text(m.harness) ?? null,
         bytes: count(m.bytes) ?? 0,
+        fileBytes: count(m.files_bytes) ?? 0,
         recommended: m.recommended === true,
         verdict: {
           fits: verdict.fits === true,
@@ -294,6 +340,7 @@ export function parseImageModels(value: unknown): ImageModels | undefined {
         about: text(m.about) ?? "",
         license: text(m.license) ?? null,
         present: m.present,
+        weightsOnDisk: m.weights_on_disk === true,
         bytes: count(m.bytes) ?? 0,
         draws: { placement: draws.placement, gpus: strings(draws.gpus) },
       },
@@ -344,6 +391,30 @@ function parseSampling(value: unknown): Sampling | null {
   return Object.fromEntries(SAMPLING_KEYS.flatMap((key) => (typeof raw[key] === "number" ? [[key, raw[key]]] : [])))
 }
 
+export function parsePlace(value: unknown): MeasurePlace | undefined {
+  const raw = record(value)
+  if (!raw || !Array.isArray(raw.cards)) return
+  return { cards: strings(raw.cards), threads: count(raw.threads) ?? null }
+}
+
+function parseAdvice(value: unknown): Advice | undefined {
+  const raw = record(value)
+  const kind = record(raw?.kind)
+  const id = text(raw?.id)
+  const [today, proposed, gain] = [count(raw?.today_tok_s), count(raw?.proposed_tok_s), count(raw?.gain)]
+  if (!raw || !kind || !id || today === undefined || proposed === undefined || gain === undefined) return
+  const common = { id, today_tok_s: today, proposed_tok_s: proposed, gain, already: raw.already === true, applied: raw.applied === true }
+  if (kind.kind === "threads") {
+    const [now, next] = [count(kind.today), count(kind.proposed)]
+    return now === undefined || next === undefined ? undefined : { ...common, kind: { kind: "threads", today: now, proposed: next } }
+  }
+  if (kind.kind === "small_models") {
+    return kind.proposed === "one" || kind.proposed === "all" ? { ...common, kind: { kind: "small_models", proposed: kind.proposed, card: text(kind.card) ?? "" } } : undefined
+  }
+  const [model, place] = [text(kind.model), parsePlace(kind.place)]
+  return kind.kind === "place" && model && place ? { ...common, kind: { kind: "place", model, place } } : undefined
+}
+
 /** The computer, or `undefined` when what Computer and the Home show of it is missing: processor, memory, disk, engine. */
 export function parseComputer(value: unknown): Computer | undefined {
   const raw = record(value)
@@ -354,6 +425,7 @@ export function parseComputer(value: unknown): Computer | undefined {
   const ram = count(raw?.ram_mib)
   if (!raw || !disk || !engine || cpu === undefined || cores === undefined || ram === undefined) return
   const tailored = count(record(raw.tailored)?.models)
+  const advice = record(raw.measure)?.advice
   return {
     gpus: (Array.isArray(raw.gpus) ? raw.gpus : []).flatMap((item) => {
       const g = record(item)
@@ -378,23 +450,18 @@ export function parseComputer(value: unknown): Computer | undefined {
       path: text(disk.path) ?? "",
       used_bytes: count(disk.used_bytes) ?? 0,
       free_bytes: count(disk.free_bytes) ?? 0,
+      drives: (Array.isArray(disk.drives) ? disk.drives : []).flatMap((item) => {
+        const entry = record(item)
+        const drive = text(entry?.drive)
+        const bytes = count(entry?.bytes)
+        return drive && bytes !== undefined ? [{ drive, bytes }] : []
+      }),
     },
     engine: { label: text(engine.label) ?? "", installed: engine.installed === true, update: engine.update === true },
     tailored: tailored === undefined ? null : { models: tailored },
     gone: (Array.isArray(raw.gone) ? raw.gone : []).flatMap((item) => text(item) ?? []),
+    measure: { advice: (Array.isArray(advice) ? advice : []).flatMap((item) => parseAdvice(item) ?? []) },
   }
-}
-
-/**
- * Something is changing (a load, a download that moves): the state is read every second, otherwise every five. A hidden
- * window, or an app that does not answer, is asked every fifteen.
- */
-export function pollDelay(state: MangoState | undefined, input: { hidden: boolean; failures: number }) {
-  if (input.hidden || input.failures > 0) return 15_000
-  if (!state) return 5000
-  if (state.model.phase === "loading") return 1000
-  // a download waiting its turn starts within a second: read at five, its progress and the load after it go unseen
-  return downloading(state) ? 1000 : 5000
 }
 
 /** Answers do not overtake each other: one older than the state shown (a slow read after a choice) is left out. */
@@ -422,7 +489,7 @@ export const downloading = (state: MangoState) =>
 export function messageWaits(state: MangoState | undefined) {
   if (!state) return false
   const model = state.model
-  if (model.phase === "loading" || model.phase === "lent" || model.phase === "failed") return true
+  if (model.phase === "loading" || model.phase === "switching" || model.phase === "lent" || model.phase === "failed") return true
   if (model.phase === "remote") return !model.reachable
   return model.phase === "none" && downloading(state)
 }
@@ -505,22 +572,35 @@ export function mainDownload(state: MangoState) {
 }
 
 /**
- * A model of the app is offered in the menus when it is on the disk; with the other PC's engine, each of the agent's.
- * Before the catalog has answered none is: a model that is not on the disk must not be offered.
+ * A model of the app is offered in the menus when its files are on the disk, with its engine or without; with the other
+ * PC's engine, each of the agent's. Before the catalog has answered none is: a model that is not on the disk must not be offered.
  */
 export function offered(state: MangoState | undefined, catalog: CatalogEntry[] | undefined, key: string) {
   if (state?.model.phase === "remote") return true
-  return catalog !== undefined && catalog.find((m) => m.key === key)?.present !== false
+  const model = catalog?.find((m) => m.key === key)
+  return catalog !== undefined && (model === undefined || model.weightsOnDisk)
+}
+
+/** What a model that is asked to write needs: offered, and its engine there. */
+export const startable = (state: MangoState | undefined, catalog: CatalogEntry[] | undefined, key: string) =>
+  offered(state, catalog, key) && (state?.model.phase === "remote" || !engineMissing(catalog, key))
+
+/** The model's files are on the disk and its engine is not, nor on its way by itself: the user must download it. */
+export const engineMissing = (catalog: CatalogEntry[] | undefined, key: string) => {
+  const model = catalog?.find((m) => m.key === key)
+  return !!model && !model.present && !model.waitsEngine && model.weightsOnDisk
 }
 
 /**
  * The model the conversations follow, to keep their model the same as the engine's: the one a side request (the rewrite
  * of a picture's description) found in use while it has the engine on another; otherwise the one the engine is on or going
- * to, or with no model in use the one being downloaded, which the app loads as soon as it arrives.
+ * to, or with no model in use the one being downloaded, which the app loads as soon as it arrives. While the model picked
+ * waits for an answer in progress, the conversation that is answering (`answering`) stays on the model that answers.
  */
-export function conversationModel(state: MangoState | undefined) {
+export function conversationModel(state: MangoState | undefined, answering = false) {
   if (state?.conversation_model) return state.conversation_model
   const model = state?.model
+  if (model?.phase === "switching") return answering ? model.model : model.next
   if (model?.phase === "loading" || model?.phase === "ready") return model.model
   const download = state && comingDownload(state)
   if (download && !download.engine_only) return download.model
@@ -538,6 +618,44 @@ export function replacementModel(state: MangoState | undefined, catalog: Catalog
   return (present.find((m) => m.key === state.default_model) ?? present[0])?.key
 }
 
+/**
+ * The line that tells a replaced model is out of use: «no longer on the computer» only when its files are gone; with its
+ * files on the disk it is not usable at the moment (the card is busy, or the engine it needs now has not arrived).
+ */
+export function replacedLine(catalog: CatalogEntry[] | undefined, key: string) {
+  return catalog?.find((m) => m.key === key)?.weightsOnDisk ? "mango.unavailable" : "mango.gone"
+}
+
+/**
+ * The model whose start was refused because other programs hold its cards, when it may run on the processor and does not already:
+ * «Use the processor» is offered beside «Retry», and the user chooses. Nothing for any other failure.
+ */
+export function processorOffer(state: MangoState | undefined, catalog: CatalogEntry[] | undefined) {
+  const model = state?.model
+  if (model?.phase !== "failed" || !model.taken) return
+  const entry = catalog?.find((m) => m.key === model.model)
+  if (!entry || entry.choices.where === "cpu" || !entry.limits.where.includes("cpu")) return
+  return entry
+}
+
+/**
+ * After «Use the processor» (the model refused now runs on the processor), the download that brings the processor's engine:
+ * it stands where the failure was, and the model starts when it arrives.
+ */
+export function processorEngineComing(state: MangoState | undefined, catalog: CatalogEntry[] | undefined) {
+  const model = state?.model
+  if (model?.phase !== "failed") return
+  if (catalog?.find((m) => m.key === model.model)?.choices.where !== "cpu") return
+  return state?.downloads.find((d) => d.model === model.model)
+}
+
+/** The engine on its way for the model whose start failed: the bar names the model and the download. */
+export function failedModelEngine(state: MangoState) {
+  const model = state.model
+  if (model.phase !== "failed") return
+  return state.downloads.find((d) => d.model === model.model && (d.state === "active" || d.state === "waiting"))
+}
+
 /** With no model in use, the download on its way (running or waiting its turn): the one the bar names. */
 export function comingDownload(state: MangoState) {
   const download = mainDownload(state)
@@ -547,9 +665,11 @@ export function comingDownload(state: MangoState) {
 /**
  * What the Home shows on the right: the other PC's engine that does not answer, the engine the app came with arriving
  * while no model is in use, the models that cannot be read (`unreadable`: never taken for none), the first model's
- * download, the welcome with the model to choose (nothing on the computer yet), or the Home as usual.
+ * download, the welcome with the model to choose (nothing on the computer yet), or the Home as usual. The welcome comes
+ * once the computer is read (`computerPending`: not yet, and the Home shows nothing for those few milliseconds): its card
+ * is above the rest and would push it down.
  */
-export function homeView(state: MangoState | undefined, catalog: CatalogEntry[] | undefined, unreadable = false) {
+export function homeView(state: MangoState | undefined, catalog: CatalogEntry[] | undefined, unreadable = false, computerPending = false) {
   if (!state) return "usual" as const
   if (state.model.phase === "remote") return state.model.reachable ? ("usual" as const) : ("remote" as const)
   if (state.model.phase === "none" && engineUpdate(state)) return "engine" as const
@@ -557,9 +677,59 @@ export function homeView(state: MangoState | undefined, catalog: CatalogEntry[] 
   // the conversations go to a server: nothing to download first
   if (state.server_model) return "usual" as const
   if (!firstRun(state, catalog)) return "usual" as const
-  return mainDownload(state) ? ("downloading" as const) : ("welcome" as const)
+  if (mainDownload(state)) return "downloading" as const
+  return computerPending ? ("pending" as const) : ("welcome" as const)
 }
 
 /** What the chosen models weigh together. */
 export const chosenBytes = (catalog: CatalogEntry[], keys: readonly string[]) =>
   catalog.filter((m) => keys.includes(m.key)).reduce((total, m) => total + m.bytes, 0)
+
+/** A model seen downloading: what the announcement of its arrival says, and the catalog revision at which it was seen gone. */
+/** `engine`: what arrived is an engine, of the models that waited for it (`update`) or of one moved to the processor (`processor`). */
+export type Watched = { label: string; engine: false | "update" | "processor"; gone?: number }
+export type Arrival = { key: string; label: string; engine: Watched["engine"] }
+
+/**
+ * What arrived: the models seen downloading that are no longer in the downloads and that the catalog now has on the
+ * computer, taken out of `watched`. One that is gone and is not on the computer when the catalog read at its revision
+ * (cancelled, removed) is forgotten without a word. `engine`: it was the engine of a model already on the computer.
+ * Read from the state and the catalog the whole app shares, so that it does not depend on the page the user is on.
+ */
+export function arrivalsStep(
+  watched: Map<string, Watched>,
+  state: MangoState,
+  catalog: CatalogEntry[] | undefined,
+  catalogRevision: number | undefined,
+  catalogRead: boolean,
+) {
+  const arrived: Arrival[] = []
+  const coming = new Set(state.downloads.map((download) => download.model))
+  for (const download of state.downloads) {
+    const entry = catalog?.find((model) => model.key === download.model)
+    watched.set(download.model, {
+      label: entry?.label ?? download.label,
+      engine: !download.engine_only || entry?.waitsEngine !== true ? false : entry.choices.where === "cpu" ? "processor" : "update",
+    })
+  }
+  for (const [key, one] of watched) {
+    if (coming.has(key)) continue
+    one.gone ??= state.catalog_revision
+    if (catalog?.find((model) => model.key === key)?.present) {
+      arrived.push({ key, label: one.label, engine: one.engine })
+      watched.delete(key)
+    } else if (catalogRead && catalogRevision !== undefined && catalogRevision >= one.gone) watched.delete(key)
+  }
+  return arrived
+}
+
+/**
+ * The models seen downloading that have not started yet: «Downloaded.» and «Loading …» are said of them when they load. The
+ * engine of a model that was already on the computer is not a model downloaded.
+ */
+export function downloadedModels(seen: ReadonlySet<string>, state: MangoState) {
+  const model = state.model
+  const ended = (model.phase === "ready" || model.phase === "failed") && model.model
+  const active = state.downloads.filter((d) => d.state === "active" && !d.engine_only).map((d) => d.model)
+  return [...new Set([...seen, ...active])].filter((key) => key !== ended)
+}

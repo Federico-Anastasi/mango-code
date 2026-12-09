@@ -23,6 +23,8 @@ import {
   engineUpdate,
   homeView,
   mainDownload,
+  processorEngineComing,
+  processorOffer,
   recommended,
   type CatalogEntry,
   type Download,
@@ -43,13 +45,14 @@ type Actions = { onNewProject?: () => void; onOpenFolder: () => void }
 export function MangoHomePanel(props: Actions & { children: JSX.Element }) {
   const mango = useMango()
   const language = useLanguage()
-  const view = createMemo(() => homeView(mango.state(), mango.catalog(), mango.catalogFailed()))
+  const view = createMemo(() => homeView(mango.state(), mango.catalog(), mango.catalogFailed(), mango.computerPending()))
   const engine = () => {
     const state = mango.state()
     return state && engineUpdate(state)
   }
   return (
     <Switch fallback={props.children}>
+      <Match when={view() === "pending"}>{null}</Match>
       <Match when={view() === "welcome"}>
         <Welcome />
       </Match>
@@ -88,6 +91,7 @@ export function MangoHomePanel(props: Actions & { children: JSX.Element }) {
         <div class="flex min-w-0 flex-1 flex-col max-md:overflow-y-auto">
           <div class="max-md:px-4">
             <FailedStart />
+            <ProcessorEngine />
           </div>
           {props.children}
         </div>
@@ -201,17 +205,18 @@ function Welcome() {
       : language.t("mango.home.start", { size: formatFileSize(chosenBytes(catalog(), chosen()), language.intl()) })
 
   // A server of many models was added here: the user chooses the one new conversations start with.
-  const [servers] = createResource(() => mango.bridge()?.servers, (bridge) => bridge.state())
+  const [servers] = createResource(
+    () => mango.bridge()?.servers,
+    (bridge) => bridge.state().catch((cause: unknown) => void console.error("servers not read", cause)),
+  )
+  // Read only once it has arrived: before that the read suspends the whole page, which shows nothing until it has.
   const unchosen = () => {
-    const state = servers()
+    const state = servers.state === "ready" ? servers() : undefined
     return state && !state.default ? state.list.find((server) => server.models.length > 1) : undefined
   }
 
   return (
     <div data-component="mango-welcome" class={panel}>
-      <Show when={unchosen()} keyed>
-        {(server) => <ServerModelChoice server={server} bridge={mango.bridge()!.servers!} />}
-      </Show>
       <Show
         when={choosing()}
         fallback={
@@ -364,6 +369,10 @@ function Welcome() {
             </Show>
           </div>
         </div>
+      </Show>
+      {/* the models of a cloud service come after those of this computer, which are what whoever opens the app first needs */}
+      <Show when={unchosen()} keyed>
+        {(server) => <ServerModelChoice server={server} bridge={mango.bridge()!.servers!} />}
       </Show>
     </div>
   )
@@ -542,7 +551,7 @@ function ServerModelChoice(props: { server: { id: string; label: string; models:
 
 /**
  * «Use a server»: the address of an OpenAI-compatible server and its key, if it asks for one; with a single model, that
- * one becomes the model of new conversations (with more, the user chooses it above), and the app starts again, without
+ * one becomes the model of new conversations (with more, the user chooses it below the models of this computer), and the app starts again, without
  * downloading anything. A server that does not say the context of its models gets it here, proposed.
  */
 function Server() {
@@ -786,6 +795,8 @@ function FailedStart() {
   const [details, setDetails] = createSignal(false)
   const failed = () => {
     const model = mango.state()?.model
+    // after «Use the processor» the line above the composer shows the download of its engine instead
+    if (processorEngineComing(mango.state(), mango.catalog())) return
     return model?.phase === "failed" ? model : undefined
   }
   const act = (action: () => Promise<void>) => {
@@ -835,6 +846,23 @@ function FailedStart() {
               {language.t("mango.action.retry")}
             </ButtonV2>
           </div>
+          <Show when={mango.bridge()?.models && processorOffer(mango.state(), mango.catalog())}>
+            {(entry) => (
+              <div class={line}>
+                <div class="flex flex-col">
+                  <span class="text-[14px] leading-5 text-v2-text-text-base">{language.t("mango.action.processor")}</span>
+                  <span class={note}>{language.t("mango.failed.processor.note")}</span>
+                </div>
+                <ButtonV2
+                  variant="ghost"
+                  data-action="mango-failed-processor"
+                  onClick={() => act(() => mango.runOnProcessor(entry().key))}
+                >
+                  {language.t("mango.action.processor")}
+                </ButtonV2>
+              </div>
+            )}
+          </Show>
           <div class={line}>
             <div class="flex flex-col">
               <span class="text-[14px] leading-5 text-v2-text-text-base">{language.t("mango.failed.settings")}</span>
@@ -873,6 +901,55 @@ function FailedStart() {
               {model().detail}
             </pre>
           </Show>
+        </div>
+      )}
+    </Show>
+  )
+}
+
+/**
+ * After «Use the processor», in place of the failed start: the download of the processor's engine, the model starts when it
+ * arrives. A download that failed is tried again from here.
+ */
+function ProcessorEngine() {
+  const mango = useMango()
+  const language = useLanguage()
+  const [error, setError] = createSignal<string>()
+  const coming = () => processorEngineComing(mango.state(), mango.catalog())
+  const label = () => {
+    const model = mango.state()?.model
+    return model?.phase === "failed" ? model.label : ""
+  }
+  const title = (download: Download) => {
+    if (download.state === "paused") return language.t("mango.status.processorEngine.paused")
+    if (download.state !== "failed") return language.t("mango.status.processorEngine", { model: label() })
+    return download.error
+      ? language.t("mango.status.processorEngine.failed", { error: download.error })
+      : language.t("mango.status.processorEngine.failed.bare")
+  }
+  const progress = (download: Download) => {
+    const parts = downloadParts(download, language)
+    return [parts.amount, parts.speed, parts.eta].filter(Boolean).join(" · ")
+  }
+  const retry = (key: string) => {
+    setError(undefined)
+    void mango.runOnProcessor(key).catch((cause: unknown) => setError(failureText(cause, language.t)))
+  }
+  return (
+    <Show when={coming()}>
+      {(download) => (
+        <div data-component="mango-processor-engine" data-state={download().state} class={`${card} ${above}`}>
+          <h2 class="text-[14px] leading-5 text-v2-text-text-base [font-weight:600]">{title(download())}</h2>
+          <ProgressBarV2 label={title(download())} value={downloadPercent(download())} />
+          <p class={note}>{progress(download())}</p>
+          <Show when={download().state === "failed" && mango.bridge()?.models}>
+            <div class="flex items-center gap-2">
+              <ButtonV2 data-action="mango-processor-engine-retry" onClick={() => retry(download().model)}>
+                {language.t("mango.action.retry")}
+              </ButtonV2>
+            </div>
+          </Show>
+          <Show when={error()}>{(message) => <p class={danger}>{message()}</p>}</Show>
         </div>
       )}
     </Show>

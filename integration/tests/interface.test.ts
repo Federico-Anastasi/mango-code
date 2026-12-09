@@ -5,8 +5,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import { MangoCode, find } from "../client/mango-code";
-import { start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { openConversation } from "./conversation";
+import { type Environment, start, waitUntil } from "./environment";
+import { windowPage, type Page } from "./cdp";
 
 const SCRIPT = [
   {
@@ -25,53 +26,48 @@ let env: Environment;
 let mc: MangoCode;
 let p: Page;
 
-const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 
 beforeAll(async () => {
   env = await start(SCRIPT, { window: true });
   mc = new MangoCode((await find(env.data))!);
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent));
+  p = await windowPage(env.cdp!, env.agent);
 }, 200_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 /** Click on a dialog button, found by its text. */
 async function click(text: string) {
-  const r = await p.evaluate(`(() => {
-    const el = [...document.querySelectorAll('button')].find(e => e.innerText.trim().split('\\n')[0].trim() === ${JSON.stringify(text)});
-    if (!el) return 'not found';
-    if (el.disabled) return 'disabled';
-    el.click();
-    return 'ok';
-  })()`);
-  expect(`${text}: ${r}`).toBe(`${text}: ok`);
-  await Bun.sleep(800);
+  await waitUntil(
+    () =>
+      p.evaluate(`(() => {
+        const el = [...document.querySelectorAll('button')].find(e => e.innerText.trim().split('\\n')[0].trim() === ${JSON.stringify(text)});
+        if (!el || el.disabled) return false;
+        el.click();
+        return true;
+      })()`),
+    `the button «${text}» of the dialog`,
+    30_000,
+  );
 }
 
 test("the questions are answered from the dialog and the conversation continues", async () => {
   const id = await mc.createSession(env.project, { title: "questions" });
-  await p.send("Page.navigate", { url: `${env.agent}/${b64(env.project)}/session/${id}` });
-  await Bun.sleep(4000);
+  await openConversation(p, env, id);
   const events: string[] = [];
   const stop = mc.listen(env.project, (e) => events.push(e.type));
   await Bun.sleep(300);
   await mc.send(id, env.project, "Ask me two questions", { model: "fake" });
-  for (let i = 0; i < 60 && !events.includes("question.asked"); i++) await Bun.sleep(500);
-  await Bun.sleep(2000);
+  await waitUntil(() => events.includes("question.asked"), "the question asked", 30_000);
 
   // the dialog's own buttons are Italian: the environment's language is "it"
   await click("Red");
   await click("Avanti");
   await click("Circle");
   await click("Invia");
-  for (let i = 0; i < 40 && !events.includes("session.idle"); i++) await Bun.sleep(500);
+  await waitUntil(() => events.includes("session.idle"), "the conversation idle", 20_000);
   stop();
 
   expect(events).toContain("question.replied");
@@ -91,10 +87,6 @@ test("the search in the conversation: the lens and Ctrl+F open the bar, it count
   const input = `${bar} [data-slot="conversation-find-input"]`;
   const count = () => p.evaluate(`document.querySelector('${bar} [data-slot="conversation-find-count"]')?.innerText.trim() ?? ""`) as Promise<string>;
   const current = () => p.evaluate(`[...(CSS.highlights.get("conversation-find-current") ?? [])].map((r) => r.toString())`) as Promise<string[]>;
-  const until = async (what: string, condition: () => Promise<boolean>) => {
-    for (let i = 0; i < 60 && !(await condition().catch(() => false)); i++) await Bun.sleep(150);
-    expect(await condition(), what).toBe(true);
-  };
   const mouse = async (selector: string) => {
     const at = await p.evaluate(`(() => { const q = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect(); return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 }; })()`);
     expect(at, selector).toBeTruthy();
@@ -107,36 +99,36 @@ test("the search in the conversation: the lens and Ctrl+F open the bar, it count
   expect(await p.evaluate(`!!document.querySelector('${bar}')`)).toBe(false);
 
   await mouse('[data-action="conversation-find"]');
-  await until("the bar", async () => (await p.evaluate(`!!document.querySelector('${input}')`)) as boolean);
-  await until("the box focused", async () => (await p.evaluate(`document.activeElement === document.querySelector('${input}')`)) as boolean);
+  await waitUntil(async () => (await p.evaluate(`!!document.querySelector('${input}')`)) as boolean, "the bar", 10_000);
+  await waitUntil(async () => (await p.evaluate(`document.activeElement === document.querySelector('${input}')`)) as boolean, "the box focused", 10_000);
 
   // one result: the word is in the model's answer only, and it is the one marked
   await typeIn("answers");
-  await until("one result", async () => (await count()) === "1 di 1");
-  await until("the result marked", async () => (await current()).join() === "answers");
+  await waitUntil(async () => (await count()) === "1 di 1", "one result", 10_000);
+  await waitUntil(async () => (await current()).join() === "answers", "the result marked", 10_000);
 
   // many results: the next and the previous move through them
   await typeIn("s");
-  await until("several results", async () => /^1 di (\d+)$/.test(await count()) && Number(/di (\d+)$/.exec(await count())![1]) > 2);
+  await waitUntil(async () => /^1 di (\d+)$/.test(await count()) && Number(/di (\d+)$/.exec(await count())![1]) > 2, "several results", 10_000);
   const total = Number(/di (\d+)$/.exec(await count())![1]);
   await mouse('[data-component="conversation-find"] button[aria-label="Risultato successivo"]');
-  await until("the second result", async () => (await count()) === `2 di ${total}`);
+  await waitUntil(async () => (await count()) === `2 di ${total}`, "the second result", 10_000);
   await mouse('[data-component="conversation-find"] button[aria-label="Risultato precedente"]');
-  await until("the first result again", async () => (await count()) === `1 di ${total}`);
+  await waitUntil(async () => (await count()) === `1 di ${total}`, "the first result again", 10_000);
   await mouse('[data-component="conversation-find"] button[aria-label="Risultato precedente"]');
-  await until("the last result, after the first", async () => (await count()) === `${total} di ${total}`);
+  await waitUntil(async () => (await count()) === `${total} di ${total}`, "the last result, after the first", 10_000);
 
   // nothing found says so
   await typeIn("zzzzqq");
-  await until("no result", async () => (await count()) === "Nessun risultato");
+  await waitUntil(async () => (await count()) === "Nessun risultato", "no result", 10_000);
   expect(await current()).toEqual([]);
 
   // Esc closes it and the marks go; Ctrl+F opens it again
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await p.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await until("the bar closed", async () => !(await p.evaluate(`!!document.querySelector('${bar}')`)));
+  await waitUntil(async () => !(await p.evaluate(`!!document.querySelector('${bar}')`)), "the bar closed", 10_000);
   expect(await p.evaluate(`CSS.highlights.has("conversation-find")`)).toBe(false);
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "f", code: "KeyF", windowsVirtualKeyCode: 70, modifiers: 2 });
   await p.send("Input.dispatchKeyEvent", { type: "keyUp", key: "f", code: "KeyF", windowsVirtualKeyCode: 70, modifiers: 2 });
-  await until("the bar opened by Ctrl+F", async () => (await p.evaluate(`!!document.querySelector('${input}')`)) as boolean);
+  await waitUntil(async () => (await p.evaluate(`!!document.querySelector('${input}')`)) as boolean, "the bar opened by Ctrl+F", 10_000);
 }, 90_000);

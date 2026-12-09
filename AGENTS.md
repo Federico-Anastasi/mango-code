@@ -1,160 +1,63 @@
-- To regenerate the legacy JavaScript SDK, run `./packages/sdk/js/script/build.ts`.
-- After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client`. Do not edit `src/generated` or `src/generated-effect` directly.
-- Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk-next` composes Client, Core, and Server.
-- The default branch in this repo is `master`; use `master` or `origin/master` for diffs.
+# Mango Code: guide for contributors and coding agents
 
-## Branch Names
+Mango Code is a Windows desktop app that runs local models and an agent (a fork of opencode) and shows both in a web
+interface. The common coding style is in [CODE-STYLE.md](CODE-STYLE.md). This file holds what is specific to this
+repository. The default branch is `master`; use it (or `origin/master`) for diffs.
 
-Use a short branch name of at most three words, separated by hyphens. Do not use slashes or type prefixes such as `feat/` or `fix/`.
+## Where things are
 
-Examples: `session-recovery`, `fix-scroll-state`, `regenerate-sdk`.
+- `app/`: the desktop app and its Rust crates (engine manager, models and downloads, settings, voice, phone access).
+- `launcher/`: what the app installs as resources: model catalog, profiles, the agent's plugins and tools, the
+  harnesses, MCP servers, skills.
+- `packages/opencode`: the agent (Bun, TypeScript, Effect). `packages/core`, `schema`, `llm`, `plugin`, `protocol`,
+  `server` and `sdk` are the libraries it is built from, with `effect-drizzle-sqlite`, `effect-sqlite-node`,
+  `http-recorder` and `script`.
+- `packages/app`, `packages/ui`, `packages/session-ui`: the web interface (SolidJS), embedded in the agent's binary;
+  `packages/storybook` shows its components.
+- `integration/`: the client for other programs, examples, and the end-to-end tests that start the real app with a
+  fake engine.
+- `suite/`: the look shared by the Mango apps. `optimize/`: the tuning skill. `docs/`: the integration contract.
 
-## Commits and PR Titles
+The app starts the agent only as `serve` and as `run --attach`.
 
-Use conventional commit-style messages and PR titles: `type(scope): summary`.
+## Commands
 
-Valid types are `feat`, `fix`, `docs`, `chore`, `refactor`, and `test`. Scopes are optional; use the affected package or area when helpful, e.g. `core`, `opencode`, `tui`, `app`, `desktop`, `sdk`, or `plugin`.
+Tests never run from the repository root (the root refuses them): run them from the folder of the package.
 
-Examples: `fix(tui): simplify thinking toggle styling`, `docs: update contributing guide`, `chore(sdk): regenerate types`.
+- One package: `bun run typecheck` in its folder. The one exception to CODE-STYLE.md's rule of the package folder is
+  the typecheck of everything, `bun run typecheck` from the root (it runs each package's own). Never `tsc`.
+- Agent: `cd packages/opencode; bun run test`. Other packages: `bun run test` in their folders (`packages/app` runs
+  three suites in that one command, so never `bun test src` there).
+- Build the agent: `app\scripts\build-agent.ps1` (it needs the Bun that `packageManager` names, or a later one).
+- Rust: `cd app; cargo test --workspace`. On a fresh clone create `app/scripts/staging/resources` first.
+- End-to-end: build the app and the fake engines (`cargo build -p mango-code -p engine -p images -p mango-mcp` in `app`) and the
+  agent, then `bun test --cwd integration <file>` from the root. To keep the windows off the screen start it as
+  `off-screen bun test --cwd integration <file>` (`off-screen.exe` is in the `debug` folder of the cargo target).
+- The agent's OpenAPI document and its two generated SDKs (`packages/sdk/openapi.json`, `packages/sdk/js/src`) follow the
+  server's routes: when a route changes, change them in the same commit.
+- The request the agent sends to a model is fixed by `integration/tests/capture-requests.test.ts` and the fixtures in
+  `app/crates/engine-cfg/tests/requests/`; `UPDATE_FIXTURES=1` rewrites them after a change that is meant.
 
-## Style Guide
+## This repository's rules for TypeScript
 
-### General Principles
+On top of [CODE-STYLE.md](CODE-STYLE.md):
 
-- Keep things in one function unless composable or reusable
-- Do not extract single-use helpers preemptively. Inline the logic at the call site unless the helper is reused, hides a genuinely complex boundary, or has a clear independent name that improves the caller.
-- Avoid `try`/`catch` where possible
-- Avoid using the `any` type
-- Use Bun APIs when possible, like `Bun.file()`
-- Rely on type inference when possible; avoid explicit type annotations or interfaces unless necessary for exports or clarity
-- Prefer functional array methods (flatMap, filter, map) over for loops; use type guards on filter to maintain type inference downstream
-- In `src/config`, follow the existing self-export pattern at the top of the file (for example `export * as ConfigAgent from "./agent"`) when adding a new config module.
-- In Effect generators, bind services to named variables before calling methods. Do not use nested service yields such as `yield* (yield* Foo.Service).bar()`.
+- In Effect generators, bind a service to a variable before calling it; never `yield* (yield* Foo.Service).bar()`.
+  Helpers that parse, validate or build options stay synchronous; they do not return an `Effect`.
+- Untrusted JSON is read with Effect schemas (`Schema.UnknownFromJsonString`, `Schema.decodeUnknownOption`), not with
+  `JSON.parse` inside `Effect.try`.
+- Where the reason of a failure reaches the model, the user or the log, use `Effect.tryPromise({ try, catch: (e) => e })`:
+  the short form wraps the error in "An error occurred in Effect.tryPromise" and loses its text.
+- In `packages/opencode/src/config`, a new module starts with the self-export used by the others
+  (`export * as ConfigAgent from "./agent"`).
+- Drizzle tables use snake_case field names, so the column names are not written again as strings.
+- Runtime dependencies point one way: Schema, then Core and Protocol, then Server.
+- A test uses the real implementation and creates what it acts on. No `globalThis` tricks, no mocks where the real
+  thing can run.
 
-Reduce total variable count by inlining when a value is only used once.
+## Branches and commits
 
-```ts
-// Good
-const journal = await Bun.file(path.join(dir, "journal.json")).json()
-
-// Bad
-const journalPath = path.join(dir, "journal.json")
-const journal = await Bun.file(journalPath).json()
-```
-
-### Destructuring
-
-Avoid unnecessary destructuring. Use dot notation to preserve context.
-
-```ts
-// Good
-obj.a
-obj.b
-
-// Bad
-const { a, b } = obj
-```
-
-### Imports
-
-- Never alias imports. Do not use `import { foo as bar } from "..."` or renamed imports like `resolve as pathResolve`.
-- Never use star imports. Do not use `import * as Foo from "..."` or `import type * as Foo from "..."`.
-- If a namespace-style value is needed, import the module's own exported namespace by name, for example `import { Project } from "@opencode-ai/core/project"`, then reference `Project.ID`.
-- Prefer dynamic imports for heavy modules that are only needed in selected code paths, especially in startup-sensitive entrypoints. Destructure dynamic import bindings near the top of the narrowest scope that needs them so they read like normal imports. Avoid inline chains such as `await import("./module").then((mod) => mod.value())` or `(await import("./module")).value()`. Keep branch-specific imports inside the branch that needs them to preserve lazy loading.
-
-### Variables
-
-Prefer `const` over `let`. Use ternaries or early returns instead of reassignment.
-
-```ts
-// Good
-const foo = condition ? 1 : 2
-
-// Bad
-let foo
-if (condition) foo = 1
-else foo = 2
-```
-
-### Control Flow
-
-Avoid `else` statements. Prefer early returns.
-
-```ts
-// Good
-function foo() {
-  if (condition) return 1
-  return 2
-}
-
-// Bad
-function foo() {
-  if (condition) return 1
-  else return 2
-}
-```
-
-### Complex Logic
-
-When a function has several validation branches or supporting details, make the main function read as the happy path and move supporting details into small helpers below it.
-
-```ts
-// Good
-export function loadThing(input: unknown) {
-  const config = requireConfig(input)
-  const metadata = readMetadata(input)
-  return createThing({ config, metadata })
-}
-
-function requireConfig(input: unknown) {
-  ...
-}
-```
-
-- Keep helpers close to the code they support, below the main export when that improves readability.
-- Do not over-abstract simple expressions into many single-use helpers; extract only when it names a real concept like `requireConfig` or `readMetadata`.
-- Do not return `Effect` from helpers unless they actually perform effectful work. Synchronous parsing, validation, and option building should stay synchronous.
-- Prefer Effect schema helpers such as `Schema.UnknownFromJsonString` and `Schema.decodeUnknownOption` over manual `JSON.parse` wrapped in `Effect.try` when parsing untrusted JSON strings.
-- Add comments for non-obvious constraints and surprising behavior, not for obvious assignments or control flow.
-
-### Schema Definitions (Drizzle)
-
-Use snake_case for field names so column names don't need to be redefined as strings.
-
-```ts
-// Good
-const table = sqliteTable("session", {
-  id: text().primaryKey(),
-  project_id: text().notNull(),
-  created_at: integer().notNull(),
-})
-
-// Bad
-const table = sqliteTable("session", {
-  id: text("id").primaryKey(),
-  projectID: text("project_id").notNull(),
-  createdAt: integer("created_at").notNull(),
-})
-```
-
-## Testing
-
-- Avoid mocks as much as possible, you shouldn't be using globalThis.\* at all unless it's the only option.
-- Test actual implementation, do not duplicate logic into tests
-- Tests cannot run from repo root (guard: `do-not-run-tests-from-root`); run from package dirs like `packages/opencode`.
-
-## Type Checking
-
-- Always run `bun typecheck` from package directories (e.g., `packages/opencode`), never `tsc` directly.
-
-## V2 Session Core
-
-- Keep durable prompt admission separate from model execution. `SessionV2.prompt(...)` admits one durable `session_input` row before scheduling advisory `SessionExecution.wake(sessionID)` unless `resume: false` requests admit-only behavior. The serialized runner promotes admitted inputs into visible user messages at safe boundaries.
-- Reusing a Session ID adopts the existing Session. Reusing a prompt message ID reconciles an exact retry only when Session, prompt, and delivery mode match; conflicting reuse fails. Historical projected prompts lazily synthesize promoted inbox records during exact retry.
-- Keep `SessionExecution` process-global and Session-ID based. Its local implementation owns the process-local Session coordinator and discovers placement through `SessionStore` plus `LocationServiceMap.get(session.location)` only when a drain starts; no layer should take a Session ID. V2 interruption targets the active process-local ownership chain for that Session; idle or missing interruption is a no-op.
-- Keep `SessionRunner`, model resolution, tool registry, permissions, and filesystem Location-scoped. Omitted `Location.workspaceID` means implicit-local placement; explicit workspace identity remains reserved for future placement semantics.
-- Preserve one explicit `llm.stream(request)` call per provider turn and reload projected history before durable continuation. Do not bridge through legacy `SessionPrompt.loop(...)` or delegate orchestration to an in-memory tool loop.
-- Keep local Session drains process-local until clustering is implemented. `SessionRunCoordinator` joins explicit same-Session resumes, coalesces prompt wakeups, and allows different Sessions to run concurrently. Advisory wakes drain eligible durable inbox rows only; post-crash continuation recovery requires a separate explicit design before it may retry provider work. A drain has no durable identity or transcript boundary.
-- Keep delivery vocabulary explicit. Prompts steer by default and promote at the next safe provider-turn boundary while the current drain requires continuation. An explicit `queue` input remains pending until the Session would otherwise become idle; promote one queued input at that boundary, then reevaluate continuation before promoting another. Promoting any new user input resets the selected agent's provider-turn allowance; a batch of steers resets it once.
-- Keep EventV2 replay owner claims separate from clustered Session execution ownership.
-- Keep the System Context algebra, registry, and built-ins in `src/system-context`; keep Context Source producers with their observed domains, and keep Session History selection plus Context Epoch persistence Session-owned.
+- Branch names: at most three words joined by hyphens, no slashes and no `feat/` style prefixes (`session-recovery`,
+  `fix-scroll-state`).
+- Commits and pull request titles: `type(scope): summary`, with `feat`, `fix`, `docs`, `chore`, `refactor` or `test`;
+  the scope is optional and names the package or area (`fix(app): keep the panel visible on small screens`).

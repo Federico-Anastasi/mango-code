@@ -19,9 +19,6 @@ Use brief titles/descriptions; limit actions to 1-2.
 ### Behavior
 - Toasts render in a portal and auto-dismiss unless persistent.
 
-### Accessibility
-- TODO: confirm aria-live behavior from Kobalte Toast.
-
 ### Theming/tokens
 - Uses \`data-component="toast"\` and slot data attributes.
 

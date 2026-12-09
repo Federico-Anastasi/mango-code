@@ -65,6 +65,31 @@ pub async fn models_set_choices(app: AppHandle, key: String, choices: Choices) -
     .await
 }
 
+/// «Use the processor» after a start refused because other programs hold the cards: the model's «Where it runs» becomes the processor,
+/// and it starts. When the disk has no processor build of its engine, that is downloaded first (the interface shows the download) and
+/// the model starts as soon as it arrives (`engine_arrived`).
+#[tauri::command]
+pub async fn models_run_on_processor(app: AppHandle, key: String) -> Result<(), BridgeError> {
+    blocking(app, move |app| {
+        let paths = paths(app)?;
+        let st = app.state::<AppState>();
+        let mut chosen = choices::read(&paths)?.models.get(&key).cloned().unwrap_or_default();
+        chosen.place = choices::WhereChoice::Cpu;
+        chosen.gpus.clear();
+        choices::set_model(&paths, &key, chosen)?;
+        crate::choices_changed(app);
+        let plan = engine_cfg::download_of(&paths, &key, &hardware(&paths)?)?;
+        if mango_common::download::installed_engine(&paths, &plan.engine, plan.build).is_some() {
+            st.engine.get().context(tr!("Mango Code si sta ancora avviando.", "Mango Code is still starting."))?.choose(&key);
+            return Ok(());
+        }
+        let downloads = st.downloads.get().context(tr!("Mango Code si sta ancora avviando.", "Mango Code is still starting."))?;
+        *st.after_engine.lock().unwrap() = Some(key.clone());
+        downloads.download(&[key]).inspect_err(|_| *st.after_engine.lock().unwrap() = None)
+    })
+    .await
+}
+
 /// A card, by name, is used by the models or left to the rest of the computer. The integrated graphics turned on may need
 /// a build of the engine the PC does not have yet: it is queued at once (`engine_update`), and the models run on the
 /// processor until it arrives.
@@ -105,6 +130,7 @@ pub async fn computer_set_small_models(app: AppHandle, small_models: SmallModels
 #[tauri::command]
 pub async fn models_remove(app: AppHandle, key: String) -> Result<(), BridgeError> {
     blocking(app, move |app| {
+        crate::measure::refuse_while_measuring(app)?;
         let removed = remove(app, &key);
         crate::choices_changed(app);
         removed
@@ -128,7 +154,7 @@ pub(crate) fn take_off(
     key: &str,
 ) -> Result<()> {
     let model = engine_cfg::download_of(paths, key, hw)?;
-    // From here until the end nobody starts the model (`_starts`): `unload` alone would let a request that names it load
+    // From here until the end nobody starts the model (`_starts`): `discard` alone would let a request that names it load
     // it again before its files are deleted. Nor can it be downloaded or resumed (`_removal`). The same for a picture:
     // the image engine holds the files of its model open, also while it draws and is not «kept», and Windows does not
     // delete a file that is open (`_retired`).
@@ -141,7 +167,7 @@ pub(crate) fn take_off(
     if let Some(engine) = engine {
         let state = engine.state();
         if state.model.as_deref() == Some(key) || state.chosen.as_deref() == Some(key) {
-            engine.unload();
+            engine.discard();
         }
     }
     let removed = mango_common::download::remove_model(paths, key, &model.engine, &queued);
@@ -191,6 +217,7 @@ fn forget_defaults(paths: &Paths, key: &str) -> Result<()> {
 #[tauri::command]
 pub async fn computer_update_engine(app: AppHandle) -> Result<String, BridgeError> {
     blocking(app, |app| {
+        crate::measure::refuse_while_measuring(app)?;
         let paths = paths(app)?;
         let hw = hardware(&paths)?;
         let carriers: Vec<String> = engine_cfg::engine_updates(&paths, &hw)?.into_iter().map(|u| u.model).collect();

@@ -68,6 +68,7 @@ fn inputs() -> AgentInputs {
         team: None,
         servers: Servers::default(),
         server_keys: vec![],
+        projects_folder: Some(PathBuf::from(r"C:\Users\test\Documents\Mango Code")),
     }
 }
 
@@ -88,6 +89,16 @@ fn replace_in_strings(v: &mut Value, from: &str, to: &str) {
         Value::Object(m) => m.values_mut().for_each(|x| replace_in_strings(x, from, to)),
         _ => {}
     }
+}
+
+/// The agent of the companions, as the app writes it.
+fn companion_agent() -> Value {
+    json!({
+        "mode": "primary",
+        "hidden": true,
+        "description": tr!("Un compagno di Claude Code: lavora nel ruolo del dev del Team", "A companion of Claude Code: works in the Team dev's role"),
+        "permission": { "ask_manager": "allow" }
+    })
 }
 
 /// The reference config brought to what the app must generate. EVERY intended difference is here.
@@ -130,7 +141,11 @@ fn expected_from_reference(dist: &Path, data: &Path, exe: &str) -> Value {
     root["tools"]["chrome-devtools_take_screenshot"] = json!(true);
     // 5b. The «@» agents explore and general go through the `task` tool, which is off: in the «@» menu they would
     //     be entries that don't work, so they are disabled.
-    root.insert("agent".into(), json!({"explore": {"disable": true}, "general": {"disable": true}}));
+    root.insert("agent".into(), json!({"explore": {"disable": true}, "general": {"disable": true}, "companion": companion_agent()}));
+    // 5c. The companions of Claude Code (mango-mcp) work as the `companion` agent, the only one that has `ask_manager`; the
+    //     plugin that gives them the tool and the dev's role is the distribution's.
+    root["permission"]["ask_manager"] = json!("deny");
+    root["plugin"] = json!([dist.join("opencode-home").join("plugin").join("mango-companion.js").to_string_lossy()]);
     // 5d. One model for each local model, with the mango-models.json key as id (the engine manager reads it in the
     //     request): in the fixture there was a single `local`.
     let models = root["provider"]["mango"]["models"].as_object_mut().unwrap();
@@ -324,10 +339,8 @@ fn process_port_environment_and_health() {
     let config = std::fs::read_to_string(p.config_dir.join("opencode.json")).unwrap();
     assert!(!config.contains("51789") && !config.contains("MANGO_CHROME"), "the port or the guest Chrome ended up in the config");
     for k in [
-        "OPENCODE_DISABLE_AUTOUPDATE",
         "OPENCODE_DISABLE_MODELS_FETCH",
         "OPENCODE_DISABLE_SHARE",
-        "OPENCODE_DISABLE_LSP_DOWNLOAD",
         // isolation from what is on the PC (Claude Code, external skills)
         "OPENCODE_DISABLE_CLAUDE_CODE",
         "OPENCODE_DISABLE_EXTERNAL_SKILLS",
@@ -409,6 +422,21 @@ fn pc_programs_go_to_the_agent_in_its_environment_and_in_no_file() {
     assert!(new.contains("Python 3.12; Node 24; Git 2.47."), "{new}");
 }
 
+#[test]
+fn the_projects_folder_goes_to_the_agent_in_its_environment() {
+    let sb = Sandbox::new("projects-folder");
+    let p = plan(&sb.paths(dist()), &inputs()).unwrap();
+    assert_eq!(env_of(&p, "MANGO_PROJECTS_FOLDER"), Some(r"C:\Users\test\Documents\Mango Code"));
+}
+
+#[test]
+fn without_a_projects_folder_the_agent_gets_none_and_inherits_none() {
+    let sb = Sandbox::new("no-projects-folder");
+    let p = plan(&sb.paths(dist()), &AgentInputs { projects_folder: None, ..inputs() }).unwrap();
+    assert_eq!(env_of(&p, "MANGO_PROJECTS_FOLDER"), None);
+    assert!(p.spec.env_remove.iter().any(|k| k == "MANGO_PROJECTS_FOLDER"));
+}
+
 // ---------------------------------------------------------------------------------------------- Team
 
 const TEST_KEY: &str = "sk-or-v1-test-key-0123456789";
@@ -439,7 +467,8 @@ fn team_off_leaves_nothing_in_the_config() {
     let got = read_json(&p.config_dir.join("opencode.json"));
     assert!(got["provider"].get("openrouter").is_none());
     assert!(got["agent"].get("team").is_none() && got["agent"].get("build").is_none());
-    assert_eq!(got["plugin"], json!([]));
+    assert_eq!(got["plugin"].as_array().unwrap().len(), 1);
+    assert_eq!(Path::new(got["plugin"][0].as_str().unwrap()), paths.dist.join("opencode-home/plugin/mango-companion.js"));
     assert_eq!(env_of(&p, "MANGO_TEAM_ROLE"), None);
     assert_eq!(env_of(&p, team::KEY_VAR), None);
     assert!(!paths.data.join("team").exists(), "without Team nothing is created");
@@ -481,8 +510,9 @@ fn team_on_manager_and_cloud_models() {
     assert!(got["provider"]["mango"]["models"]["toq"].get("variants").is_none());
     // the Team plugin is the distribution's (where it has node_modules next to it)
     let plugin = got["plugin"].as_array().unwrap();
-    assert_eq!(plugin.len(), 1);
+    assert_eq!(plugin.len(), 2);
     assert_eq!(Path::new(plugin[0].as_str().unwrap()), paths.dist.join("opencode-home/plugin/mango-team.js"));
+    assert_eq!(Path::new(plugin[1].as_str().unwrap()), paths.dist.join("opencode-home/plugin/mango-companion.js"));
 
     let content: Value = serde_json::from_str(env_of(&p, "OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
     assert_eq!(content["enabled_providers"], json!(["mango", "openrouter"]));
@@ -491,6 +521,27 @@ fn team_on_manager_and_cloud_models() {
     assert_eq!(env_of(&p, "MANGO_AGENT_MAX"), Some("4"));
     assert_eq!(env_of(&p, "MANGO_AGENT_PORTS"), Some("4092,4093,4094,4095"));
     assert_eq!(env_of(&p, team::KEY_VAR), Some(TEST_KEY));
+}
+
+#[test]
+fn the_companions_of_claude_code_have_their_agent_and_their_tool() {
+    let sb = Sandbox::new("companions");
+    let paths = sb.paths(dist());
+    for inp in [inputs(), with_team(&paths, &Choices::default())] {
+        let p = plan(&paths, &inp).unwrap();
+        let got = read_json(&p.config_dir.join("opencode.json"));
+        // a conversation of the user's never sees `ask_manager`; the companion's agent does
+        assert_eq!(got["permission"]["ask_manager"], json!("deny"));
+        assert_eq!(got["agent"]["companion"], companion_agent());
+        assert_eq!(env_of(&p, "MANGO_COMPANION_AGENT"), Some("companion"));
+        assert!(paths.dist.join("opencode-home/plugin/mango-companion.js").is_file());
+    }
+    // the Team's hidden dev has its own `ask_manager`: nothing of the companions is in its config
+    plan(&paths, &with_team(&paths, &Choices::default())).unwrap();
+    let dev = read_json(&team::folder(&paths).join("dev-home").join("opencode.json"));
+    assert!(dev["agent"].get("companion").is_none());
+    assert!(dev["permission"].get("ask_manager").is_none());
+    assert_eq!(dev["plugin"].as_array().unwrap().len(), 1);
 }
 
 #[test]

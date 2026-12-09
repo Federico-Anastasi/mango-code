@@ -45,8 +45,7 @@ const Scheme = (props: { value?: unknown }) => {
 }
 
 const NewLayout = () => {
-  // Mirror app.tsx BodyDesignClass so stories render with v2 (new-layout) styles
-  // instead of the legacy `body:not([data-new-layout])` branch.
+  // Mirror app.tsx BodyDesignClass so stories render with the app's styles.
   onMount(() => {
     document.body.toggleAttribute("data-new-layout", true)
     document.body.classList.add("font-(family-name:--font-family-text)", "text-[13px]", "font-[440]")

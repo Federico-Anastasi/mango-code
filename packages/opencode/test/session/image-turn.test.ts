@@ -93,6 +93,8 @@ const engine = (() => {
     port: 0,
     hostname: "127.0.0.1",
     async fetch(request) {
+      // like llama-server: what is not a request of the model (the agent asks a manager's /engine) is not found
+      if (request.method !== "POST") return new Response(null, { status: 404 })
       state.seen.push(await request.json())
       const reply = state.replies[Math.min(state.seen.length, state.replies.length) - 1] ?? ""
       return new Response(chunk({ role: "assistant", content: reply }) + chunk({}, "stop") + "data: [DONE]\n\n", {

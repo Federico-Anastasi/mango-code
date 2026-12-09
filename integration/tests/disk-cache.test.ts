@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
-import { start, removeRoot, type Environment } from "./environment";
+import { start, type Environment } from "./environment";
 
 let env: Environment;
 let mc: MangoCode;
@@ -20,10 +20,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    removeRoot(env.root);
-  } catch {}
 });
 
 const lines = (file: string) =>

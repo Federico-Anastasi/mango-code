@@ -26,6 +26,8 @@ import { createPromptSubmissionState } from "./submission-state"
 import { normalizeSessionInfo } from "@/utils/session"
 import { Event } from "@opencode-ai/schema/event"
 import { blobDataUrl } from "@/utils/draft-store"
+import { joinPrompts } from "@/utils/mango-pending"
+import { extractCommentsFromParts, extractPromptFromParts } from "@/utils/prompt"
 
 type PendingPrompt = {
   abort: AbortController
@@ -226,8 +228,6 @@ type PromptSubmitInput = {
   setPopover: (popover: "at" | "slash" | null) => void
   newSessionWorktree?: Accessor<string | undefined>
   onNewSessionWorktreeReset?: () => void
-  shouldQueue?: Accessor<boolean>
-  onQueue?: (draft: FollowupDraft) => void
   /**
    * mango-code: the box asks for a picture: what is written is a request for the agent to draw (a turn of the
    * conversation) and not a message for the model. `hold` keeps the engine that draws on until the turn ends.
@@ -241,7 +241,8 @@ type PromptSubmitInput = {
   /** mango-code: the model is not ready: the message waits in the interface and leaves when it is. */
   shouldWait?: Accessor<boolean>
   onWait?: (draft: FollowupDraft) => void
-  onAbort?: () => void
+  /** mango-code: Stop: the messages still waiting in the interface leave the wait and come back, oldest first. */
+  takeWaiting?: (sessionID: string) => Promise<{ draft: FollowupDraft; messageID: string | undefined }[]>
   onSubmit?: () => void
   model?: ModelSelection
 }
@@ -277,8 +278,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
 
     serverSync().session.set("todo", sessionID, [])
 
-    input.onAbort?.()
-
     const key = pendingKey(sessionID)
     const queued = pending.get(key)
     if (queued) {
@@ -287,9 +286,60 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       pending.delete(key)
       return Promise.resolve()
     }
-    return sdk()
-      .api.session.interrupt({ sessionID })
-      .catch(() => {})
+    // Stop leaves nothing unasked in the conversation: what the model has not read goes back into the box, after what is
+    // written there, and is not answered by the next turn.
+    const target = prompt.capture()
+    const takeBack = () =>
+      sdk()
+        .client.session.takeBack({ sessionID })
+        .then(
+          (result) => result.data ?? [],
+          () => undefined,
+        )
+    // the turn stops at once; a message still on its way is waited for after, and taken back if it arrived meanwhile
+    const first = takeBack()
+    const waitingAll = (await input.takeWaiting?.(sessionID)) ?? []
+    const taken = [await first, await takeBack()]
+    if (taken.some((list) => list === undefined)) {
+      await sdk()
+        .api.session.interrupt({ sessionID })
+        .catch(() => {})
+      showToast({ title: language.t("prompt.toast.stopNotTakenBack") })
+    }
+    const takenIds = new Set(taken.flatMap((list) => list ?? []).map((message) => message.info.id))
+    // the conversation does not show it a moment longer, while the box has it again: the agent's own event finds it gone
+    takenIds.forEach((messageID) => serverSync().session.apply({ type: "message.removed", properties: { sessionID, messageID } }))
+    // a send that timed out but reached the agent is either taken back above or already read: it goes back once, or not
+    const arrived = (messageID: string) =>
+      sdk()
+        .client.session.message({ sessionID, messageID })
+        .then(
+          () => true,
+          () => false,
+        )
+    const waiting = (
+      await Promise.all(
+        waitingAll.map(async (item) => (item.messageID && (takenIds.has(item.messageID) || (await arrived(item.messageID))) ? [] : [item.draft])),
+      )
+    ).flat()
+    const back = [
+      ...taken.flatMap((list) => list ?? []).map((message) => ({
+        prompt: extractPromptFromParts(message.parts, {
+          directory: sdk().directory,
+          attachmentName: language.t("common.attachment"),
+        }),
+        context: extractCommentsFromParts(message.parts),
+      })),
+      ...waiting,
+    ]
+    if (back.length === 0) return
+    const next = joinPrompts([...(target.dirty() ? [target.current()] : []), ...back.map((item) => item.prompt)])
+    restoreCommentItems(
+      target,
+      back.flatMap((item) => item.context),
+    )
+    target.set(next, input.promptLength(next))
+    requestAnimationFrame(() => input.editor()?.focus())
   }
 
   const restoreCommentItems = (
@@ -607,13 +657,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     // A new conversation is already on the server here; the message waits in the interface.
     if (waits) {
       input.onWait?.(draft)
-      clearContext(submission.target())
-      clearInput()
-      return
-    }
-
-    if (!isNewSession && mode === "normal" && input.shouldQueue?.()) {
-      input.onQueue?.(draft)
       clearContext(submission.target())
       clearInput()
       return

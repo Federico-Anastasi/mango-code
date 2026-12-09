@@ -15,10 +15,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 test("the server lists the local models in the catalog order", async () => {

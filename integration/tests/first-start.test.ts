@@ -4,18 +4,16 @@
 // composer does not send and its line leads to Models; a message written while it downloads waits in the
 // conversation and leaves by itself when the model is ready, with the model the box names, also
 // when the model becomes ready while the message's conversation is being made.
-// The file is a real download from a local server standing in for Hugging Face (`MANGO_HF_URL`), served slowly.
+// The file is a real download from a local server standing in for Hugging Face (`MANGO_HF_URL`), which holds the fake model halfway until the test lets it go.
 // Fake engine, no GPU. `bun test --cwd integration tests/first-start.test.ts`, after `cargo build -p mango-code -p engine`
-// in app/. With `MC_PHOTOS=<folder>` it saves a screenshot per step there.
+// in app/. With `MANGO_TEST_SCREENSHOTS=<folder>` it saves a screenshot per step there.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
-import http from "node:http";
-import net from "node:net";
 import path from "node:path";
-import { page, windowPage, type Page } from "./cdp";
+import { windowPage, type Page } from "./cdp";
 import { answer } from "./dialog";
-import { start, type Environment } from "./environment";
+import { modelServer, mouseClick, photo, start, waitUntil, type Environment } from "./environment";
 import { atSizes } from "./window";
 
 const MIB = 1024 * 1024;
@@ -24,62 +22,19 @@ const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(byte
 const models: Record<string, Uint8Array> = { fake: content(1, 6 * MIB), second: content(2, 2 * MIB) };
 const files = Object.fromEntries(Object.entries(models).map(([id, bytes]) => [id, { size: bytes.length, sha256: sha256(bytes) }]));
 
-// About 0.4 MiB a second: the download lasts about fifteen seconds, enough to write while it runs also on a busy
-// computer, where the window reads the app's state late. The second half of the fake model waits for `released`, one
-// byte a second meanwhile so that the download never stops: the model is still on its way until the test says so.
-let released = false;
-const server = http.createServer((req, res) => {
-  const id = /^\/test\/(\w+)\/resolve\/main\/\1\.gguf$/.exec(req.url ?? "")?.[1];
-  const bytes = id ? models[id] : undefined;
-  if (!bytes) return void res.writeHead(404).end("not there");
-  res.writeHead(200, { "Content-Length": bytes.length });
-  (async () => {
-    for (let i = 0; i < bytes.length && !res.destroyed; ) {
-      const held = id === "fake" && !released && i >= bytes.length / 2;
-      const size = held ? 1 : 64 * 1024;
-      res.write(bytes.subarray(i, i + size));
-      i += size;
-      await Bun.sleep(held ? 1000 : 150);
-    }
-    res.end();
-  })();
-});
-await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-const base = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+// The fake model waits at its first half until the test says it is ready: the model is still on its way until then, however
+// long the test takes, also on a busy computer where the window reads the app's state late. The other one comes at once.
+const site = await modelServer(Object.fromEntries(Object.entries(models).map(([id, bytes]) => [`${id}.gguf`, bytes])), (name) => name === "fake.gguf");
 
 let env: Environment;
 let p: Page;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
 const text = () => p.evaluate("document.body.innerText") as Promise<string>;
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const barText = () => p.evaluate(`(document.querySelector('[data-action="titlebar-model"]')?.innerText ?? "").replace(/\\s+/g, " ").trim()`) as Promise<string>;
 const composerText = () => p.evaluate(`(document.querySelector('[data-action="prompt-model"]')?.innerText ?? "").replace(/\\s+/g, " ").trim()`) as Promise<string>;
 
 /** A click with the mouse, like a person: menus and tabs do not answer the DOM's `click()`. */
-async function mouseClick(selector: string) {
-  const at = await p.evaluate(`(() => {
-    const q = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();
-    return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 };
-  })()`);
-  if (!at) throw new Error(`not on the page: ${selector}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"])
-    await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-}
-
-async function photo(name: string) {
-  if (!process.env.MC_PHOTOS) return;
-  fs.mkdirSync(process.env.MC_PHOTOS, { recursive: true });
-  const shot = await p.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(process.env.MC_PHOTOS, `first-start-${name}.png`), Buffer.from(shot.result.data, "base64"));
-}
-
 async function write(message: string) {
   await p.evaluate(`(() => { const el = document.querySelector('[contenteditable="true"]'); el.focus(); document.execCommand('insertText', false, ${JSON.stringify(message)}); })()`);
   await Bun.sleep(300);
@@ -106,7 +61,7 @@ beforeAll(async () => {
     otherModels: ["second", "huge", "extra1", "extra2", "extra3", "extra4"],
     bytes: { huge: 10 * 2 ** 40 },
     files,
-    env: { MANGO_HF_URL: base, MANGO_DICTATION_FAKE: "50" },
+    env: { MANGO_HF_URL: site.base, MANGO_DICTATION_FAKE: "50" },
   });
   p = await windowPage(env.cdp!, env.agent, 120_000);
   await waitUntil(() => p.evaluate(`location.href === ${JSON.stringify(env.agent + "/")}`), "the window on the Home");
@@ -115,7 +70,7 @@ beforeAll(async () => {
 afterAll(() => {
   p?.close();
   env?.close();
-  server.close();
+  site.close();
 });
 
 test("the Home welcomes with what it found and the model it recommends; nothing is in use", async () => {
@@ -135,13 +90,13 @@ test("the Home welcomes with what it found and the model it recommends; nothing 
   for (const gpu of computer.gpus) expect(found).toContain(gpu.name);
   expect(found).toContain(`${computer.cpu} · ${computer.cores} core`);
   expect(found).toMatch(new RegExp(`Spazio libero\\s+\\S+ \\S+ su ${path.parse(env.modelsDir).root.slice(0, 2)}`));
-  await photo("1-welcome");
+  await photo(p, "first-start-1-welcome");
 }, 60_000);
 
 test("the language at the top right changes the Home and is the app's choice; the other one brings it back", async () => {
   const saved = async () => (await (await fetch(`${env.agent}/mango/language`)).json()).language;
   const pick = async (label: string) => {
-    await mouseClick('[data-action="mango-home-language"]');
+    await mouseClick(p, '[data-action="mango-home-language"]');
     await waitUntil(() => exists('[role="option"]'), "the languages");
     await p.evaluate(`[...document.querySelectorAll('[role="option"]')].find((o) => o.innerText.trim() === ${JSON.stringify(label)}).click()`);
   };
@@ -149,20 +104,20 @@ test("the language at the top right changes the Home and is the app's choice; th
   await waitUntil(async () => (await text()).includes("Welcome to Mango Code"), "the Home in English");
   expect(await text()).toContain("What I found");
   expect(await text()).toMatch(/Download and start · 6 MB/);
-  expect(await saved()).toBe("en");
-  await photo("1b-english");
+  await waitUntil(async () => (await saved()) === "en", "English saved");
+  await photo(p, "first-start-1b-english");
   await pick("Italiano");
   await waitUntil(async () => (await text()).includes("Benvenuto in Mango Code"), "the Home in Italian again");
-  expect(await saved()).toBe("it");
+  await waitUntil(async () => (await saved()) === "it", "Italian saved");
 }, 60_000);
 
 test("the list chooses more than one model, with their weight together", async () => {
-  await mouseClick('[data-action="mango-choose"]');
+  await mouseClick(p, '[data-action="mango-choose"]');
   await waitUntil(() => exists('[data-component="mango-choose-list"]'), "the list");
   expect(await exists('[data-option-key="fake"] input:checked')).toBe(true);
-  await mouseClick('[data-option-key="second"] input');
+  await mouseClick(p, '[data-option-key="second"] input');
   await waitUntil(async () => (await text()).includes("Scarica e comincia · 2 modelli, 8 MB"), "two models chosen");
-  await photo("2-list");
+  await photo(p, "first-start-2-list");
   // a model that does not fit is there to read, not to take: its box is off and the row says why
   expect(await p.evaluate(`document.querySelector('[data-option-key="huge"] input').disabled`)).toBe(true);
   expect(await p.evaluate(`document.querySelector('[data-option-key="huge"]').innerText`)).toContain("non ci sta");
@@ -187,13 +142,13 @@ test("«Indietro» and «Scarica e comincia» stay in view at the bottom of the 
       }
     });
   } finally {
-    await mouseClick('[data-action="mango-choose-back"]');
+    await mouseClick(p, '[data-action="mango-choose-back"]');
     await waitUntil(() => exists('[data-component="mango-recommended"]'), "back to the welcome");
   }
 }, 60_000);
 
 test("with no model on the computer and none coming the composer does not send, and its line leads to Models", async () => {
-  await mouseClick('[aria-label="Nuova conversazione"]');
+  await mouseClick(p, '[aria-label="Nuova conversazione"]');
   await waitUntil(() => exists('[contenteditable="true"]'), "the composer of a new conversation");
   await waitUntil(() => exists('[data-component="mango-status"][data-kind="empty"]'), "the line that says no model is there");
   expect(await text()).toContain("Sul computer non c'è nessun modello: per scrivere ne serve uno.");
@@ -206,20 +161,20 @@ test("with no model on the computer and none coming the composer does not send, 
   expect(await exists('[data-slot="mango-pending-item"]')).toBe(false);
   expect(await p.evaluate("location.pathname")).toMatch(/\/new-session$/);
   expect(chats().length).toBe(before);
-  await photo("2b-no-models");
+  await photo(p, "first-start-2b-no-models");
   await p.evaluate(`(() => { document.querySelector('[contenteditable="true"]').focus(); document.execCommand('selectAll'); document.execCommand('delete'); })()`);
-  await mouseClick('[data-action="mango-choose-model"]');
+  await mouseClick(p, '[data-action="mango-choose-model"]');
   await waitUntil(() => p.evaluate(`location.pathname === "/settings" && !!document.querySelector('[data-component="settings-models"]')`) as Promise<boolean>, "Models in the settings");
   await p.send("Page.navigate", { url: `${env.agent}/` });
   await waitUntil(() => exists('[data-component="mango-recommended"]'), "back to the welcome");
 }, 60_000);
 
 test("one button downloads the model and the app is in use meanwhile", async () => {
-  await mouseClick('[data-action="mango-start"]');
+  await mouseClick(p, '[data-action="mango-start"]');
   await waitUntil(() => exists('[data-component="mango-downloading"]'), "the download on the Home");
   await waitUntil(async () => /Fake model · scarico \d+%/.test(await barText()), "the download in the top bar");
   expect(await text()).toContain("Intanto, il primo progetto");
-  await photo("3-downloading");
+  await photo(p, "first-start-3-downloading");
 }, 60_000);
 
 test("while it downloads the theme, the dictation, the model's settings and the first project are in reach", async () => {
@@ -227,7 +182,7 @@ test("while it downloads the theme, the dictation, the model's settings and the 
   const scheme = () => p.evaluate("document.documentElement.dataset.colorScheme") as Promise<string>;
   const before = await scheme();
   const choose = async (label: string) => {
-    await mouseClick('[data-action="mango-home-theme"]');
+    await mouseClick(p, '[data-action="mango-home-theme"]');
     await waitUntil(() => exists('[role="option"]'), "the themes");
     await p.evaluate(`[...document.querySelectorAll('[role="option"]')].find((o) => o.innerText.trim() === ${JSON.stringify(label)}).click()`);
   };
@@ -249,34 +204,35 @@ test("while it downloads the theme, the dictation, the model's settings and the 
   // the first project: an existing folder, chosen in the Windows dialog, joins the projects
   const folder = path.join(env.root, "my-project");
   fs.mkdirSync(folder);
-  await mouseClick('[data-action="mango-open-folder"]');
+  await mouseClick(p, '[data-action="mango-open-folder"]');
   const picked = await answer(env.app.pid!, "-Path", folder);
   expect(picked.code, picked.output).toBe(0);
   await waitUntil(async () => (await text()).includes("my-project"), "the project in the list");
 
   // «Cambia modello» is Models in the settings, with the download among the models, and the way back is the Home
-  await mouseClick('[data-action="mango-change-model"]');
+  await mouseClick(p, '[data-action="mango-change-model"]');
   await waitUntil(() => p.evaluate(`location.pathname === "/settings" && !!document.querySelector('[data-component="settings-models"] [data-download-row]')`) as Promise<boolean>, "Models with the download");
   await p.send("Page.navigate", { url: `${env.agent}/` });
   await waitUntil(() => exists('[data-component="mango-downloading"]'), "the download on the Home again");
 }, 120_000);
 
 test("a message written while it downloads waits, then leaves by itself when the model is ready", async () => {
-  await mouseClick('[aria-label="Nuova conversazione"]');
+  await mouseClick(p, '[aria-label="Nuova conversazione"]');
   await waitUntil(() => exists('[contenteditable="true"]'), "the composer of a new conversation");
   const before = chats().length;
   // Under the box the model that is coming, as the bar says it. With no model on the computer the agent offers the
   // whole catalog and its own default is «second» (it takes the last name in alphabetical order): the button must not name it.
   // waited for as it reads, not for any words: a download whose size is not known yet leaves «Nessun modello in uso»
   await waitUntil(async () => /^Fake model · (scarico \d+%|carico)$/.test(await composerText()), "the model under the box");
-  expect(await p.evaluate(`document.body.innerHTML.includes("Scrivi pure: il messaggio parte quando il modello è pronto")`)).toBe(true);
+  // the box says it a moment after the bar does: the model it belongs to reaches the page from the agent
+  await waitUntil(() => p.evaluate(`document.body.innerHTML.includes("Scrivi pure: il messaggio parte quando il modello è pronto")`) as Promise<boolean>, "the box says it waits for the model");
   await write("Sort the October invoices");
   await waitUntil(() => exists('[data-slot="mango-pending-item"]'), "the waiting message");
   expect(await text()).toContain("In attesa: parte da sola appena il modello è pronto");
   expect(chats().length).toBe(before);
-  await photo("4-waiting");
+  await photo(p, "first-start-4-waiting");
   // its X puts it back in the box, and nothing waits any more; written again, it waits again
-  await mouseClick('[data-action="mango-pending-restore"]');
+  await mouseClick(p, '[data-action="mango-pending-restore"]');
   await waitUntil(async () => !(await exists('[data-slot="mango-pending-item"]')), "nothing waiting after the X");
   expect(await p.evaluate(`document.querySelector('[contenteditable="true"]').innerText.trim()`)).toBe("Sort the October invoices");
   await p.evaluate(`document.querySelector('[contenteditable="true"]').focus()`);
@@ -297,12 +253,12 @@ test("a message written while it downloads waits, then leaves by itself when the
   const creation = new Promise<string>((ok) =>
     p.on("Fetch.requestPaused", (e) => (e.request.method === "POST" ? ok(e.requestId) : void p.send("Fetch.continueRequest", { requestId: e.requestId }).catch(() => {}))),
   );
-  await mouseClick('[aria-label="Nuova conversazione"]');
+  await mouseClick(p, '[aria-label="Nuova conversazione"]');
   await waitUntil(async () => (await p.evaluate("location.pathname")).endsWith("/new-session") && (await exists('[contenteditable="true"]')), "the composer of a second conversation");
   await waitUntil(async () => /^Fake model · (scarico \d+%|carico)$/.test(await composerText()), "the model under the second box");
   await write(second);
   const held = await creation;
-  released = true;
+  site.release();
   await waitUntil(async () => (await (await fetch(`${env.engine}/control/state`)).json()).model.phase === "ready", "the model ready", 120_000);
   // the window too knows it is ready: the box names it without a state
   await waitUntil(async () => (await composerText()) === "Fake model", "the model ready under the second box");
@@ -315,22 +271,23 @@ test("a message written while it downloads waits, then leaves by itself when the
   await waitUntil(() => chats().some((r: { body: unknown }) => JSON.stringify(r.body).includes("Sort the October invoices")), "the message at the engine");
   await waitUntil(async () => !(await exists('[data-slot="mango-pending-item"]')), "the waiting message gone");
   await waitUntil(async () => (await text()).includes("Here I am."), "the answer");
-  expect(await barText()).toBe("Fake model");
-  await photo("5-ready");
+  // the two messages left together: the engine starts again with room for both, and the bar shows that load until it ends
+  await waitUntil(async () => (await barText()) === "Fake model", "the model ready in the bar");
+  await photo(p, "first-start-5-ready");
 }, 180_000);
 
 test("«è pronto» is the explanation of the first time: after «Ho capito» it does not come back, not after a restart", async () => {
   const ready = '[data-component="mango-status"][data-kind="ready"]';
   await waitUntil(() => exists(ready), "the model ready, said once");
   expect(await text()).toContain("Fake model è pronto");
-  await mouseClick('[data-action="mango-ready-dismiss"]');
+  await mouseClick(p, '[data-action="mango-ready-dismiss"]');
   await waitUntil(async () => !(await exists(ready)), "the line closed");
   const conversation = (await p.evaluate("location.href")) as string;
   // The restart here kills the app: the answer has to be on the disk by then.
   await waitUntil(() => onDisk("mango.readyHint.seen"), "«Ho capito» kept by the app", 10_000);
   p.close();
   await env.restart();
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent), 120_000);
+  p = await windowPage(env.cdp!, env.agent, 120_000);
   await waitUntil(() => p.evaluate(`location.href === ${JSON.stringify(env.agent + "/")}`), "the window on the Home", 60_000);
   await p.send("Page.navigate", { url: conversation });
   await waitUntil(() => exists('[contenteditable="true"]'), "the conversation again");

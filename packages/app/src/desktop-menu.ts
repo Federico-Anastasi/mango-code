@@ -106,11 +106,6 @@ export const DESKTOP_MENU: DesktopMenu[] = [
       },
       {
         type: "item",
-        labelKey: "desktop.menu.openProject",
-        command: "project.open",
-      },
-      {
-        type: "item",
         labelKey: "desktop.menu.settings",
         command: "settings.open",
         platforms: ["windows"],
@@ -172,7 +167,6 @@ export const DESKTOP_MENU: DesktopMenu[] = [
     id: "view",
     labelKey: "desktop.menu.view",
     items: [
-      { type: "item", labelKey: "desktop.menu.toggleSidebar", command: "sidebar.toggle" },
       { type: "item", labelKey: "desktop.menu.toggleFileTree", command: "fileTree.toggle" },
       { type: "separator" },
       { type: "item", labelKey: "desktop.menu.reload", action: "view.reload", role: "reload" },
@@ -216,28 +210,6 @@ export const DESKTOP_MENU: DesktopMenu[] = [
     items: [
       { type: "item", labelKey: "desktop.menu.back", command: "common.goBack" },
       { type: "item", labelKey: "desktop.menu.forward", command: "common.goForward" },
-      { type: "separator" },
-      {
-        type: "item",
-        labelKey: "desktop.menu.previousSession",
-        command: "session.previous",
-      },
-      {
-        type: "item",
-        labelKey: "desktop.menu.nextSession",
-        command: "session.next",
-      },
-      { type: "separator" },
-      {
-        type: "item",
-        labelKey: "desktop.menu.previousProject",
-        command: "project.previous",
-      },
-      {
-        type: "item",
-        labelKey: "desktop.menu.nextProject",
-        command: "project.next",
-      },
     ],
   },
   {

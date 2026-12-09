@@ -15,6 +15,7 @@ import type { PromptInputProps } from "@/components/prompt-input/contracts"
 import { normalizePromptHistoryEntry, promptLength, type PromptHistoryComment } from "@/components/prompt-input/history"
 import { createPersistedPromptInputHistory } from "@/components/prompt-input/history-store"
 import { promptDesignPlaceholder, promptPlaceholder } from "@/components/prompt-input/placeholder"
+import { dropImagesForBlindModel, modelSeesImages } from "@/components/prompt-input/images"
 import { createPromptSubmit } from "@/components/prompt-input/submit"
 import { selectionFromLines, type SelectedLineRange, useFile } from "@/context/file"
 import { useComments } from "@/context/comments"
@@ -23,7 +24,6 @@ import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
 import { type ImageAttachmentPart, usePrompt } from "@/context/prompt"
 import { usePlatform } from "@/context/platform"
-import { useSDK } from "@/context/sdk"
 import { useSync } from "@/context/sync"
 import { createSessionTabs } from "@/pages/session/helpers"
 import { liveDictation } from "@/components/prompt-input/dictation"
@@ -34,8 +34,8 @@ import { bringBackPending, failureText, useMango } from "@/context/mango"
 import { dismissReady, MangoNoticeLine, MangoStatusLine } from "@/components/mango-composer"
 import { MangoNotice } from "@/components/mango-notice"
 import { ProjectServersLine } from "@/components/mango-project-servers"
-import { composerParts, ModelLabel, modelTag } from "@/components/mango-model-bar"
-import { conversationModel, messageWaits, noModel, replacementModel } from "@/utils/mango-state"
+import { ArrivingItems, composerParts, menuTag, ModelLabel } from "@/components/mango-model-bar"
+import { conversationModel, messageWaits, noModel, replacedLine, replacementModel } from "@/utils/mango-state"
 import { reasoningControl, withReasoning, type ReasoningLevel } from "@/utils/mango-reasoning"
 import { mangoDesktopError } from "@/utils/mango-desktop"
 import { PromptReasoning } from "@/components/prompt-reasoning"
@@ -51,8 +51,10 @@ import { PromptInputV2, type PromptInputV2Suggestion } from "@opencode-ai/sessio
 import {
   createPromptInputV2Controller,
   createPromptInputV2State,
+  PASTE_LIMIT,
   type PromptInputV2Interaction,
 } from "@opencode-ai/session-ui/v2/prompt-input/interaction"
+import { acceptedExtensions } from "@opencode-ai/session-ui/v2/prompt-input/attachments"
 
 export type PromptInputV2ComposerProps = {
   class?: string
@@ -76,6 +78,8 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
   const stopTeam = () =>
     params.id ? agentCall("/mango/team/stop", {}, { method: "POST", body: JSON.stringify({ sessionID: params.id }) }) : Promise.resolve()
   const mango = useMango()
+  const sync = useSync()
+  const answering = () => sync().data.session_working(params.id ?? "")
   // mango-code: a model of this PC is named from the app's state, as in the top bar (the engine's model, its load, the
   // first model's download); a model of another provider, the other PC's engine, or the engine on another model for a side
   // request (a picture's description being written), by the conversation's choice.
@@ -84,7 +88,7 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
     const state = mango.state()
     const fromEngine = !state?.conversation_model && (!current || current.provider?.id === MANGO_PROVIDER)
     if (state && state.model.phase !== "remote" && fromEngine)
-      return composerParts(state, language.t)
+      return composerParts(state, language.t, answering())
     return { name: current?.name ?? language.t("dialog.model.select.title") }
   }
   const dictation = liveDictation(props.controller.parts, (next) => {
@@ -105,7 +109,7 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
     if (!key) return
     selection().set({ modelID: key, providerID: MANGO_PROVIDER })
     const label = (id: string) => catalog?.find((m) => m.key === id)?.label ?? id
-    setGone(language.t("mango.gone", { from: label(current.id), to: label(key) }))
+    setGone(language.t(replacedLine(catalog, current.id), { from: label(current.id), to: label(key) }))
   })
   createEffect(() => {
     const named = selection().missing()
@@ -219,7 +223,6 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
 }
 
 export function usePromptInputV2Controller(props: PromptInputV2ControllerProps): PromptInputV2ComposerController {
-  const sdk = useSDK()
   const sync = useSync()
   const files = useFile()
   const layout = useLayout()
@@ -268,6 +271,17 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
     return text.trim().length === 0 && attachments().length === 0 && commentCount() === 0
   })
   const picture = createPromptPicture({ prompt, sessionID: () => props.controls.session.id })
+  // The model decides what the box offers: one that reads no images is not given any.
+  const images = createMemo(() => modelSeesImages(props.controls.model.selection.current()))
+  const noImages = (key: "prompt.toast.imagesRefused" | "prompt.toast.imagesRemoved") =>
+    showToast({ title: language.t(key, { model: props.controls.model.selection.current()?.name ?? "" }) })
+  dropImagesForBlindModel({
+    sees: images,
+    prompt: prompt.current,
+    cursor: prompt.cursor,
+    set: prompt.set,
+    say: () => noImages("prompt.toast.imagesRemoved"),
+  })
   // a picture being drawn is stopped from the send button, whatever is written for the next one
   const stopping = createMemo(() => working() && (blank() || picture.on()))
   const placeholder = createMemo(() =>
@@ -369,12 +383,10 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
     },
     newSessionWorktree: () => props.newSessionWorktree,
     onNewSessionWorktreeReset: props.onNewSessionWorktreeReset,
-    shouldQueue: props.shouldQueue,
-    onQueue: props.onQueue,
     picture: { on: picture.on, request: picture.request, pick: picture.pick, hold: () => mango.pictures.enter() },
     shouldWait: waits,
     onWait: (draft) => mango.pending.add(draft),
-    onAbort: props.onAbort,
+    takeWaiting: (id) => mango.pending.stop(id),
     onSubmit: () => {
       dismissReady(mango)
       props.onSubmit?.()
@@ -523,34 +535,45 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
       return () => command.trigger(selected.id, "slash")
     },
     attachments: {
-      picker: platform.openAttachmentPickerDialog,
-      directory: () => sdk().directory,
       isDialogActive: () => !!dialog.active,
       warn: () =>
         showToast({
           title: language.t("prompt.toast.pasteUnsupported.title"),
-          description: language.t("prompt.toast.pasteUnsupported.description"),
+          description: language.t(
+            images() ? "prompt.toast.pasteUnsupported.description" : "prompt.toast.pasteUnsupported.descriptionNoImages",
+          ),
         }),
+      refuseImages: () => noImages("prompt.toast.imagesRefused"),
       duplicate: () => showToast({ title: language.t("prompt.toast.attachmentDuplicate.title") }),
-      onError: (error) =>
-        showToast({
-          variant: "error",
-          title: language.t("common.requestFailed"),
-          description: error instanceof Error ? error.message : String(error),
-        }),
+      // inside the desktop app the picker is the app's own, centred over the window; elsewhere the page's file input opens
+      pick: platform.pickNativeFiles
+        ? (withImages) =>
+            platform
+              .pickNativeFiles!({
+                title: language.t(withImages ? "prompt.attach.pick" : "prompt.attach.pickNoImages"),
+                extensions: acceptedExtensions(withImages),
+              })
+              .catch((error: unknown) => {
+                showToast({ title: language.t("common.requestFailed"), description: mangoDesktopError(error).message })
+                return null
+              })
+        : undefined,
       readClipboardImage: platform.readClipboardImage,
       getPathForFile: platform.getPathForFile,
       store: platform.draftStore?.putBlob,
     },
     view: {
+      pasteTooLong: (length) =>
+        showToast({
+          title: language.t("prompt.toast.pasteTooLong.title"),
+          description: language.t("prompt.toast.pasteTooLong.description", {
+            limit: PASTE_LIMIT.toLocaleString(language.intl()),
+            length: length.toLocaleString(language.intl()),
+          }),
+        }),
       placeholder: designPlaceholder,
       picture: picture.on,
-      // Mango Code's local model reads only text: the user is told as soon as they attach an image.
-      attachmentNote: () => {
-        const model = props.controls.model.selection.current()
-        if (!model || model.capabilities?.input.image !== false) return undefined
-        return language.t("prompt.attachment.noImages")
-      },
+      images,
       get agent() {
         // In the app the only extra agent is the Team manager, which has its own switch (TeamSwitch).
         if (inMangoDesktop()) return undefined
@@ -588,7 +611,7 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
   // the engine's model.
   createEffect(
     on(
-      () => [conversationModel(mango.state()), props.controls.model.selection.current()?.id, mango.asked()] as const,
+      () => [conversationModel(mango.state(), working()), props.controls.model.selection.current()?.id, mango.asked()] as const,
       ([key, , asked]) => {
         const selection = props.controls.model.selection
         const current = selection.current()
@@ -610,34 +633,6 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
         if (!chosen || !id || !current?.provider || mango.pending.waiting(id).length === 0) return
         mango.pending.retarget(id, { providerID: current.provider.id, modelID: current.id })
       },
-    ),
-  )
-
-  createEffect(
-    on(
-      () => props.edit?.id,
-      (id) => {
-        const edit = props.edit
-        if (!id || !edit) return
-        prompt.context.items().forEach((item) => prompt.context.remove(item.key))
-        edit.context.forEach((item) =>
-          prompt.context.add({
-            type: item.type,
-            path: item.path,
-            selection: item.selection,
-            comment: item.comment,
-            commentID: item.commentID,
-            commentOrigin: item.commentOrigin,
-            preview: item.preview,
-          }),
-        )
-        controller.dispatch({ type: "mode.normal" })
-        controller.resetHistory()
-        prompt.set(edit.prompt, promptLength(edit.prompt))
-        controller.restoreFocus()
-        props.onEditLoaded?.()
-      },
-      { defer: true },
     ),
   )
 
@@ -696,8 +691,9 @@ function PromptInputV2ModelControl(props: {
           onPick={pick}
           tag={(item) => {
             const state = mango.state()
-            return state && item.provider.id === MANGO_PROVIDER ? modelTag(item.id, state, language.t) : undefined
+            return state ? menuTag(item, state, language.t) : undefined
           }}
+          after={<ArrivingItems />}
           trigger={(triggerProps) => (
             <ButtonV2
               {...triggerProps}

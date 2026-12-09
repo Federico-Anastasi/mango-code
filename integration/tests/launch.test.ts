@@ -16,14 +16,14 @@ const started: number[] = [];
 afterAll(() => {
   // An app started by mango-launch is not the environment's own process: it is stopped here by its pid.
   for (const pid of started) spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"]);
-  Bun.sleepSync(1500);
   requests?.close();
 });
 
 /** Runs `mango-launch.exe` against the environment's app and data. */
 function launch(e: Environment, args: string[]) {
   const r = spawnSync(LAUNCH_EXE, args, { cwd: e.project, env: e.appEnv, encoding: "utf8", timeout: 240_000 });
-  return { code: r.status, out: r.stdout, error: r.stderr };
+  // Bun gives status 0 to a program it killed at the timeout: `ended` tells the two apart.
+  return { code: r.status, out: r.stdout, error: r.stderr, ended: r.error === undefined };
 }
 
 let requests: Environment;
@@ -69,5 +69,7 @@ test("with the app closed, it is started without a window and the request is ans
   const r = launch(requests, ["-p", "Say something again"]);
   started.push(JSON.parse(fs.readFileSync(service, "utf8")).pid);
   expect(r.out).toContain(answer);
+  // The app it started stays open: the program ends anyway, so a script that reads its output is not left waiting.
+  expect(r.ended).toBe(true);
   expect(r.code).toBe(0);
 }, 400_000);

@@ -19,9 +19,6 @@ Use one trigger per item; keep content concise.
 ### Behavior
 - Controlled via \`value\`/\`onChange\` when provided.
 
-### Accessibility
-- TODO: confirm keyboard navigation from Kobalte Accordion.
-
 ### Theming/tokens
 - Uses \`data-component="accordion"\` and slot data attributes.
 

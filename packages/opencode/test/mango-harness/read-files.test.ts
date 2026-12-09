@@ -55,6 +55,7 @@ const open = (vision: boolean) => {
     web: { search: async () => new Error("no network"), open: async () => new Error("no network") },
     browser,
     user: async () => "yes",
+    backup: (_, write) => write(),
   })
   return async (command: string, args: Record<string, unknown>) => harness.call(command, args)
 }

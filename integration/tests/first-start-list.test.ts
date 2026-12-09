@@ -2,17 +2,15 @@
 // window (WebView2 CDP), on a computer with no model: «Scarica e comincia» with two models downloads both, one after the
 // other, and says which comes next; with both paused the Home stands still with «Riprendi», which goes on with the first; the first
 // model to arrive loads by itself and becomes the default, and the second one that arrives afterwards does not take its
-// place. The files are real downloads from a local server standing in for Hugging Face (`MANGO_HF_URL`), served slowly.
+// place. The files are real downloads from a local server standing in for Hugging Face (`MANGO_HF_URL`), which holds the files halfway until the test lets them go.
 // Fake engine, no GPU. `bun test --cwd integration tests/first-start-list.test.ts`, after `cargo build -p mango-code -p engine`
 // in app/. The recommended button and what happens while the model downloads are in first-start.test.ts.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
-import http from "node:http";
-import net from "node:net";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { modelServer, mouseClick, start, waitUntil, type Environment } from "./environment";
 
 const MIB = 1024 * 1024;
 const content = (seed: number, size: number) => Uint8Array.from({ length: size }, (_, i) => (i * 31 + seed) % 251);
@@ -20,52 +18,20 @@ const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(byte
 const models: Record<string, Uint8Array> = { fake: content(1, 6 * MIB), second: content(2, 2 * MIB) };
 const files = Object.fromEntries(Object.entries(models).map(([id, bytes]) => [id, { size: bytes.length, sha256: sha256(bytes) }]));
 
-// About 0.4 MiB a second: the first file lasts about fifteen seconds, time to pause it and to go on.
-const server = http.createServer((req, res) => {
-  const id = /^\/test\/(\w+)\/resolve\/main\/\1\.gguf$/.exec(req.url ?? "")?.[1];
-  const bytes = id ? models[id] : undefined;
-  if (!bytes) return void res.writeHead(404).end("not there");
-  const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? "")?.[1] ?? 0);
-  res.writeHead(from ? 206 : 200, { "Content-Length": bytes.length - from, ...(from ? { "Content-Range": `bytes ${from}-${bytes.length - 1}/${bytes.length}` } : {}) });
-  (async () => {
-    for (let i = from; i < bytes.length && !res.destroyed; i += 64 * 1024) {
-      res.write(bytes.subarray(i, i + 64 * 1024));
-      await Bun.sleep(150);
-    }
-    res.end();
-  })();
-});
-await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-const base = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+// Each file waits at its first half until the test lets it go: time to pause the first and to go on.
+const site = await modelServer(Object.fromEntries(Object.entries(models).map(([id, bytes]) => [`${id}.gguf`, bytes])));
 
 let env: Environment;
 let p: Page;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
 const text = () => p.evaluate("document.body.innerText") as Promise<string>;
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const barText = () => p.evaluate(`(document.querySelector('[data-action="titlebar-model"]')?.innerText ?? "").replace(/\\s+/g, " ").trim()`) as Promise<string>;
 const control = async () => (await fetch(`${env.engine}/control/state`)).json();
 const saved = () => JSON.parse(fs.readFileSync(path.join(env.data, "choices.json"), "utf8"));
 
-async function mouseClick(selector: string) {
-  const at = await p.evaluate(`(() => {
-    const q = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();
-    return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 };
-  })()`);
-  if (!at) throw new Error(`not on the page: ${selector}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"])
-    await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-}
-
 beforeAll(async () => {
-  env = await start([{ text: "Here I am." }], { window: true, noModels: true, otherModels: ["second"], files, env: { MANGO_HF_URL: base } });
+  env = await start([{ text: "Here I am." }], { window: true, noModels: true, otherModels: ["second"], files, env: { MANGO_HF_URL: site.base } });
   p = await windowPage(env.cdp!, env.agent, 120_000);
   await waitUntil(() => p.evaluate(`location.href === ${JSON.stringify(env.agent + "/")} && !!document.querySelector('[data-component="mango-welcome"]')`), "the welcome on the Home", 120_000);
 }, 240_000);
@@ -73,15 +39,15 @@ beforeAll(async () => {
 afterAll(() => {
   p?.close();
   env?.close();
-  server.close();
+  site.close();
 });
 
 test("«Scarica e comincia» of the list downloads the two models in order and says which comes next", async () => {
-  await mouseClick('[data-action="mango-choose"]');
+  await mouseClick(p, '[data-action="mango-choose"]');
   await waitUntil(() => exists('[data-component="mango-choose-list"]'), "the list");
-  await mouseClick('[data-option-key="second"] input');
+  await mouseClick(p, '[data-option-key="second"] input');
   await waitUntil(async () => (await text()).includes("Scarica e comincia · 2 modelli, 8 MB"), "two models chosen");
-  await mouseClick('[data-action="mango-start-chosen"]');
+  await mouseClick(p, '[data-action="mango-start-chosen"]');
   await waitUntil(() => exists('[data-component="mango-downloading"]'), "the download on the Home");
   await waitUntil(async () => (await control()).downloads.length === 2, "both models in the queue");
   const downloads = (await control()).downloads as { model: string; state: string }[];
@@ -104,7 +70,7 @@ test("both paused, the Home stands still with «Riprendi», which goes on with t
   const stopped = (await entry("fake")).done;
   await Bun.sleep(1500);
   expect((await entry("fake")).done).toBe(stopped);
-  await mouseClick('[data-action="mango-download-resume"]');
+  await mouseClick(p, '[data-action="mango-download-resume"]');
   await waitUntil(async () => (await entry("fake")).state === "active", "the first download going on");
   await waitUntil(() => exists('[data-component="mango-download"]:not([data-state="paused"])'), "the Home saying so");
   await waitUntil(async () => (await entry("fake")).done > stopped, "more bytes than before");
@@ -113,6 +79,7 @@ test("both paused, the Home stands still with «Riprendi», which goes on with t
 }, 90_000);
 
 test("the first model to arrive loads by itself and is the default; the second one does not take its place", async () => {
+  site.release();
   await waitUntil(async () => (await control()).model.phase === "ready", "the first model ready", 120_000);
   expect((await control()).model.model).toBe("fake");
   await waitUntil(async () => (await barText()) === "Fake model", "the model in the bar");

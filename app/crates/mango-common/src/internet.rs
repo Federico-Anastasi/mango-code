@@ -21,15 +21,15 @@ fn real_var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-proxy"))]
 thread_local! {
     /// The tests that go through functions that take no `Sources` (a download, a report) name here this thread's fake Windows proxy; the environment variables don't count.
     static FAKE_SYSTEM_PROXY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `f` with this as the Windows proxy (and no proxy variable), in this thread only.
-#[cfg(test)]
-pub(crate) fn with_system_proxy<R>(proxy: &str, f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-proxy"))]
+pub fn with_system_proxy<R>(proxy: &str, f: impl FnOnce() -> R) -> R {
     FAKE_SYSTEM_PROXY.with(|p| *p.borrow_mut() = Some(proxy.to_owned()));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     FAKE_SYSTEM_PROXY.with(|p| *p.borrow_mut() = None);
@@ -37,7 +37,7 @@ pub(crate) fn with_system_proxy<R>(proxy: &str, f: impl FnOnce() -> R) -> R {
 }
 
 fn with_real_sources<R>(f: impl FnOnce(&Sources) -> R) -> R {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-proxy"))]
     if let Some(proxy) = FAKE_SYSTEM_PROXY.with(|p| p.borrow().clone()) {
         return f(&Sources { var: &|_| None, system: &|_| Some(proxy.clone()) });
     }

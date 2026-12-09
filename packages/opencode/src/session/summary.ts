@@ -2,72 +2,18 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer, Context, Schema } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { Snapshot } from "@/snapshot"
+import { FileBackup } from "@/file-backup"
+import { FileDiff } from "@opencode-ai/schema/file-diff"
+import { InstanceState } from "@/effect/instance-state"
+import { formatPatch, structuredPatch } from "diff"
 import { Session } from "./session"
 import { SessionID, MessageID } from "./schema"
-import { Config } from "@/config/config"
 import { isResume } from "./compacted"
-
-function unquoteGitPath(input: string) {
-  if (!input.startsWith('"')) return input
-  if (!input.endsWith('"')) return input
-  const body = input.slice(1, -1)
-  const bytes: number[] = []
-
-  for (let i = 0; i < body.length; i++) {
-    const char = body[i]!
-    if (char !== "\\") {
-      bytes.push(char.charCodeAt(0))
-      continue
-    }
-
-    const next = body[i + 1]
-    if (!next) {
-      bytes.push("\\".charCodeAt(0))
-      continue
-    }
-
-    if (next >= "0" && next <= "7") {
-      const chunk = body.slice(i + 1, i + 4)
-      const match = chunk.match(/^[0-7]{1,3}/)
-      if (!match) {
-        bytes.push(next.charCodeAt(0))
-        i++
-        continue
-      }
-      bytes.push(parseInt(match[0], 8))
-      i += match[0].length
-      continue
-    }
-
-    const escaped =
-      next === "n"
-        ? "\n"
-        : next === "r"
-          ? "\r"
-          : next === "t"
-            ? "\t"
-            : next === "b"
-              ? "\b"
-              : next === "f"
-                ? "\f"
-                : next === "v"
-                  ? "\v"
-                  : next === "\\" || next === '"'
-                    ? next
-                    : undefined
-
-    bytes.push((escaped ?? next).charCodeAt(0))
-    i++
-  }
-
-  return Buffer.from(bytes).toString()
-}
 
 export interface Interface {
   readonly summarize: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<void>
-  readonly diff: (input: { sessionID: SessionID; messageID?: MessageID }) => Effect.Effect<Snapshot.FileDiff[]>
-  readonly computeDiff: (input: { messages: SessionV1.WithParts[] }) => Effect.Effect<Snapshot.FileDiff[]>
+  readonly diff: (input: { sessionID: SessionID; messageID?: MessageID }) => Effect.Effect<FileDiff.Info[]>
+  readonly computeDiff: (input: { messages: SessionV1.WithParts[] }) => Effect.Effect<FileDiff.Info[]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionSummary") {}
@@ -76,28 +22,45 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const sessions = yield* Session.Service
-    const snapshot = yield* Snapshot.Service
+    const backups = yield* FileBackup.Service
     const events = yield* EventV2Bridge.Service
-    const config = yield* Config.Service
 
     const computeDiff = Effect.fn("SessionSummary.computeDiff")(function* (input: { messages: SessionV1.WithParts[] }) {
-      let from: string | undefined
-      let to: string | undefined
-      for (const item of input.messages) {
-        if (!from) {
-          for (const part of item.parts) {
-            if (part.type === "step-start" && part.snapshot) {
-              from = part.snapshot
-              break
-            }
+      const directory = yield* InstanceState.directory
+      const changed = FileBackup.changes(FileBackup.entries(input.messages.flatMap((message) => message.parts)))
+      const text = new TextDecoder()
+      const diffs = yield* Effect.forEach(changed, (change) =>
+        Effect.gen(function* () {
+          const [before, after] = yield* Effect.all([
+            change.before === null ? Effect.succeed(new Uint8Array()) : backups.read(change.before),
+            backups.read(change.after),
+          ])
+          if (!before || !after) {
+            yield* Effect.logWarning("a copy of a changed file is gone: it is left out of the turn's diff", {
+              file: change.file,
+            })
+            return []
           }
-        }
-        for (const part of item.parts) {
-          if (part.type === "step-finish" && part.snapshot) to = part.snapshot
-        }
-      }
-      if (from && to) return yield* snapshot.diffFull(from, to)
-      return []
+          const shown = FileBackup.shown(directory, change.file)
+          const status = change.before === null ? ("added" as const) : ("modified" as const)
+          if (before.subarray(0, 8000).includes(0) || after.subarray(0, 8000).includes(0))
+            return [{ file: shown, patch: "", additions: 0, deletions: 0, status }]
+          const lines = structuredPatch(shown, shown, text.decode(before), text.decode(after), "", "", {
+            context: Number.MAX_SAFE_INTEGER,
+          })
+          const body = lines.hunks.flatMap((hunk) => hunk.lines)
+          return [
+            {
+              file: shown,
+              patch: formatPatch(lines),
+              additions: body.filter((line) => line.startsWith("+")).length,
+              deletions: body.filter((line) => line.startsWith("-")).length,
+              status,
+            },
+          ]
+        }),
+      )
+      return diffs.flat()
     })
 
     const summarize = Effect.fn("SessionSummary.summarize")(function* (input: {
@@ -113,7 +76,6 @@ const layer = Layer.effect(
         },
       })
       yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: [] })
-      if ((yield* config.get()).snapshot === false) return
       const all = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
       if (!all.length) return
 
@@ -131,13 +93,7 @@ const layer = Layer.effect(
         (item) => item.info.id === input.messageID,
       )
       if (!message || message.info.role !== "user") return []
-      const diffs = message.info.summary?.diffs ?? []
-      return diffs.map((item) => {
-        if (item.file === undefined) return item
-        const file = unquoteGitPath(item.file)
-        if (file === item.file) return item
-        return { ...item, file }
-      })
+      return message.info.summary?.diffs ?? []
     })
 
     return Service.of({ summarize, diff, computeDiff })
@@ -156,7 +112,9 @@ export function turnOf(all: SessionV1.WithParts[], messageID: string) {
   if (target?.role !== "user") return
   const next = all.findIndex((message, at) => at > start && message.info.role === "user" && !isResume(message))
   const ids = new Set(
-    all.slice(start, next < 0 ? undefined : next).flatMap((message) => (message.info.role === "user" ? [message.info.id] : [])),
+    all
+      .slice(start, next < 0 ? undefined : next)
+      .flatMap((message) => (message.info.role === "user" ? [message.info.id] : [])),
   )
   const messages = all.filter(
     (message) => ids.has(message.info.id) || (message.info.role === "assistant" && ids.has(message.info.parentID)),
@@ -173,7 +131,7 @@ export type DiffInput = Schema.Schema.Type<typeof DiffInput>
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [Session.node, Snapshot.node, EventV2Bridge.node, Config.node],
+  deps: [Session.node, FileBackup.node, EventV2Bridge.node],
 })
 
 export * as SessionSummary from "./summary"

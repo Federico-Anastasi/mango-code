@@ -247,7 +247,7 @@ export type Info = Schema.Schema.Type<typeof Info>
 
 export const FileDiff = Schema.Struct({
   file: Schema.String,
-  // Mirrors Snapshot.FileDiff (see #26574). The current producer always
+  // Mirrors the turn's FileDiff (see #26574). The current producer always
   // populates patch, but loosening matches the sibling schema so a
   // future code path that omits it can't crash /instance/vcs/diff.
   patch: Schema.optional(Schema.String),
@@ -396,7 +396,7 @@ const layer: Layer.Layer<Service, never, Git.Service | EventV2Bridge.Service> = 
         // `git apply` reads the names of a git patch from the repository root, for new files too. A new file's patch
         // (`--no-index`, which takes no pathspec magic) names it as written, so it is asked from the root: `ctx.worktree`
         // is the top folder of the checkout (Project.fromDirectory's sandbox: `git rev-parse --show-toplevel` in
-        // ProjectV2.resolve), the same root the snapshots use as their work tree.
+        // ProjectV2.resolve).
         const tracked = hasHead ? (yield* git.patchAll(ctx.directory, "HEAD", { fromRoot: true })).text : ""
         const untracked = yield* Effect.forEach(
           status.filter((item) => item.code === "??"),

@@ -64,7 +64,7 @@ fn the_cpu_and_vulkan_builds_install_and_start() {
 }
 
 #[test]
-#[ignore = "downloads ~1.3 GB from GitHub"]
+#[ignore = "downloads ~1.4 GB from GitHub"]
 fn the_cuda_12_and_13_files_have_the_catalog_size_and_hash() {
     let base = folder("cuda");
     let cat = engine_catalog();
@@ -90,7 +90,7 @@ fn the_cuda_12_and_13_files_have_the_catalog_size_and_hash() {
 fn the_forked_engines_install_and_start() {
     let base = folder("forks");
     let p = paths(&launcher(), &base);
-    for (engine, builds) in [("prism", &[Build::Cpu, Build::Vulkan, Build::Cuda12, Build::Cuda12Gtx16][..]), ("toq", &[Build::Cpu, Build::Vulkan, Build::Cuda12])] {
+    for (engine, builds) in [("prism", &[Build::Cpu, Build::Vulkan, Build::Cuda12, Build::Cuda12Gtx16][..]), ("prism2", &[Build::Cpu, Build::Vulkan, Build::Cuda12, Build::Cuda12Gtx16]), ("toq", &[Build::Cpu, Build::Vulkan, Build::Cuda12])] {
         for &build in builds {
             let dir = install_engine(&p, engine, build, &AtomicBool::new(false), &mut |_, _| {}).unwrap_or_else(|e| panic!("{engine} {build}: {e:#}"));
             let out = Command::new(dir.join("llama-server.exe")).arg("--version").current_dir(&dir).output().unwrap();

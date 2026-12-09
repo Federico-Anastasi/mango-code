@@ -14,7 +14,6 @@
     ],
     "batch_tool": true
   },
-  "snapshot": false,
   "attachment": {
     "image": {
       "auto_resize": false,

@@ -5,6 +5,7 @@ import { SegmentedControlItemV2, SegmentedControlV2 } from "@opencode-ai/ui/v2/s
 import { Switch } from "@opencode-ai/ui/v2/switch-v2"
 import { formatFileSize } from "@opencode-ai/session-ui/project-file"
 import { type Component, createSignal, For, Show } from "solid-js"
+import { createStore } from "solid-js/store"
 import { useLanguage } from "@/context/language"
 import { downloadFailedText } from "@/components/mango-text"
 import { engineUpdate, type Computer } from "@/utils/mango-state"
@@ -12,6 +13,7 @@ import { SettingsListV2 } from "../settings-v2/parts/list"
 import { SettingsRowV2 } from "../settings-v2/parts/row"
 import { createCommands, useControl } from "./control"
 import { PaneHeader } from "./header"
+import { SettingsMeasure } from "./measure"
 import { ModelsFolder } from "./models-folder"
 
 const MIB = 1024 * 1024
@@ -28,6 +30,8 @@ export const SettingsComputer: Component = () => {
   const commands = createCommands(control.now)
   const run = commands.run
   const busy = commands.anyBusy
+  // what the user asked of a card shows at once, while it is being saved
+  const [wanted, setWanted] = createStore<Record<string, boolean | undefined>>({})
   const size = (mib: number) => formatFileSize(mib * MIB, language.locale())
   // What «Update the engine» answered: the new version is being downloaded. Shown while there is an update: once the
   // engine has arrived the line says it is this version's. A download of the engine that failed says why instead, with
@@ -71,6 +75,11 @@ export const SettingsComputer: Component = () => {
       <Show when={control.view.computer}>
         {(found) => (
           <>
+            <SettingsMeasure
+              computer={found()}
+              present={(control.view.catalog ?? []).flatMap((model) => (model.present ? [model.key] : [])).join(",")}
+              refresh={control.now}
+            />
             <div class="settings-v2-section">
               <h3 class="settings-v2-section-title">{language.t("settings.computer.gpus")}</h3>
               <SettingsListV2>
@@ -110,11 +119,18 @@ export const SettingsComputer: Component = () => {
                         <label class="settings-page-inline" data-action="settings-gpu-used" data-gpu={gpu.name}>
                           <span>{language.t("settings.computer.useForModels")}</span>
                           <Switch
-                            checked={gpu.used}
+                            checked={wanted[gpu.name] ?? gpu.used}
                             // a card with a sentence cannot be changed: too little memory, not for this engine, or not
                             // one alone with this engine
-                            disabled={!computer() || busy() || !!gpu.note}
-                            onChange={(checked) => void run(gpu.name, () => computer()?.setGpuUsed(gpu.name, checked))}
+                            disabled={!computer() || !!gpu.note}
+                            onChange={(checked) => {
+                              setWanted(gpu.name, checked)
+                              // one lane for all the cards: each answer is read against what the one before left
+                              const settled = () => {
+                                if (wanted[gpu.name] === checked) setWanted(gpu.name, undefined)
+                              }
+                              void run(gpu.name, () => computer()?.setGpuUsed(gpu.name, checked), "cards").then(settled, settled)
+                            }}
                             aria-label={language.t("settings.computer.useCard", { name: gpu.name })}
                           />
                         </label>

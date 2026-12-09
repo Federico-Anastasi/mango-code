@@ -6,54 +6,41 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import { MangoCode, find } from "../client/mango-code";
-import { saveScreenshot, start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { openConversation } from "./conversation";
+import { type Environment, photo, start, waitUntil } from "./environment";
+import { windowPage, type Page } from "./cdp";
 
 let env: Environment;
 let mc: MangoCode;
 let p: Page;
 
-const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 const text = () => p.evaluate("document.body.innerText") as Promise<string>;
 const LINE = "I will open the page and check the title again. ";
 
-async function waitFor(what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await text()).includes(what)) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for «${what}»; the page: ${(await text()).slice(-800)}`);
-    await Bun.sleep(250);
-  }
-}
+const waitFor = (what: string, ms = 60_000) => waitUntil(async () => (await text()).includes(what), `«${what}» on the page`, ms);
 
 beforeAll(async () => {
   // the fake engine says a word every few milliseconds: the loop is long
-  process.env.FAKE_ENGINE_CHUNK_MS = "1";
   env = await start(
     [
       { if: "What comes next?", text: "Third answer here." },
       { if: "kept repeating", text: "Second answer here." },
       { text: `Start of the answer. ${LINE.repeat(260)}` },
     ],
-    { window: true },
+    { window: true, chunkMs: 1 },
   );
   mc = new MangoCode((await find(env.data))!);
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent));
+  p = await windowPage(env.cdp!, env.agent);
 }, 200_000);
 
 afterAll(() => {
-  delete process.env.FAKE_ENGINE_CHUNK_MS;
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 test("the repeated text is shown once, with the line that says why, and the turn goes on", async () => {
   const id = await mc.createSession(env.project, { title: "loop" });
-  await p.send("Page.navigate", { url: `${env.agent}/${b64(env.project)}/session/${id}` });
-  await Bun.sleep(3000);
+  await openConversation(p, env, id);
   for await (const _ of mc.turn(id, env.project, "Check the page.")) void _;
   await waitFor("Second answer here.");
   const shown = await text();
@@ -62,7 +49,7 @@ test("the repeated text is shown once, with the line that says why, and the turn
   expect(shown).toContain("Risposta fermata: ripeteva lo stesso testo.");
   // the message that asks the model to go on is the agent's, not shown as one of the user's
   expect(shown).not.toContain("Your answer stopped");
-  saveScreenshot(env, "mango-repeat-stop", (await p.send("Page.captureScreenshot", { format: "png" })).result.data);
+  await photo(p, "mango-repeat-stop");
 
   for await (const _ of mc.turn(id, env.project, "What comes next?")) void _;
   await waitFor("Third answer here.");

@@ -15,18 +15,19 @@ import {
 
 type Language = Pick<ReturnType<typeof useLanguage>, "t" | "intl">
 
-/** «2 cards», «1 card», «Processor». */
+/** The cards a model runs on, by name: «RTX 3060 Ti», «2 cards: RTX 3060 Ti + GTX 1080», or «Processor». */
 export function cardsText(where: Pick<Where, "placement" | "gpus"> & { context?: number }, language: Language) {
   if (where.placement === "cpu" || where.gpus.length === 0) return language.t("mango.where.cpu")
   return where.gpus.length === 1
-    ? language.t("mango.where.cards.one")
-    : language.t("mango.where.cards.other", { count: where.gpus.length })
+    ? where.gpus[0]
+    : language.t("mango.where.cards.named", { count: where.gpus.length, cards: where.gpus.join(" + ") })
 }
 
-/** The line under a model in the menus: «2 cards · 128K». */
+/** What the model menu says after a model's name: «128K», or «Processor · 32K» for a model that runs much slower there. */
 export function whereLine(where: Where | null, language: Language) {
   if (!where) return
-  return `${cardsText(where, language)} · ${contextLabel(where.context)}`
+  if (where.placement === "cpu" || where.gpus.length === 0) return `${language.t("mango.where.cpu")} · ${contextLabel(where.context)}`
+  return contextLabel(where.context)
 }
 
 /** Where a model loads, as a sentence goes on: «on the RTX 3060 Ti», «on the cards RTX 3060 Ti + GTX 1080», «on the processor». */
@@ -45,6 +46,13 @@ export function fitsText(where: Where, language: Language) {
   return where.gpus.length === 1
     ? language.t("mango.fits.card", { card: cards })
     : language.t("mango.fits.cards", { cards })
+}
+
+/** «45 s», «5 min 12 s»: a time that may last minutes. */
+export function secondsText(seconds: number, t: Language["t"]) {
+  return seconds < 60
+    ? t("mango.status.seconds", { seconds })
+    : t("mango.status.minutes", { minutes: Math.floor(seconds / 60), seconds: seconds % 60 })
 }
 
 /** «less than a minute», «about 12 minutes», «about 2 h», «about 2 h 5 min». */
@@ -122,16 +130,35 @@ export type StatusLine =
   | { kind: "empty"; text: string }
 
 /**
- * The line above the composer, from the most urgent: a start that failed (with the proposed model), a load with its
+ * The line above the composer, from the most urgent: the download of the processor's engine after «Use the processor»
+ * (`coming`), a start that failed (with the proposed model), a load with its
  * seconds («Downloaded.» if the model has just arrived), the cards lent, the other PC's engine that does not answer, the
  * first model's download or the engine the app came with, no model on the computer (`empty`: with a download that
  * stopped, its sentence), a model just ready. Nothing when all is quiet.
  */
 export function statusLine(
-  input: { state: MangoState; downloaded: ReadonlySet<string>; justReady: boolean; empty?: boolean },
+  input: { state: MangoState; downloaded: ReadonlySet<string>; justReady: boolean; empty?: boolean; coming?: Download },
   language: Language,
 ): StatusLine | undefined {
   const model = input.state.model
+  // After «Use the processor» (`processorEngineComing`): the download of the processor's engine stands where the failure was.
+  const coming = input.coming
+  if (model.phase === "failed" && coming) {
+    if (coming.state === "paused") return { kind: "text", text: language.t("mango.status.processorEngine.paused") }
+    if (coming.state === "failed")
+      return {
+        kind: "text",
+        text: coming.error
+          ? language.t("mango.status.processorEngine.failed", { error: coming.error })
+          : language.t("mango.status.processorEngine.failed.bare"),
+      }
+    const parts = downloadParts(coming, language)
+    return {
+      kind: "text",
+      text: [language.t("mango.status.processorEngine", { model: model.label }), parts.amount, parts.eta].filter(Boolean).join(" · "),
+      progress: downloadPercent(coming),
+    }
+  }
   if (model.phase === "failed") {
     const reason = model.taken ?? model.reason
     return {
@@ -148,11 +175,13 @@ export function statusLine(
       language.t("mango.status.loading", { model: model.label }),
       where && (whereCards(where) ?? language.t("mango.where.cpu")),
       where && contextLabel(where.context),
-      language.t("mango.status.seconds", { seconds: model.seconds }),
+      secondsText(model.seconds, language.t),
     ].filter(Boolean)
     const prefix = input.downloaded.has(model.model) ? `${language.t("mango.status.downloaded")} ` : ""
     return { kind: "text", text: prefix + parts.join(" · ") }
   }
+  if (model.phase === "switching")
+    return { kind: "text", text: language.t("mango.status.switching", { model: model.nextLabel }) }
   if (model.phase === "lent") return { kind: "text", text: language.t("mango.status.lent", { model: model.label }) }
   if (model.phase === "remote" && !model.reachable)
     return { kind: "text", text: language.t("mango.status.remoteDown") }
@@ -179,7 +208,7 @@ export function statusLine(
     kind: "ready",
     text: language.t("mango.status.ready.gpu", {
       model: model.label,
-      cards: cardsText(model.where, language),
+      cards: model.where.gpus.join(" + "),
       context,
     }),
   }

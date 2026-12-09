@@ -13,7 +13,6 @@ export function createTimelineProjection(input: {
   sessionMessages: Accessor<SessionMessageInfo[]>
   parts: (messageID: string) => Part[]
   status: Accessor<SessionStatus>
-  inlineComments: Accessor<boolean>
 }) {
   const folded = createMemo(() => foldResumes(input.messages(), input.parts))
   const messageByID = createMemo(() => new Map(folded().messages.map((message) => [message.id, message] as const)))
@@ -38,7 +37,6 @@ export function createTimelineProjection(input: {
       (messageID) => messageByID().get(messageID) as UserMessage | AssistantMessage | undefined,
       shown,
       input.status().type,
-      input.inlineComments(),
       input.userMessages(),
     ),
   )

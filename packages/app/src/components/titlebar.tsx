@@ -3,20 +3,14 @@ import {
   createMemo,
   createResource,
   createSignal,
-  Match,
   on,
   onCleanup,
   onMount,
   Show,
-  Switch,
   untrack,
 } from "solid-js"
 import { createStore } from "solid-js/store"
-import { useLocation, useNavigate, useParams } from "@solidjs/router"
-import { IconButton } from "@opencode-ai/ui/icon-button"
-import { Icon } from "@opencode-ai/ui/icon"
-import { Button } from "@opencode-ai/ui/button"
-import { Tooltip } from "@opencode-ai/ui/tooltip"
+import { useLocation, useNavigate } from "@solidjs/router"
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { IconButtonV2 } from "@opencode-ai/ui/v2/icon-button-v2"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
@@ -26,6 +20,7 @@ import { LayoutRoute, useLayout } from "@/context/layout"
 import { usePlatform } from "@/context/platform"
 import { useCommand } from "@/context/command"
 import { useLanguage } from "@/context/language"
+import { MangoArrivals } from "@/components/mango-arrivals"
 import { MangoModelBar } from "@/components/mango-model-bar"
 import { useSettings } from "@/context/settings"
 import { WindowsAppMenu } from "./windows-app-menu"
@@ -49,7 +44,6 @@ import { phonePreview, previewFailed } from "@/utils/phone-preview"
 import { folderKey } from "@/utils/path-key"
 import { Logo } from "@opencode-ai/ui/logo"
 
-const legacyTitlebarHeight = 40
 const v2TitlebarHeight = 40
 const minTitlebarZoom = 0.25
 const windowsControlsBaseWidth = 138 // 3 native Windows caption buttons at 46px each.
@@ -85,23 +79,18 @@ export function Titlebar(props: {
   const serverSync = useServerSync()
   const navigate = useNavigate()
   const location = useLocation()
-  const params = useParams()
-  const useV2Titlebar = createMemo(() => settings.general.newLayoutDesigns())
   const mobile = createMediaQuery("(max-width: 767px)")
-  const bottom = createMemo(() => useV2Titlebar() && mobile() && settings.general.mobileTitlebarPosition() === "bottom")
+  const bottom = createMemo(() => mobile() && settings.general.mobileTitlebarPosition() === "bottom")
 
   const mac = createMemo(() => platform.platform === "desktop" && platform.os === "macos")
   const windows = createMemo(() => platform.platform === "desktop" && platform.os === "windows")
   const linux = createMemo(() => platform.platform === "desktop" && platform.os === "linux")
-  const web = createMemo(() => platform.platform === "web")
   const macTrafficLights = createMemo(() => mac() && !platform.windowFullscreen?.())
   const zoom = () => platform.webviewZoom?.() ?? 1
   const titlebarZoom = () => (windows() ? Math.max(zoom(), minTitlebarZoom) : zoom())
-  const counterZoom = () => (windows() && titlebarZoom() < 1 ? 1 / titlebarZoom() : 1)
   const minHeight = () => {
-    const height = useV2Titlebar() ? v2TitlebarHeight : legacyTitlebarHeight
-    if (mac()) return `${height / zoom()}px`
-    if (windows()) return `${height / Math.min(titlebarZoom(), 1)}px`
+    if (mac()) return `${v2TitlebarHeight / zoom()}px`
+    if (windows()) return `${v2TitlebarHeight / Math.min(titlebarZoom(), 1)}px`
     return undefined
   }
   const windowsControlsWidth = () => `${windowsControlsBaseWidth / Math.max(titlebarZoom(), 1)}px`
@@ -113,14 +102,6 @@ export function Titlebar(props: {
   })
 
   const path = () => `${location.pathname}${location.search}${location.hash}`
-  const creating = createMemo(() => {
-    const route = layout.route()
-    if (route.type === "draft" || route.type === "dir-new-sesssion") return true
-    if (!params.dir) return false
-    if (params.id) return false
-    const parts = location.pathname.replace(/\/+$/, "").split("/")
-    return parts.at(-1) === "session"
-  })
 
   createEffect(() => {
     const current = path()
@@ -132,10 +113,6 @@ export function Titlebar(props: {
     })
   })
 
-  const canBack = createMemo(() => history.index > 0)
-  const canForward = createMemo(() => history.index < history.stack.length - 1)
-  const hasProjects = createMemo(() => layout.projects.list().length > 0)
-  const nav = createMemo(() => (useV2Titlebar() ? settings.general.showNavigation() : true))
   const updateState = createMemo<TitlebarUpdatePillState>(() => {
     const installing = props.update?.installing() ?? false
     const version = props.update?.version()
@@ -179,15 +156,182 @@ export function Titlebar(props: {
     },
   ])
 
+  const global = useGlobal()
+
+  const tabs = useTabs()
+  const defaultProject = useDefaultProject()
+  const tabsStore = tabs.store
+  const tabsStoreActions = tabs
+  const [session] = createResource(
+    () => {
+      const route = layout.route()
+      if (route.type !== "session") return undefined
+      const conn = global.servers
+        .list()
+        .find((item) => ServerConnection.key(item) === (route.server ?? server.key))
+      return conn ? { route, sdk: global.ensureServerCtx(conn).sdk } : undefined
+    },
+    ({ route, sdk }) =>
+      sdk.api.session
+        .get({ sessionID: route.sessionId })
+        .then(normalizeSessionInfo)
+        .catch(() => {}),
+  )
+
+  const matchRoute = (route: LayoutRoute) => {
+    if (route.type === "home") return
+    if (route.type === "settings") return tabsStore.find((item) => item.type === "settings")
+    if (route.type === "draft") {
+      return tabsStore.find((item) => item.type === "draft" && item.draftID === route.draftID)
+    }
+    if (route.type === "session") {
+      const main = tabsStore.find(
+        (item) =>
+          item.type === "session" && item.server === route.server && item.sessionId === route.sessionId,
+      )
+      if (main) return main
+      const s = session()
+      if (s?.parentID) {
+        const parentID = s.parentID
+        const parent = tabsStore.find(
+          (item) => item.type === "session" && item.server === route.server && item.sessionId === parentID,
+        )
+        if (parent) return parent
+      }
+    }
+  }
+
+  const currentTab = () => matchRoute(layout.route())
+
+  createEffect(() => {
+    const route = layout.route()
+    if (!tabs.ready()) return
+    const tab = currentTab()
+    if (tab) {
+      tabs.remember(tab)
+      return
+    }
+
+    if (route.type === "session") {
+      const s = session()
+      if (!s) return
+      const sessionId = s.parentID ?? s.id
+      const next = { server: route.server ?? server.key, sessionId }
+      tabsStoreActions.addSessionTab(next)
+    }
+  })
+
+  makeEventListener(window, SESSION_TABS_REMOVED_EVENT, (event) => {
+    const detail = readSessionTabsRemovedDetail(event)
+    if (!detail) return
+    tabsStoreActions.removeSessions(detail)
+  })
+
+  const openNewTab = () => {
+    const route = layout.route()
+    const activeSession = session()
+    if (route.type === "session" && activeSession) {
+      const sessionTab = {
+        type: "session" as const,
+        server: route.server ?? server.key,
+        sessionId: activeSession.id,
+      }
+      const model = tabs.stateValue<PromptSession>(sessionTab, "prompt")?.model.current()
+      tabs.newDraft({ server: sessionTab.server, directory: activeSession.directory }, "", model)
+      return
+    }
+
+    const activeTab = currentTab()
+    if (activeTab?.type === "draft") {
+      const model = tabs.stateValue<PromptSession>(activeTab, "prompt")?.model.current()
+      tabs.newDraft({ server: activeTab.server, directory: activeTab.directory }, "", model)
+      return
+    }
+
+    if (route.type === "home") {
+      const selection = layout.home.selection()
+      const conn = global.servers.list().find((item) => ServerConnection.key(item) === selection.server)
+      const project = conn
+        ? global
+            .ensureServerCtx(conn)
+            .projects.list()
+            .find((item) => folderKey(item.worktree) === folderKey(selection.directory ?? ""))
+        : undefined
+      if (conn && project) {
+        tabs.newDraft({ server: ServerConnection.key(conn), directory: project.worktree }, "")
+        return
+      }
+    }
+
+    const current = layout.projects.list()[0]
+    if (current) {
+      tabs.newDraft({ server: server.key, directory: current.worktree }, "")
+      return
+    }
+
+    const fallback = global.servers.list().flatMap((conn) => {
+      const project = global.ensureServerCtx(conn).projects.list()[0]
+      return project ? [{ server: ServerConnection.key(conn), project }] : []
+    })[0]
+    if (fallback) {
+      tabs.newDraft({ server: fallback.server, directory: fallback.project.worktree }, "")
+      return
+    }
+
+    // no project at all: the conversation goes to the default folder (only inside the app)
+    void defaultProject?.().then((directory) => {
+      if (directory) tabs.newDraft({ server: server.key, directory }, "")
+    })
+  }
+  const toggleHome = () => tabs.toggleHome({ home: layout.route().type === "home", current: currentTab() })
+
+  command.register("tabs", () => [
+    {
+      id: "tab.new",
+      title: language.t("command.session.new"),
+      onSelect: openNewTab,
+    },
+  ])
+
+  // On a phone the bar is one row. In the Home: the mark and the settings. In a conversation: the arrow that goes one level up
+  // (from the changes to the conversation, from the conversation to the Home), the title, a new conversation, the changes and
+  // the menu of the conversation (which the page puts in the bar, with the settings inside). Elsewhere the arrow,
+  // the title and the settings. The row of tabs and the browser panel are for the computer.
+  const onHome = () => layout.route().type === "home"
+  const inSession = () => layout.route().type === "session"
+  const barTitle = () => {
+    const route = layout.route()
+    if (route.type === "session" && phoneChanges.opened()) return language.t("session.review.change.other")
+    if (route.type === "settings") return language.t("sidebar.settings")
+    if (route.type !== "session") return language.t("session.untitled")
+    // the title the conversation has now (it is born untitled and gets its name after the first answer)
+    return sessionTitle(
+      serverSync().session.get(route.sessionId)?.title ?? session()?.title,
+      language.t("session.untitled"),
+    )
+  }
+  createEffect(
+    on(
+      () => {
+        const route = layout.route()
+        return route.type === "session" ? route.sessionId : route.type
+      },
+      () => {
+        phoneChanges.close()
+        phonePreview.close()
+      },
+      { defer: true },
+    ),
+  )
+
   return (
     <header
-      data-slot={useV2Titlebar() ? "titlebar-v2" : undefined}
+      data-slot="titlebar-v2"
       classList={{
         "shrink-0 relative flex flex-row": true,
-        "h-10 max-md:h-12 bg-v2-background-bg-deep overflow-visible border-[var(--mango-line)]": useV2Titlebar(),
-        "border-b": useV2Titlebar() && !bottom(),
-        "border-t": useV2Titlebar() && bottom(),
-        "h-10 bg-background-base overflow-hidden": !useV2Titlebar(),
+        "h-10 max-md:h-12 bg-v2-background-bg-deep overflow-visible border-[var(--mango-line)]": true,
+        "border-b": !bottom(),
+        "border-t": bottom(),
         "order-last": bottom(),
       }}
       style={{
@@ -201,506 +345,177 @@ export function Titlebar(props: {
       }}
       data-tauri-drag-region
     >
-      <Switch>
-        <Match when={useV2Titlebar()}>
-          {(_) => {
-            const layout = useLayout()
-            const global = useGlobal()
-
-            const tabs = useTabs()
-            const defaultProject = useDefaultProject()
-            const tabsStore = tabs.store
-            const tabsStoreActions = tabs
-            const [session] = createResource(
-              () => {
-                const route = layout.route()
-                if (route.type !== "session") return undefined
-                const conn = global.servers
-                  .list()
-                  .find((item) => ServerConnection.key(item) === (route.server ?? server.key))
-                return conn ? { route, sdk: global.ensureServerCtx(conn).sdk } : undefined
-              },
-              ({ route, sdk }) =>
-                sdk.api.session
-                  .get({ sessionID: route.sessionId })
-                  .then(normalizeSessionInfo)
-                  .catch(() => {}),
-            )
-
-            const matchRoute = (route: LayoutRoute) => {
-              if (route.type === "home") return
-              if (route.type === "settings") return tabsStore.find((item) => item.type === "settings")
-              if (route.type === "draft") {
-                return tabsStore.find((item) => item.type === "draft" && item.draftID === route.draftID)
-              }
-              if (route.type === "session") {
-                const main = tabsStore.find(
-                  (item) =>
-                    item.type === "session" && item.server === route.server && item.sessionId === route.sessionId,
-                )
-                if (main) return main
-                const s = session()
-                if (s?.parentID) {
-                  const parentID = s.parentID
-                  const parent = tabsStore.find(
-                    (item) => item.type === "session" && item.server === route.server && item.sessionId === parentID,
-                  )
-                  if (parent) return parent
-                }
-              }
-            }
-
-            const currentTab = () => matchRoute(layout.route())
-
-            createEffect(() => {
-              const route = layout.route()
-              if (!tabs.ready()) return
-              const tab = currentTab()
-              if (tab) {
-                tabs.remember(tab)
-                return
-              }
-
-              if (route.type === "session") {
-                const s = session()
-                if (!s) return
-                const sessionId = s.parentID ?? s.id
-                const next = { server: route.server ?? server.key, sessionId }
-                tabsStoreActions.addSessionTab(next)
-              }
-            })
-
-            makeEventListener(window, SESSION_TABS_REMOVED_EVENT, (event) => {
-              const detail = readSessionTabsRemovedDetail(event)
-              if (!detail) return
-              tabsStoreActions.removeSessions(detail)
-            })
-
-            const openNewTab = () => {
-              const route = layout.route()
-              const activeSession = session()
-              if (route.type === "session" && activeSession) {
-                const sessionTab = {
-                  type: "session" as const,
-                  server: route.server ?? server.key,
-                  sessionId: activeSession.id,
-                }
-                const model = tabs.stateValue<PromptSession>(sessionTab, "prompt")?.model.current()
-                tabs.newDraft({ server: sessionTab.server, directory: activeSession.directory }, "", model)
-                return
-              }
-
-              const activeTab = currentTab()
-              if (activeTab?.type === "draft") {
-                const model = tabs.stateValue<PromptSession>(activeTab, "prompt")?.model.current()
-                tabs.newDraft({ server: activeTab.server, directory: activeTab.directory }, "", model)
-                return
-              }
-
-              if (route.type === "home") {
-                const selection = layout.home.selection()
-                const conn = global.servers.list().find((item) => ServerConnection.key(item) === selection.server)
-                const project = conn
-                  ? global
-                      .ensureServerCtx(conn)
-                      .projects.list()
-                      .find((item) => folderKey(item.worktree) === folderKey(selection.directory ?? ""))
-                  : undefined
-                if (conn && project) {
-                  tabs.newDraft({ server: ServerConnection.key(conn), directory: project.worktree }, "")
-                  return
-                }
-              }
-
-              const current = layout.projects.list()[0]
-              if (current) {
-                tabs.newDraft({ server: server.key, directory: current.worktree }, "")
-                return
-              }
-
-              const fallback = global.servers.list().flatMap((conn) => {
-                const project = global.ensureServerCtx(conn).projects.list()[0]
-                return project ? [{ server: ServerConnection.key(conn), project }] : []
-              })[0]
-              if (fallback) {
-                tabs.newDraft({ server: fallback.server, directory: fallback.project.worktree }, "")
-                return
-              }
-
-              // no project at all: the conversation goes to the default folder (only inside the app)
-              void defaultProject?.().then((directory) => {
-                if (directory) tabs.newDraft({ server: server.key, directory }, "")
-              })
-            }
-            const toggleHome = () => tabs.toggleHome({ home: layout.route().type === "home", current: currentTab() })
-
-            command.register("tabs", () => [
-              {
-                id: "tab.new",
-                title: language.t("command.session.new"),
-                onSelect: openNewTab,
-              },
-            ])
-
-            // On a phone the bar is one row. In the Home: the mark and the settings. In a conversation: the arrow that goes one level up
-            // (from the changes to the conversation, from the conversation to the Home), the title, a new conversation, the changes and
-            // the menu of the conversation (which the page puts in the bar, with the settings inside). Elsewhere the arrow,
-            // the title and the settings. The row of tabs and the browser panel are for the computer.
-            const onHome = () => layout.route().type === "home"
-            const inSession = () => layout.route().type === "session"
-            const barTitle = () => {
-              const route = layout.route()
-              if (route.type === "session" && phoneChanges.opened()) return language.t("session.review.change.other")
-              if (route.type === "settings") return language.t("sidebar.settings")
-              if (route.type !== "session") return language.t("session.untitled")
-              // the title the conversation has now (it is born untitled and gets its name after the first answer)
-              return sessionTitle(
-                serverSync().session.get(route.sessionId)?.title ?? session()?.title,
-                language.t("session.untitled"),
-              )
-            }
-            createEffect(
-              on(
-                () => {
-                  const route = layout.route()
-                  return route.type === "session" ? route.sessionId : route.type
-                },
-                () => {
-                  phoneChanges.close()
-                  phonePreview.close()
-                },
-                { defer: true },
-              ),
-            )
-
-            return (
-              <Show
-                when={!mobile()}
-                fallback={
-                  <div
-                    data-component="titlebar-mobile"
-                    class="flex h-full min-w-0 flex-1 flex-row items-center gap-0.5 px-1"
-                  >
-                    <Show
-                      when={!onHome()}
-                      fallback={
-                        <div class="ml-3 flex min-w-0 flex-1 items-center">
-                          <Logo compact />
-                          <span class="sr-only">Mango Code</span>
-                        </div>
-                      }
-                    >
-                      <IconButtonV2
-                        type="button"
-                        variant="ghost-muted"
-                        size="large"
-                        class="!size-11 shrink-0"
-                        icon={<IconV2 name="chevron-left" />}
-                        onClick={() => (phoneChanges.opened() ? phoneChanges.close() : toggleHome())}
-                        aria-label={language.t("common.goBack")}
-                        data-action="titlebar-back"
-                      />
-                      <h1 class="min-w-0 flex-1 truncate px-1 text-[16px] leading-6 text-v2-text-text-base [font-weight:500]">
-                        {barTitle()}
-                      </h1>
-                    </Show>
-                    <Show when={updateState().visible}>
-                      <TitlebarUpdateIconButton state={updateState()} />
-                    </Show>
-                    <Show when={inSession()}>
-                      <IconButtonV2
-                        type="button"
-                        variant="ghost-muted"
-                        size="large"
-                        class="!size-11 shrink-0"
-                        icon={<IconV2 name="edit" />}
-                        onClick={openNewTab}
-                        aria-label={language.t("command.session.new")}
-                        data-action="titlebar-new"
-                      />
-                      <Show when={phonePreview.available()}>
-                        <IconButtonV2
-                          type="button"
-                          variant="ghost-muted"
-                          size="large"
-                          class="!size-11 shrink-0"
-                          icon={<IconV2 name="globe" />}
-                          onClick={() => {
-                            const route = layout.route()
-                            void phonePreview
-                              .open(route.type === "session" ? route.sessionId : undefined)
-                              .catch(previewFailed(language.t("preview.phone.failed")))
-                          }}
-                          aria-label={language.t("preview.toggle")}
-                          data-action="titlebar-preview"
-                        />
-                      </Show>
-                      <IconButtonV2
-                        type="button"
-                        variant="ghost-muted"
-                        size="large"
-                        class="!size-11 shrink-0"
-                        state={phoneChanges.opened() ? "pressed" : undefined}
-                        icon={<IconV2 name="sidebar-right" />}
-                        onClick={phoneChanges.toggle}
-                        aria-pressed={phoneChanges.opened()}
-                        aria-label={language.t("session.review.change.other")}
-                        data-action="titlebar-changes"
-                      />
-                      <div
-                        data-slot="phone-session-actions"
-                        class="flex shrink-0 items-center"
-                        ref={(el) => {
-                          phoneBarActions.set(el)
-                          onCleanup(() => phoneBarActions.set(undefined))
-                        }}
-                      />
-                    </Show>
-                    <Show when={!inSession()}>
-                      <IconButtonV2
-                        type="button"
-                        variant="ghost-muted"
-                        size="large"
-                        class="!size-11 shrink-0"
-                        icon={<IconV2 name="settings-gear" />}
-                        onClick={() => command.trigger("settings.open")}
-                        aria-label={language.t("command.settings.open")}
-                        data-action="titlebar-settings"
-                      />
-                    </Show>
-                  </div>
-                }
-              >
-                <div
-                  class="h-full flex-1 overflow-hidden flex flex-row items-center gap-1 px-2 md:pr-3"
-                  classList={{
-                    "md:pl-2": macTrafficLights(),
-                    "md:pl-4": !macTrafficLights(),
-                  }}
-                >
-                  <ChannelIndicator debugTools={props.debugTools} />
-                  <Show when={windows() || linux()}>
-                    <WindowsAppMenu command={command} platform={platform} variant="v2" />
-                  </Show>
-                  {/* Under 900 px the tabs need the room: the wordmark is the mango alone. */}
-                  <div
-                    data-component="titlebar-wordmark"
-                    class="mr-3 flex shrink-0 items-center max-[899px]:[&_[data-slot=logo-words]]:hidden"
-                  >
-                    <Logo />
-                  </div>
-                  <TooltipV2 placement="bottom" value={language.t("titlebar.history.tooltip")} class="shrink-0">
-                    <ButtonV2
-                      type="button"
-                      variant={layout.route().type === "home" ? "neutral" : "ghost-muted"}
-                      size="large"
-                      class="shrink-0"
-                      data-titlebar-entry
-                      onClick={toggleHome}
-                      aria-pressed={layout.route().type === "home"}
-                    >
-                      {language.t("titlebar.history")}
-                    </ButtonV2>
-                  </TooltipV2>
-
-                  <TitlebarTabStrip
-                    tabs={tabsStore}
-                    currentTab={currentTab}
-                    onNavigate={(tab, el) => {
-                      tabs.select(tab)
-                      el?.scrollIntoView({ behavior: "instant" })
-                    }}
-                    onClose={(tab) => {
-                      const index = tabsStore.findIndex((item) => tabKey(item) === tabKey(tab))
-                      if (index !== -1) tabsStoreActions.closeTab(index)
-                    }}
-                    onReorder={(keys) => tabsStoreActions.reorder(keys)}
-                  />
-                  <TooltipV2 placement="bottom" value={language.t("command.session.new")}>
-                    <IconButtonV2
-                      type="button"
-                      variant="ghost-muted"
-                      size="large"
-                      class="shrink-0"
-                      icon={<IconV2 name="plus" />}
-                      onClick={openNewTab}
-                      aria-label={language.t("command.session.new")}
-                    />
-                  </TooltipV2>
-                  <div class="flex-1" />
-                  <MangoModelBar />
-                  <Show when={props.preview}>
-                    <PreviewToggle opened={props.preview!.opened} toggle={props.preview!.toggle} />
-                  </Show>
-                  <TitlebarV2Right state={v2RightState()} />
-                  <TooltipV2 placement="bottom" value={language.t("command.settings.open")}>
-                    <IconButtonV2
-                      type="button"
-                      variant="ghost-muted"
-                      size="large"
-                      class="shrink-0"
-                      icon={<IconV2 name="settings-gear" />}
-                      onClick={() => command.trigger("settings.open")}
-                      aria-label={language.t("command.settings.open")}
-                      data-action="titlebar-settings"
-                    />
-                  </TooltipV2>
-                </div>
-              </Show>
-            )
-          }}
-        </Match>
-        <Match when>
+      <Show
+        when={!mobile()}
+        fallback={
           <div
-            class="grid h-full min-h-full w-full grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center"
-            style={{ zoom: counterZoom() }}
+            data-component="titlebar-mobile"
+            class="flex h-full min-w-0 flex-1 flex-row items-center gap-0.5 px-1"
           >
-            <div
-              classList={{
-                "flex items-center min-w-0": true,
-                "pl-2": !macTrafficLights(),
-              }}
+            <Show
+              when={!onHome()}
+              fallback={
+                <div class="ml-3 flex min-w-0 flex-1 items-center">
+                  <Logo compact />
+                  <span class="sr-only">Mango Code</span>
+                </div>
+              }
             >
-              <Show when={windows() || linux()}>
-                <WindowsAppMenu command={command} platform={platform} />
-              </Show>
-              <Show when={mac()}>
-                <div class="xl:hidden w-10 shrink-0 flex items-center justify-center">
-                  <IconButton
-                    icon="menu"
-                    variant="ghost"
-                    class="titlebar-icon rounded-md"
-                    onClick={layout.mobileSidebar.toggle}
-                    aria-label={language.t("sidebar.menu.toggle")}
-                    aria-expanded={layout.mobileSidebar.opened()}
-                  />
-                </div>
-              </Show>
-              <Show when={!mac()}>
-                <div class="xl:hidden w-[48px] shrink-0 flex items-center justify-center">
-                  <IconButton
-                    icon="menu"
-                    variant="ghost"
-                    class="titlebar-icon rounded-md"
-                    onClick={layout.mobileSidebar.toggle}
-                    aria-label={language.t("sidebar.menu.toggle")}
-                    aria-expanded={layout.mobileSidebar.opened()}
-                  />
-                </div>
-              </Show>
-              <div class="flex items-center gap-1 shrink-0">
-                <Tooltip
-                  class={web() ? "hidden xl:flex shrink-0 ml-14" : "hidden xl:flex shrink-0 ml-2"}
-                  placement="bottom"
-                  value={language.t("command.sidebar.toggle")}
-                >
-                  <Button
-                    variant="ghost"
-                    class="group/sidebar-toggle titlebar-icon w-8 h-6 p-0 box-border"
-                    onClick={layout.sidebar.toggle}
-                    aria-label={language.t("command.sidebar.toggle")}
-                    aria-expanded={layout.sidebar.opened()}
-                  >
-                    <Icon size="small" name={layout.sidebar.opened() ? "sidebar-active" : "sidebar"} />
-                  </Button>
-                </Tooltip>
-                <div class="hidden xl:flex items-center shrink-0">
-                  <Show when={params.dir}>
-                    <div
-                      class="flex items-center shrink-0 w-8 mr-1"
-                      aria-hidden={layout.sidebar.opened() ? "true" : undefined}
-                    >
-                      <div
-                        class="transition-opacity"
-                        classList={{
-                          "opacity-100 duration-120 ease-out": !layout.sidebar.opened(),
-                          "opacity-0 duration-120 ease-in delay-0 pointer-events-none": layout.sidebar.opened(),
-                        }}
-                      >
-                        <Tooltip placement="bottom" value={language.t("command.session.new")} openDelay={800}>
-                          <Button
-                            variant="ghost"
-                            class="titlebar-icon w-8 h-6 p-0 box-border"
-                            disabled={layout.sidebar.opened()}
-                            tabIndex={layout.sidebar.opened() ? -1 : undefined}
-                            onClick={() => {
-                              if (!params.dir) return
-                              navigate(`/${params.dir}/session`)
-                            }}
-                            aria-label={language.t("command.session.new")}
-                            aria-current={creating() ? "page" : undefined}
-                          >
-                            <IconV2 name="edit" size="small" />
-                          </Button>
-                        </Tooltip>
-                      </div>
-                    </div>
-                  </Show>
-                  <div
-                    class="flex items-center shrink-0"
-                    classList={{
-                      "ltr:-translate-x-[36px] rtl:translate-x-[36px]": layout.sidebar.opened() && !!params.dir,
-                      "duration-180 ease-out": !layout.sidebar.opened(),
-                      "duration-180 ease-in": layout.sidebar.opened(),
-                    }}
-                  >
-                    <Show when={hasProjects() && nav()}>
-                      <div class="flex items-center gap-0 transition-transform">
-                        <Tooltip placement="bottom" value={language.t("common.goBack")} openDelay={800}>
-                          <Button
-                            variant="ghost"
-                            icon="chevron-left"
-                            class="titlebar-icon w-6 h-6 p-0 box-border"
-                            disabled={!canBack()}
-                            onClick={back}
-                            aria-label={language.t("common.goBack")}
-                          />
-                        </Tooltip>
-                        <Tooltip placement="bottom" value={language.t("common.goForward")} openDelay={800}>
-                          <Button
-                            variant="ghost"
-                            icon="chevron-right"
-                            class="titlebar-icon w-6 h-6 p-0 box-border"
-                            disabled={!canForward()}
-                            onClick={forward}
-                            aria-label={language.t("common.goForward")}
-                          />
-                        </Tooltip>
-                      </div>
-                    </Show>
-                    <div id="opencode-titlebar-left" class="flex items-center gap-3 min-w-0 px-2" />
-                  </div>
-                </div>
-                <ChannelIndicator debugTools={props.debugTools} />
-              </div>
-            </div>
-
-            <div class="min-w-0 flex items-center justify-center pointer-events-none">
-              <div
-                id="opencode-titlebar-center"
-                class="pointer-events-auto min-w-0 flex justify-center w-fit max-w-full"
+              <IconButtonV2
+                type="button"
+                variant="ghost-muted"
+                size="large"
+                class="!size-11 shrink-0"
+                icon={<IconV2 name="chevron-left" />}
+                onClick={() => (phoneChanges.opened() ? phoneChanges.close() : toggleHome())}
+                aria-label={language.t("common.goBack")}
+                data-action="titlebar-back"
               />
-            </div>
-
-            <div
-              classList={{
-                "flex items-center min-w-0 justify-end": true,
-                "pr-2": !windows(),
-              }}
-              data-tauri-drag-region
-            >
-              <div id="opencode-titlebar-right" class="flex items-center gap-1 shrink-0 justify-end">
-                <Show when={props.preview}>
-                  <PreviewToggle opened={props.preview!.opened} toggle={props.preview!.toggle} />
-                </Show>
-              </div>
-              <Show when={windows()}>
-                <div class="shrink-0" style={{ width: windowsControlsWidth() }} />
+              <h1 class="min-w-0 flex-1 truncate px-1 text-[16px] leading-6 text-v2-text-text-base [font-weight:500]">
+                {barTitle()}
+              </h1>
+            </Show>
+            <Show when={updateState().visible}>
+              <TitlebarUpdateIconButton state={updateState()} />
+            </Show>
+            <Show when={inSession()}>
+              <IconButtonV2
+                type="button"
+                variant="ghost-muted"
+                size="large"
+                class="!size-11 shrink-0"
+                icon={<IconV2 name="edit" />}
+                onClick={openNewTab}
+                aria-label={language.t("command.session.new")}
+                data-action="titlebar-new"
+              />
+              <Show when={phonePreview.available()}>
+                <IconButtonV2
+                  type="button"
+                  variant="ghost-muted"
+                  size="large"
+                  class="!size-11 shrink-0"
+                  icon={<IconV2 name="globe" />}
+                  onClick={() => {
+                    const route = layout.route()
+                    void phonePreview
+                      .open(route.type === "session" ? route.sessionId : undefined)
+                      .catch(previewFailed(language.t("preview.phone.failed")))
+                  }}
+                  aria-label={language.t("preview.toggle")}
+                  data-action="titlebar-preview"
+                />
               </Show>
-            </div>
+              <IconButtonV2
+                type="button"
+                variant="ghost-muted"
+                size="large"
+                class="!size-11 shrink-0"
+                state={phoneChanges.opened() ? "pressed" : undefined}
+                icon={<IconV2 name="sidebar-right" />}
+                onClick={phoneChanges.toggle}
+                aria-pressed={phoneChanges.opened()}
+                aria-label={language.t("session.review.change.other")}
+                data-action="titlebar-changes"
+              />
+              <div
+                data-slot="phone-session-actions"
+                class="flex shrink-0 items-center"
+                ref={(el) => {
+                  phoneBarActions.set(el)
+                  onCleanup(() => phoneBarActions.set(undefined))
+                }}
+              />
+            </Show>
+            <Show when={!inSession()}>
+              <IconButtonV2
+                type="button"
+                variant="ghost-muted"
+                size="large"
+                class="!size-11 shrink-0"
+                icon={<IconV2 name="settings-gear" />}
+                onClick={() => command.trigger("settings.open")}
+                aria-label={language.t("command.settings.open")}
+                data-action="titlebar-settings"
+              />
+            </Show>
           </div>
-        </Match>
-      </Switch>
+        }
+      >
+        <div
+          class="h-full flex-1 overflow-hidden flex flex-row items-center gap-1 px-2 md:pr-3"
+          classList={{
+            "md:pl-2": macTrafficLights(),
+            "md:pl-4": !macTrafficLights(),
+          }}
+        >
+          <ChannelIndicator debugTools={props.debugTools} />
+          <Show when={windows() || linux()}>
+            <WindowsAppMenu command={command} platform={platform} />
+          </Show>
+          {/* Under 900 px the tabs need the room: the wordmark is the mango alone. */}
+          <div
+            data-component="titlebar-wordmark"
+            class="mr-3 flex shrink-0 items-center max-[899px]:[&_[data-slot=logo-words]]:hidden"
+          >
+            <Logo />
+          </div>
+          <TooltipV2 placement="bottom" value={language.t("titlebar.history.tooltip")} class="shrink-0">
+            <ButtonV2
+              type="button"
+              variant={layout.route().type === "home" ? "neutral" : "ghost-muted"}
+              size="large"
+              class="shrink-0"
+              data-titlebar-entry
+              onClick={toggleHome}
+              aria-pressed={layout.route().type === "home"}
+            >
+              {language.t("titlebar.history")}
+            </ButtonV2>
+          </TooltipV2>
+
+          <TitlebarTabStrip
+            tabs={tabsStore}
+            currentTab={currentTab}
+            onNavigate={(tab) => tabs.select(tab)}
+            onClose={(tab) => {
+              const index = tabsStore.findIndex((item) => tabKey(item) === tabKey(tab))
+              if (index !== -1) tabsStoreActions.closeTab(index)
+            }}
+            onReorder={(keys) => tabsStoreActions.reorder(keys)}
+          />
+          <TooltipV2 placement="bottom" value={language.t("command.session.new")}>
+            <IconButtonV2
+              type="button"
+              variant="ghost-muted"
+              size="large"
+              class="shrink-0"
+              icon={<IconV2 name="plus" />}
+              onClick={openNewTab}
+              aria-label={language.t("command.session.new")}
+            />
+          </TooltipV2>
+          <div class="flex-1" />
+          <MangoArrivals />
+          <MangoModelBar />
+          <Show when={props.preview}>
+            <PreviewToggle opened={props.preview!.opened} toggle={props.preview!.toggle} />
+          </Show>
+          <TitlebarV2Right state={v2RightState()} />
+          <TooltipV2 placement="bottom" value={language.t("command.settings.open")}>
+            <IconButtonV2
+              type="button"
+              variant="ghost-muted"
+              size="large"
+              class="shrink-0"
+              icon={<IconV2 name="settings-gear" />}
+              onClick={() => command.trigger("settings.open")}
+              aria-label={language.t("command.settings.open")}
+              data-action="titlebar-settings"
+            />
+          </TooltipV2>
+        </div>
+      </Show>
     </header>
   )
 }
@@ -724,7 +539,8 @@ function TitlebarV2Right(props: { state: TitlebarV2RightState }) {
       <Show when={props.state.update.visible}>
         <TitlebarUpdateIconButton state={props.state.update} />
       </Show>
-      <div id="opencode-titlebar-right" class="flex shrink-0 items-center justify-end gap-0" />
+      {/* the room of the conversation's review button stays also where there is none, so the tabs keep their place from page to page */}
+      <div id="opencode-titlebar-right" class="flex min-w-9 shrink-0 items-center justify-end gap-0" />
     </div>
   )
 }

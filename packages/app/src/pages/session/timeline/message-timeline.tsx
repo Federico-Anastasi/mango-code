@@ -3,7 +3,6 @@ import {
   createMemo,
   createSignal,
   For,
-  Index,
   on,
   onCleanup,
   onMount,
@@ -31,19 +30,15 @@ import {
 import { DiffChanges } from "@opencode-ai/ui/diff-changes"
 import { FileIcon } from "@opencode-ai/ui/file-icon"
 import { Icon } from "@opencode-ai/ui/icon"
-import { IconButton } from "@opencode-ai/ui/icon-button"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import { IconButtonV2 } from "@opencode-ai/ui/v2/icon-button-v2"
-import { DropdownMenu } from "@opencode-ai/ui/dropdown-menu"
 import { MenuV2 } from "@opencode-ai/ui/v2/menu-v2"
-import { Dialog } from "@opencode-ai/ui/dialog"
 import { DialogFooter, DialogHeader, DialogTitleGroup, DialogV2 } from "@opencode-ai/ui/v2/dialog-v2"
 import { InlineInput } from "@opencode-ai/ui/inline-input"
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { SessionRetry } from "@opencode-ai/session-ui/session-retry"
 import { isScrollKeyTarget, scrollKey, scrollKeyOwner, ScrollView } from "@opencode-ai/ui/scroll-view"
 import { StickyAccordionHeader } from "@opencode-ai/ui/sticky-accordion-header"
-import { TextField } from "@opencode-ai/ui/text-field"
 import { TextShimmer } from "@opencode-ai/ui/text-shimmer"
 import type {
   AssistantMessage,
@@ -64,6 +59,7 @@ import { lastWrittenPage, summaryFiles } from "./produced-files"
 import { phonePreview } from "@/utils/phone-preview"
 import { createElapsed } from "@opencode-ai/session-ui/live-now"
 import { MangoPendingBubbles } from "@/components/mango-pending-bubbles"
+import { secondsText } from "@/components/mango-text"
 import { formatDuration } from "@opencode-ai/session-ui/step-time"
 import { useFileComponent } from "@opencode-ai/ui/context/file"
 import { shouldMarkBoundaryGesture, normalizeWheelDelta } from "@/pages/session/message-gesture"
@@ -98,6 +94,7 @@ import { beforeRevert } from "./model"
 import { createConversationFind, drawnResults, rowText } from "./conversation-find"
 import { ConversationFindBar } from "./conversation-find-bar"
 import { TeamNoticeLine } from "./team-notice-line"
+import { stoppedText } from "./team-notice"
 
 const emptyMessages: MessageType[] = []
 const emptyParts: PartType[] = []
@@ -173,7 +170,7 @@ function TimelineThinkingRow(props: { since: number; afterParts: boolean }) {
     const wait = ownsEngineNumbers(turn()) ? engine().wait : undefined
     if (wait) return withTime(waitLabel(wait, language.t, language.intl()))
     if (reading && reading.totalTokens > 0)
-      return language.t("mango.status.reading", { seconds: Math.max(1, Math.round(reading.ms / 1000)) })
+      return language.t("mango.status.reading", { time: secondsText(Math.max(1, Math.round(reading.ms / 1000)), language.t) })
     return withTime(language.t(props.afterParts ? "ui.wait.working" : "ui.wait.request"))
   }
 
@@ -499,7 +496,6 @@ export function MessageTimeline(props: {
     sessionMessages: projectedMessages,
     parts: getMsgParts,
     status: sessionStatus,
-    inlineComments: settings.general.newLayoutDesigns,
   })
   const activeMessageID = projection.activeMessageID
   const assistantMessagesByParent = projection.assistantMessagesByParent
@@ -1153,44 +1149,23 @@ export function MessageTimeline(props: {
       dialog.close()
     }
 
-    if (settings.general.newLayoutDesigns())
-      return (
-        <DialogV2 fit>
-          <DialogHeader hideClose>
-            <DialogTitleGroup
-              title={language.t("session.delete.title")}
-              description={language.t("session.delete.confirm", { name: name() })}
-            />
-          </DialogHeader>
-          <DialogFooter>
-            <ButtonV2 variant="ghost" onClick={() => dialog.close()}>
-              {language.t("common.cancel")}
-            </ButtonV2>
-            <ButtonV2 variant="danger" onClick={handleDelete}>
-              {language.t("session.delete.button")}
-            </ButtonV2>
-          </DialogFooter>
-        </DialogV2>
-      )
-
     return (
-      <Dialog title={language.t("session.delete.title")} fit>
-        <div class="flex flex-col gap-4 pl-6 pr-2.5 pb-3">
-          <div class="flex flex-col gap-1">
-            <span class="text-14-regular text-text-strong">
-              {language.t("session.delete.confirm", { name: name() })}
-            </span>
-          </div>
-          <div class="flex justify-end gap-2">
-            <ButtonV2 variant="ghost" size="large" onClick={() => dialog.close()}>
-              {language.t("common.cancel")}
-            </ButtonV2>
-            <ButtonV2 variant="danger" size="large" onClick={handleDelete}>
-              {language.t("session.delete.button")}
-            </ButtonV2>
-          </div>
-        </div>
-      </Dialog>
+      <DialogV2 fit>
+        <DialogHeader hideClose>
+          <DialogTitleGroup
+            title={language.t("session.delete.title")}
+            description={language.t("session.delete.confirm", { name: name() })}
+          />
+        </DialogHeader>
+        <DialogFooter>
+          <ButtonV2 variant="ghost" onClick={() => dialog.close()}>
+            {language.t("common.cancel")}
+          </ButtonV2>
+          <ButtonV2 variant="danger" onClick={handleDelete}>
+            {language.t("session.delete.button")}
+          </ButtonV2>
+        </DialogFooter>
+      </DialogV2>
     )
   }
 
@@ -1288,7 +1263,6 @@ export function MessageTimeline(props: {
                 message={message()}
                 showAssistantCopyPartID={assistantCopyPartID(row().userMessageID)}
                 turnDurationMs={turnDurationMs(row().userMessageID)}
-                useV2Actions={settings.general.newLayoutDesigns()}
                 defaultOpen={defaultOpen()}
                 toolOpen={toolOpen[part().id] ?? defaultOpen()}
                 onToolOpenChange={(open) => setToolOpen(part().id, open)}
@@ -1306,7 +1280,7 @@ export function MessageTimeline(props: {
   function TimelineRowFrame(input: { row: Accessor<FramedTimelineRow>; children: JSX.Element }) {
     const anchor = () => {
       const row = input.row()
-      return row._tag === "CommentStrip" || (row._tag === "UserMessage" && row.anchor)
+      return row._tag === "UserMessage"
     }
     const previousAssistantPart = () => {
       const row = input.row()
@@ -1351,64 +1325,24 @@ export function MessageTimeline(props: {
       : undefined
   }
 
+  const summaryLabel = (loweredTo: number | undefined) =>
+    loweredTo === undefined
+      ? language.t("ui.messagePart.compaction")
+      : language.t("ui.messagePart.compaction.lowered", { tokens: loweredTo.toLocaleString(language.intl()) })
+
   const renderTimelineRow = (row: Accessor<TimelineRow.TimelineRow>, onSizeChange?: () => void) => {
     switch (row()._tag) {
       case "TurnGap":
         return <div data-timeline-row="TurnGap" aria-hidden="true" class="h-6" />
-      case "CommentStrip": {
-        const commentStripRow = row as Accessor<TimelineRowByTag<"CommentStrip">>
-        const comments = createMemo(() =>
-          getMsgParts(commentStripRow().userMessageID).flatMap((part) => MessageComment.fromPart(part) ?? []),
-        )
-        return (
-          <TimelineRowFrame row={commentStripRow}>
-            <div class="w-full px-4 md:px-5 pb-2">
-              <div class="ms-auto max-w-[82%] overflow-x-auto no-scrollbar">
-                <div class="flex w-max min-w-full justify-end gap-2">
-                  <Index each={comments()}>
-                    {(comment) => (
-                      <div
-                        classList={{
-                          "shrink-0 max-w-[260px] rounded-[6px] border-border-weak-base bg-background-stronger px-2.5 py-2": true,
-                          "border-[0.5px]": settings.general.newLayoutDesigns(),
-                          border: !settings.general.newLayoutDesigns(),
-                        }}
-                      >
-                        <div class="flex items-center gap-1.5 min-w-0 text-11-medium text-text-strong">
-                          <FileIcon node={{ path: comment().path, type: "file" }} class="size-3.5 shrink-0" />
-                          <span class="truncate">{getFilename(comment().path)}</span>
-                          <Show when={comment().selection}>
-                            {(selection) => (
-                              <span class="shrink-0 text-text-weak">
-                                {selection().startLine === selection().endLine
-                                  ? `:${selection().startLine}`
-                                  : `:${selection().startLine}-${selection().endLine}`}
-                              </span>
-                            )}
-                          </Show>
-                        </div>
-                        <div class="pt-1 text-12-regular text-text-strong whitespace-pre-wrap break-words">
-                          {comment().comment}
-                        </div>
-                      </div>
-                    )}
-                  </Index>
-                </div>
-              </div>
-            </div>
-          </TimelineRowFrame>
-        )
-      }
       case "UserMessage": {
         const userMessageRow = row as Accessor<TimelineRowByTag<"UserMessage">>
         const message = createMemo(() => {
           const m = messageByID().get(userMessageRow().userMessageID)
           if (m?.role === "user") return m
         })
-        const messageComments = createMemo(() => {
-          if (!settings.general.newLayoutDesigns()) return []
-          return getMsgParts(userMessageRow().userMessageID).flatMap((part) => MessageComment.fromPart(part) ?? [])
-        })
+        const messageComments = createMemo(() =>
+          getMsgParts(userMessageRow().userMessageID).flatMap((part) => MessageComment.fromPart(part) ?? []),
+        )
         return (
           <TimelineRowFrame row={userMessageRow}>
             <Show when={message()}>
@@ -1419,7 +1353,6 @@ export function MessageTimeline(props: {
                       message={message()}
                       parts={getMsgParts(userMessageRow().userMessageID)}
                       actions={props.actions}
-                      useV2Actions={settings.general.newLayoutDesigns()}
                       comments={messageComments()}
                     />
                   </div>
@@ -1432,8 +1365,8 @@ export function MessageTimeline(props: {
       case "TeamNotice": {
         const noticeRow = row as Accessor<TimelineRowByTag<"TeamNotice">>
         const noticeLabel = () => {
-          const { kind, agent } = noticeRow()
-          if (kind === "stopped") return language.t("session.team.stopped")
+          const { kind, agent, left } = noticeRow()
+          if (kind === "stopped") return stoppedText(left, language.t)
           return language.t(`session.team.${kind}.${agent ? "agent" : "dev"}`, { agent: agent ?? "" })
         }
         const noticeOpenKey = () => `team-notice:${noticeRow().userMessageID}`
@@ -1465,7 +1398,7 @@ export function MessageTimeline(props: {
           <TimelineRowFrame row={summarizedRow}>
             <div data-slot="session-turn-message-container" class="w-full px-4 md:px-5">
               <div data-slot="session-turn-compaction">
-                <MessageDivider label={language.t("ui.messagePart.compaction")} />
+                <MessageDivider label={summaryLabel(summarizedRow().loweredTo)} />
               </div>
             </div>
           </TimelineRowFrame>
@@ -1478,9 +1411,11 @@ export function MessageTimeline(props: {
             <div data-slot="session-turn-message-container" class="w-full px-4 md:px-5">
               <div data-slot="session-turn-compaction">
                 <MessageDivider
-                  label={language.t(
-                    turnDividerRow().label === "compaction" ? "ui.messagePart.compaction" : "ui.message.interrupted",
-                  )}
+                  label={
+                    turnDividerRow().label === "compaction"
+                      ? summaryLabel(turnDividerRow().loweredTo)
+                      : language.t("ui.message.interrupted")
+                  }
                 />
               </div>
             </div>
@@ -1625,7 +1560,18 @@ export function MessageTimeline(props: {
           <TimelineRowFrame row={errorRow}>
             <div data-slot="session-turn-message-container" class="flex w-full flex-col gap-2 px-4 md:px-5">
               <Card variant="error" class="error-card">
-                {errorRow().overflow ? language.t("ui.error.contextOverflow") : errorRow().text}
+                <Show
+                  when={errorRow().size}
+                  keyed
+                  fallback={errorRow().overflow ? language.t("ui.error.contextOverflow") : errorRow().text}
+                >
+                  {(size) =>
+                    language.t("ui.error.contextTooLong", {
+                      tokens: size.tokens.toLocaleString(language.intl()),
+                      context: size.context.toLocaleString(language.intl()),
+                    })
+                  }
+                </Show>
               </Card>
               <Show when={retry()}>
                 {(onRetry) => (
@@ -1722,201 +1668,101 @@ export function MessageTimeline(props: {
   const titleActions = () => (
     <Show when={sessionID()} keyed>
       {(id) => (
-        <div
-          classList={{
-            "shrink-0 flex items-center": true,
-            "gap-2": settings.general.newLayoutDesigns(),
-            "gap-3": !settings.general.newLayoutDesigns(),
-          }}
-        >
+        <div class="shrink-0 flex items-center gap-2">
           <Show when={!phone()}>
             <SessionWorkTime />
-            <SessionContextUsage
-              placement="bottom"
-              buttonAppearance={settings.general.newLayoutDesigns() ? "v2" : "default"}
-            />
+            <SessionContextUsage placement="bottom" />
           </Show>
-          <Show
-            when={settings.general.newLayoutDesigns()}
-            fallback={
-              <IconButton
-                icon="magnifying-glass"
-                variant="ghost"
-                class="size-6 rounded-md"
-                onClick={openFind}
-                aria-label={language.t("session.find.open")}
-              />
-            }
-          >
-            <IconButtonV2
-              type="button"
-              variant="ghost-muted"
-              size="large"
-              data-action="conversation-find"
-              onClick={openFind}
-              aria-label={language.t("session.find.open")}
-              icon={<IconV2 name="magnifying-glass" />}
-            />
-          </Show>
+          <IconButtonV2
+            type="button"
+            variant="ghost-muted"
+            size="large"
+            data-action="conversation-find"
+            onClick={openFind}
+            aria-label={language.t("session.find.open")}
+            icon={<IconV2 name="magnifying-glass" />}
+          />
           <Show when={!parentID()}>
-            <Show
-              when={settings.general.newLayoutDesigns()}
-              fallback={
-                <DropdownMenu
-                  gutter={4}
-                  placement="bottom-end"
-                  open={title.menuOpen}
-                  onOpenChange={(open) => {
-                    setTitle("menuOpen", open)
-                    if (open) return
+            <MenuV2
+              gutter={6}
+              placement="bottom-end"
+              open={title.menuOpen}
+              onOpenChange={(open) => {
+                setTitle("menuOpen", open)
+                if (open) return
+              }}
+            >
+              <MenuV2.Trigger
+                as={IconButtonV2}
+                icon={<IconV2 name="outline-dots" />}
+                variant="ghost-muted"
+                size="large"
+                state={share.open || title.pendingShare ? "pressed" : undefined}
+                aria-label={language.t("common.moreOptions")}
+                aria-expanded={title.menuOpen || share.open || title.pendingShare}
+                ref={(el: HTMLButtonElement) => {
+                  more = el
+                }}
+              />
+              <MenuV2.Portal>
+                <MenuV2.Content
+                  style={phone() ? { "min-width": "200px" } : { width: "120px", "min-width": "120px" }}
+                  onCloseAutoFocus={(event) => {
+                    if (title.pendingRename) {
+                      event.preventDefault()
+                      setTitle("pendingRename", false)
+                      openTitleEditor()
+                      return
+                    }
+                    if (title.pendingShare) {
+                      event.preventDefault()
+                      requestAnimationFrame(() => {
+                        setShare({ open: true, dismiss: null })
+                        setTitle("pendingShare", false)
+                      })
+                    }
                   }}
                 >
-                  <DropdownMenu.Trigger
-                    as={IconButton}
-                    icon="dot-grid"
-                    variant="ghost"
-                    class="size-6 rounded-md data-[expanded]:bg-surface-base-active"
-                    classList={{
-                      "bg-surface-base-active": share.open || title.pendingShare,
-                    }}
-                    aria-label={language.t("common.moreOptions")}
-                    aria-expanded={title.menuOpen || share.open || title.pendingShare}
-                    ref={(el: HTMLButtonElement) => {
-                      more = el
-                    }}
-                  />
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content
-                      style={{ "min-width": "104px" }}
-                      onCloseAutoFocus={(event) => {
-                        if (title.pendingRename) {
-                          event.preventDefault()
-                          setTitle("pendingRename", false)
-                          openTitleEditor()
-                          return
-                        }
-                        if (title.pendingShare) {
-                          event.preventDefault()
-                          requestAnimationFrame(() => {
-                            setShare({ open: true, dismiss: null })
-                            setTitle("pendingShare", false)
-                          })
-                        }
-                      }}
-                    >
-                      <DropdownMenu.Item
-                        onSelect={() => {
-                          setTitle("pendingRename", true)
-                          setTitle("menuOpen", false)
-                        }}
-                      >
-                        <DropdownMenu.ItemLabel>{language.t("common.rename")}</DropdownMenu.ItemLabel>
-                      </DropdownMenu.Item>
-                      <Show when={shareEnabled()}>
-                        <DropdownMenu.Item
-                          onSelect={() => {
-                            setTitle({ pendingShare: true, menuOpen: false })
-                          }}
-                        >
-                          <DropdownMenu.ItemLabel>{language.t("session.share.action.share")}</DropdownMenu.ItemLabel>
-                        </DropdownMenu.Item>
-                      </Show>
-                      <DropdownMenu.Item onSelect={() => exportSession(id)}>
-                        <DropdownMenu.ItemLabel>{language.t("common.export")}</DropdownMenu.ItemLabel>
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item onSelect={() => void sessionArchive.archive(id)}>
-                        <DropdownMenu.ItemLabel>{language.t("common.archive")}</DropdownMenu.ItemLabel>
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Separator />
-                      <DropdownMenu.Item onSelect={() => dialog.show(() => <DialogDeleteSession sessionID={id} />)}>
-                        <DropdownMenu.ItemLabel>{language.t("common.delete")}</DropdownMenu.ItemLabel>
-                      </DropdownMenu.Item>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu>
-              }
-            >
-              <MenuV2
-                gutter={6}
-                placement="bottom-end"
-                open={title.menuOpen}
-                onOpenChange={(open) => {
-                  setTitle("menuOpen", open)
-                  if (open) return
-                }}
-              >
-                <MenuV2.Trigger
-                  as={IconButtonV2}
-                  icon={<IconV2 name="outline-dots" />}
-                  variant="ghost-muted"
-                  size="large"
-                  state={share.open || title.pendingShare ? "pressed" : undefined}
-                  aria-label={language.t("common.moreOptions")}
-                  aria-expanded={title.menuOpen || share.open || title.pendingShare}
-                  ref={(el: HTMLButtonElement) => {
-                    more = el
-                  }}
-                />
-                <MenuV2.Portal>
-                  <MenuV2.Content
-                    style={phone() ? { "min-width": "200px" } : { width: "120px", "min-width": "120px" }}
-                    onCloseAutoFocus={(event) => {
-                      if (title.pendingRename) {
-                        event.preventDefault()
-                        setTitle("pendingRename", false)
-                        openTitleEditor()
-                        return
-                      }
-                      if (title.pendingShare) {
-                        event.preventDefault()
-                        requestAnimationFrame(() => {
-                          setShare({ open: true, dismiss: null })
-                          setTitle("pendingShare", false)
-                        })
-                      }
-                    }}
-                  >
-                    <Show when={phone()}>
-                      <MenuV2.Item onSelect={() => command.trigger("settings.open")}>
-                        {language.t("sidebar.settings")}
-                      </MenuV2.Item>
-                      <MenuV2.Separator />
-                    </Show>
-                    <MenuV2.Item
-                      onSelect={() => {
-                        setTitle("pendingRename", true)
-                        setTitle("menuOpen", false)
-                      }}
-                    >
-                      {language.t("common.rename")}
-                    </MenuV2.Item>
-                    <Show when={shareEnabled()}>
-                      <MenuV2.Item
-                        onSelect={() => {
-                          setTitle({ pendingShare: true, menuOpen: false })
-                        }}
-                      >
-                        {language.t("session.share.action.share")}...
-                      </MenuV2.Item>
-                    </Show>
-                    <MenuV2.Item onSelect={() => exportSession(id)}>{language.t("common.export")}...</MenuV2.Item>
-                    <MenuV2.Item onSelect={() => void sessionArchive.archive(id)}>
-                      {language.t("common.archive")}
+                  <Show when={phone()}>
+                    <MenuV2.Item onSelect={() => command.trigger("settings.open")}>
+                      {language.t("sidebar.settings")}
                     </MenuV2.Item>
                     <MenuV2.Separator />
-                    <MenuV2.Item onSelect={() => dialog.show(() => <DialogDeleteSession sessionID={id} />)}>
-                      {language.t("common.delete")}...
+                  </Show>
+                  <MenuV2.Item
+                    onSelect={() => {
+                      setTitle("pendingRename", true)
+                      setTitle("menuOpen", false)
+                    }}
+                  >
+                    {language.t("common.rename")}
+                  </MenuV2.Item>
+                  <Show when={shareEnabled()}>
+                    <MenuV2.Item
+                      onSelect={() => {
+                        setTitle({ pendingShare: true, menuOpen: false })
+                      }}
+                    >
+                      {language.t("session.share.action.share")}...
                     </MenuV2.Item>
-                  </MenuV2.Content>
-                </MenuV2.Portal>
-              </MenuV2>
-            </Show>
+                  </Show>
+                  <MenuV2.Item onSelect={() => exportSession(id)}>{language.t("common.export")}...</MenuV2.Item>
+                  <MenuV2.Item onSelect={() => void sessionArchive.archive(id)}>
+                    {language.t("common.archive")}
+                  </MenuV2.Item>
+                  <MenuV2.Separator />
+                  <MenuV2.Item onSelect={() => dialog.show(() => <DialogDeleteSession sessionID={id} />)}>
+                    {language.t("common.delete")}...
+                  </MenuV2.Item>
+                </MenuV2.Content>
+              </MenuV2.Portal>
+            </MenuV2>
 
             <KobaltePopover
               open={share.open}
               anchorRef={() => more}
               placement="bottom-end"
-              gutter={settings.general.newLayoutDesigns() ? 6 : 4}
+              gutter={6}
               modal={false}
               onOpenChange={(open) => {
                 if (open) setShare("dismiss", null)
@@ -1926,10 +1772,7 @@ export function MessageTimeline(props: {
               <KobaltePopover.Portal>
                 <KobaltePopover.Content
                   data-component="popover-content"
-                  classList={{
-                    "flex w-80 max-w-none flex-col items-start gap-3 p-3":
-                      settings.general.newLayoutDesigns(),
-                  }}
+                  class="flex w-80 max-w-none flex-col items-start gap-3 p-3"
                   style={{ "min-width": "320px" }}
                   onEscapeKeyDown={(event) => {
                     setShare({ dismiss: "escape", open: false })
@@ -1947,142 +1790,75 @@ export function MessageTimeline(props: {
                     setShare("dismiss", null)
                   }}
                 >
-                  <Show
-                    when={settings.general.newLayoutDesigns()}
-                    fallback={
-                      <div class="flex flex-col p-3">
-                        <div class="flex flex-col gap-1">
-                          <div class="text-13-medium text-text-strong">{language.t("session.share.popover.title")}</div>
-                          <div class="text-12-regular text-text-weak">
-                            {shareUrl()
-                              ? language.t("session.share.popover.description.shared")
-                              : language.t("session.share.popover.description.unshared")}
-                          </div>
-                        </div>
-                        <div class="mt-3 flex flex-col gap-2">
-                          <Show
-                            when={shareUrl()}
-                            fallback={
-                              <ButtonV2
-                                size="large"
-                                variant="neutral"
-                                class="w-full"
-                                onClick={shareSession}
-                                disabled={shareMutation.isPending}
-                              >
-                                {shareMutation.isPending
-                                  ? language.t("session.share.action.publishing")
-                                  : language.t("session.share.action.publish")}
-                              </ButtonV2>
-                            }
-                          >
-                            <div class="flex flex-col gap-2">
-                              <TextField
-                                value={shareUrl() ?? ""}
-                                readOnly
-                                copyable
-                                copyKind="link"
-                                tabIndex={-1}
-                                class="w-full"
-                              />
-                              <div class="grid grid-cols-2 gap-2">
-                                <ButtonV2
-                                  size="large"
-                                  variant="neutral"
-                                  class="w-full shadow-none border border-border-weak-base"
-                                  onClick={unshareSession}
-                                  disabled={unshareMutation.isPending}
-                                >
-                                  {unshareMutation.isPending
-                                    ? language.t("session.share.action.unpublishing")
-                                    : language.t("session.share.action.unpublish")}
-                                </ButtonV2>
-                                <ButtonV2
-                                  size="large"
-                                  variant="neutral"
-                                  class="w-full"
-                                  onClick={viewShare}
-                                  disabled={unshareMutation.isPending}
-                                >
-                                  {language.t("session.share.action.view")}
-                                </ButtonV2>
-                              </div>
-                            </div>
-                          </Show>
-                        </div>
-                      </div>
-                    }
-                  >
-                    <div class="flex w-full flex-col gap-1.5 px-0.5 pt-0.5">
-                      <div class="select-none text-[13px] font-medium leading-none tracking-[-0.04px] text-v2-text-text-base [font-variation-settings:'slnt'_0]">
-                        {language.t("session.share.popover.title")}
-                      </div>
-                      <div class="select-none text-[13px] font-normal leading-5 tracking-[-0.04px] text-v2-text-text-muted [font-variation-settings:'slnt'_0]">
-                        {shareUrl()
-                          ? language.t("session.share.popover.description.shared")
-                          : language.t("session.share.popover.description.unshared")}
-                      </div>
+                  <div class="flex w-full flex-col gap-1.5 px-0.5 pt-0.5">
+                    <div class="select-none text-[13px] font-medium leading-none tracking-[-0.04px] text-v2-text-text-base [font-variation-settings:'slnt'_0]">
+                      {language.t("session.share.popover.title")}
                     </div>
-                    <div class="flex w-full flex-col gap-2">
-                      <Show
-                        when={shareUrl()}
-                        fallback={
-                          <ButtonV2
-                            variant="neutral"
-                            class="w-full"
-                            onClick={shareSession}
-                            disabled={shareMutation.isPending}
-                          >
-                            {shareMutation.isPending
-                              ? language.t("session.share.action.publishing")
-                              : language.t("session.share.action.publish")}
-                          </ButtonV2>
-                        }
-                      >
-                        <div class="flex flex-col gap-2">
+                    <div class="select-none text-[13px] font-normal leading-5 tracking-[-0.04px] text-v2-text-text-muted [font-variation-settings:'slnt'_0]">
+                      {shareUrl()
+                        ? language.t("session.share.popover.description.shared")
+                        : language.t("session.share.popover.description.unshared")}
+                    </div>
+                  </div>
+                  <div class="flex w-full flex-col gap-2">
+                    <Show
+                      when={shareUrl()}
+                      fallback={
+                        <ButtonV2
+                          variant="neutral"
+                          class="w-full"
+                          onClick={shareSession}
+                          disabled={shareMutation.isPending}
+                        >
+                          {shareMutation.isPending
+                            ? language.t("session.share.action.publishing")
+                            : language.t("session.share.action.publish")}
+                        </ButtonV2>
+                      }
+                    >
+                      <div class="flex flex-col gap-2">
+                        <div
+                          class="flex h-8 w-full items-center gap-1.5 rounded-[7px] bg-[var(--mango-ground)] py-1 pl-2.5 pr-1.5 shadow-[var(--v2-elevation-button-neutral)]"
+                        >
                           <div
-                            class="flex h-8 w-full items-center gap-1.5 rounded-[7px] bg-[var(--mango-ground)] py-1 pl-2.5 pr-1.5 shadow-[var(--v2-elevation-button-neutral)]"
+                            class="min-w-0 flex-1 truncate select-text cursor-text text-[13px] font-normal leading-5 tracking-[-0.04px] text-v2-text-text-base [font-variation-settings:'slnt'_0]"
+                            onClick={selectShareUrlText}
                           >
-                            <div
-                              class="min-w-0 flex-1 truncate select-text cursor-text text-[13px] font-normal leading-5 tracking-[-0.04px] text-v2-text-text-base [font-variation-settings:'slnt'_0]"
-                              onClick={selectShareUrlText}
-                            >
-                              {shareUrl()}
-                            </div>
-                            <IconButtonV2
-                              type="button"
-                              size="small"
-                              variant="ghost-muted"
-                              icon={<IconV2 name="outline-copy" />}
-                              aria-label={language.t("session.share.copy.copyLink")}
-                              onClick={copyShareUrl}
-                            />
-                            <IconButtonV2
-                              type="button"
-                              size="small"
-                              variant="ghost-muted"
-                              icon={<IconV2 name="outline-square-arrow" />}
-                              aria-label={language.t("session.share.action.view")}
-                              onClick={viewShare}
-                              disabled={unshareMutation.isPending}
-                            />
+                            {shareUrl()}
                           </div>
-                          <div class="flex w-full">
-                            <ButtonV2
-                              variant="outline"
-                              class="w-full"
-                              onClick={unshareSession}
-                              disabled={unshareMutation.isPending}
-                            >
-                              {unshareMutation.isPending
-                                ? language.t("session.share.action.unpublishing")
-                                : language.t("session.share.action.unpublish")}
-                            </ButtonV2>
-                          </div>
+                          <IconButtonV2
+                            type="button"
+                            size="small"
+                            variant="ghost-muted"
+                            icon={<IconV2 name="outline-copy" />}
+                            aria-label={language.t("session.share.copy.copyLink")}
+                            onClick={copyShareUrl}
+                          />
+                          <IconButtonV2
+                            type="button"
+                            size="small"
+                            variant="ghost-muted"
+                            icon={<IconV2 name="outline-square-arrow" />}
+                            aria-label={language.t("session.share.action.view")}
+                            onClick={viewShare}
+                            disabled={unshareMutation.isPending}
+                          />
                         </div>
-                      </Show>
-                    </div>
-                  </Show>
+                        <div class="flex w-full">
+                          <ButtonV2
+                            variant="outline"
+                            class="w-full"
+                            onClick={unshareSession}
+                            disabled={unshareMutation.isPending}
+                          >
+                            {unshareMutation.isPending
+                              ? language.t("session.share.action.unpublishing")
+                              : language.t("session.share.action.unpublish")}
+                          </ButtonV2>
+                        </div>
+                      </div>
+                    </Show>
+                  </div>
                 </KobaltePopover.Content>
               </KobaltePopover.Portal>
             </KobaltePopover>
@@ -2115,57 +1891,37 @@ export function MessageTimeline(props: {
       <div
         class="absolute left-1/2 -translate-x-1/2 z-[60] pointer-events-none transition-all duration-200 ease-out"
         classList={{
-          "bottom-8": settings.general.newLayoutDesigns(),
-          "bottom-6": !settings.general.newLayoutDesigns(),
+          "bottom-8": true,
           "opacity-100 translate-y-0 scale-100": props.scroll.overflow && props.scroll.jump,
           "opacity-0 translate-y-2 pointer-events-none": !props.scroll.overflow || !props.scroll.jump,
-          "scale-[0.8]": (!props.scroll.overflow || !props.scroll.jump) && settings.general.newLayoutDesigns(),
-          "scale-95": (!props.scroll.overflow || !props.scroll.jump) && !settings.general.newLayoutDesigns(),
+          "scale-[0.8]": !props.scroll.overflow || !props.scroll.jump,
         }}
       >
-        <Show
-          when={settings.general.newLayoutDesigns()}
-          fallback={
-            <button
-              type="button"
-              aria-label={language.t("session.messages.jumpToLatest")}
-              class="pointer-events-auto flex items-center justify-center w-10 h-8 bg-transparent border-none cursor-pointer p-0 group"
-              onClick={props.onResumeScroll}
-            >
-              <div
-                class="flex items-center justify-center w-8 h-6 rounded-[6px] border border-border-weaker-base bg-[color-mix(in_srgb,var(--surface-raised-stronger-non-alpha)_80%,transparent)] backdrop-blur-[0.75px] transition-colors group-hover:border-[var(--border-weak-base)] group-hover:[--icon-base:var(--icon-hover)]"
-              >
-                <Icon name="arrow-down-to-line" size="small" />
-              </div>
-            </button>
-          }
+        <button
+          type="button"
+          aria-label={language.t("session.messages.jumpToLatest")}
+          class="pointer-events-auto flex items-center justify-center w-8 h-7 max-md:min-h-[44px] max-md:min-w-[44px] px-2 py-1.5 rounded-lg border-none cursor-pointer text-v2-text-text-base backdrop-blur-[2px]"
+          style={{
+            background: "color-mix(in srgb, var(--v2-background-bg-base) 92%, transparent)",
+            "box-shadow": "var(--v2-elevation-raised)",
+          }}
+          onClick={props.onResumeScroll}
         >
-          <button
-            type="button"
-            aria-label={language.t("session.messages.jumpToLatest")}
-            class="pointer-events-auto flex items-center justify-center w-8 h-7 max-md:min-h-[44px] max-md:min-w-[44px] px-2 py-1.5 rounded-lg border-none cursor-pointer text-v2-text-text-base backdrop-blur-[2px]"
-            style={{
-              background: "color-mix(in srgb, var(--v2-background-bg-base) 92%, transparent)",
-              "box-shadow": "var(--v2-elevation-raised)",
-            }}
-            onClick={props.onResumeScroll}
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
           >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M12 5v14" />
-              <path d="m19 12-7 7-7-7" />
-            </svg>
-          </button>
-        </Show>
+            <path d="M12 5v14" />
+            <path d="m19 12-7 7-7-7" />
+          </svg>
+        </button>
       </div>
       <ScrollView
         viewportRef={bindListRoot}
@@ -2187,27 +1943,10 @@ export function MessageTimeline(props: {
         <Show when={showHeader()}>
           <div
             data-session-title
-            classList={{
-              "sticky top-0 z-30": true,
-              "bg-[linear-gradient(to_bottom,var(--v2-background-bg-deep)_48px,transparent)]":
-                settings.general.newLayoutDesigns(),
-              "bg-[linear-gradient(to_bottom,var(--background-stronger)_48px,transparent)]":
-                !settings.general.newLayoutDesigns(),
-              "w-full": true,
-              "pb-4": true,
-              "pr-3": true,
-              "pl-2.5": settings.general.newLayoutDesigns(),
-              "pl-2 md:pl-4": !settings.general.newLayoutDesigns(),
-              "md:max-w-200 md:mx-auto 2xl:max-w-[1000px]": props.centered && !settings.general.newLayoutDesigns(),
-            }}
+            class="sticky top-0 z-30 bg-[linear-gradient(to_bottom,var(--v2-background-bg-deep)_48px,transparent)] w-full pb-4 pr-3 pl-2.5"
           >
             <div class="h-12 w-full flex items-center justify-between gap-2">
-              <div
-                classList={{
-                  "flex items-center gap-1 min-w-0 flex-1": true,
-                  "pr-3": !settings.general.newLayoutDesigns(),
-                }}
-              >
+              <div class="flex items-center gap-1 min-w-0 flex-1">
                 <div class="flex items-center min-w-0 flex-1 w-full">
                   <Show when={parentID()}>
                     <button
@@ -2235,12 +1974,7 @@ export function MessageTimeline(props: {
                       fallback={
                         <h1
                           data-slot="session-title-child"
-                          classList={{
-                            "truncate text-[13px] font-medium leading-4 tracking-[-0.04px] text-v2-text-text-base": true,
-                            "w-fit rounded-[6px] px-2 py-1 hover:bg-v2-overlay-simple-overlay-hover":
-                              settings.general.newLayoutDesigns(),
-                            "grow-1 min-w-0": !settings.general.newLayoutDesigns(),
-                          }}
+                          class="truncate text-[13px] font-medium leading-4 tracking-[-0.04px] text-v2-text-text-base w-fit rounded-[6px] px-2 py-1 hover:bg-v2-overlay-simple-overlay-hover"
                           onClick={openTitleEditor}
                         >
                           {childTitle()}
@@ -2254,17 +1988,8 @@ export function MessageTimeline(props: {
                         data-slot="session-title-child"
                         value={title.draft}
                         disabled={titleMutation.isPending}
-                        classList={{
-                          "block text-[13px] font-medium leading-4 tracking-[-0.04px] text-v2-text-text-base": true,
-                          "w-full flex-1 grow-1 min-w-0 pl-1 -ml-1 rounded-[6px]": !settings.general.newLayoutDesigns(),
-                          "field-sizing-content self-start rounded-[6px] px-2 py-1 ":
-                            settings.general.newLayoutDesigns(),
-                        }}
-                        style={{
-                          "--inline-input-shadow": settings.general.newLayoutDesigns()
-                            ? "none"
-                            : "var(--shadow-xs-border-select)",
-                        }}
+                        class="block text-[13px] font-medium leading-4 tracking-[-0.04px] text-v2-text-text-base field-sizing-content self-start rounded-[6px] px-2 py-1"
+                        style={{ "--inline-input-shadow": "none" }}
                         onInput={(event) => setTitle("draft", event.currentTarget.value)}
                         onKeyDown={(event) => {
                           event.stopPropagation()

@@ -64,5 +64,7 @@ export type APIError = Schema.Schema.Type<typeof APIError.Schema>
 export const ContextOverflowError = NamedError.create("ContextOverflowError", {
   message: Schema.String,
   responseBody: Schema.optional(Schema.String),
+  tokens: Schema.optional(NonNegativeInt),
+  context: Schema.optional(NonNegativeInt),
 })
 export const ContentFilterError = NamedError.create("ContentFilterError", { message: Schema.String })

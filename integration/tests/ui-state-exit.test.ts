@@ -6,12 +6,12 @@
 // Fake engine, no GPU. `off-screen bun test --cwd integration tests/ui-state-exit.test.ts`, after `cargo build -p mango-code
 // -p engine` in app/ and `app\scripts\build-agent.ps1`.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { b64, removeRoot, start, waitUntil, type Environment } from "./environment";
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "mango-ui-state-exit-"));
 const site = path.join(base, "quit-site");
@@ -27,17 +27,11 @@ afterEach(() => {
   env = undefined;
 });
 
+afterAll(() => removeRoot(base));
+
 const stateFile = () => path.join(env!.data, "ui-state.json");
 const drafts = () => Object.values<string>(JSON.parse(fs.readFileSync(stateFile(), "utf8")).drafts);
 const composer = (e: Page) => e.evaluate(`document.querySelector('[contenteditable="true"]')?.innerText ?? null`) as Promise<string | null>;
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await (async () => condition())().catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(100);
-  }
-}
 
 const type = (e: Page, text: string) =>
   e.evaluate(`(() => { const el = document.querySelector('[contenteditable="true"]'); el.focus(); document.execCommand('insertText', false, ${JSON.stringify(text)}); })()`);
@@ -49,8 +43,7 @@ test("a change made a moment before «Quit» is on the disk when the app has gon
 
   const { MangoCode, find } = await import("../client/mango-code");
   const id = await new MangoCode((await find(env.data))!).createSession(site, { title: "quit" });
-  const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(site))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-  await p.send("Page.navigate", { url: `${env.agent}/${b64}/session/${id}` });
+  await p.send("Page.navigate", { url: `${env.agent}/${b64(site)}/session/${id}` });
   await waitUntil(() => p!.evaluate(`!!document.querySelector('[contenteditable="true"]')`), "the composer");
 
   // The page's own timer, the one that sends a change a moment after it, is out of the way: what reaches the disk now
@@ -74,7 +67,7 @@ test("a change made a moment before «Quit» is on the disk when the app has gon
   await waitUntil(() => service().pid === e.app.pid, "the new app's service file", 120_000);
   e.agent = service().agent;
   p = await windowPage(e.cdp!, e.agent);
-  await p.send("Page.navigate", { url: `${e.agent}/${b64}/session/${id}` });
+  await p.send("Page.navigate", { url: `${e.agent}/${b64(site)}/session/${id}` });
   await waitUntil(async () => (await composer(p!)) === "kept by the first request and by the quit", "the draft in the composer");
 }, 400_000);
 
@@ -85,8 +78,7 @@ test("a change made a moment before the models folder moves is on the disk when 
 
   const { MangoCode, find } = await import("../client/mango-code");
   const id = await new MangoCode((await find(env.data))!).createSession(site, { title: "move" });
-  const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(site))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-  await p.send("Page.navigate", { url: `${env.agent}/${b64}/session/${id}` });
+  await p.send("Page.navigate", { url: `${env.agent}/${b64(site)}/session/${id}` });
   await waitUntil(() => p!.evaluate(`!!document.querySelector('[contenteditable="true"]')`), "the composer");
 
   await p.evaluate(`window.setTimeout = () => 0`);

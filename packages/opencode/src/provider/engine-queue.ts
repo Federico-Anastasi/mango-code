@@ -1,7 +1,10 @@
-// mango-code: the local engine has a single slot: one request at a time, the others wait their turn in the
-// order they arrived. Here the server keeps track of which conversations have a request to the engine, so the
-// page knows who the numbers of the speed route are for and who is waiting. Between one step and the next (a
-// tool running) the conversation has no request: the engine is free for another.
+// mango-code: the server keeps track of which conversations have a request to the engine, so the page knows who the
+// numbers of the speed route are for and who is waiting. It counts the oldest request as the one being served: an
+// engine with several slots serves more than one at a time, and this list does not know it. Between one step and the next
+// (a tool running) the conversation has no request: the engine is free for another.
+
+import { speedChanged } from "./engine-speed-changes"
+import { forgetLive } from "./engine-timings"
 
 export type EngineRequest = {
   /** The conversation the user sees: for a sub-agent, the one it started from. */
@@ -29,8 +32,11 @@ export function enqueueEngineRequest(
     requestSessionID: sessionID,
     since: options.now ?? Date.now(),
   })
+  speedChanged()
   return () => {
     entries = entries.filter((entry) => entry.id !== id)
+    if (entries.length === 0) forgetLive()
+    speedChanged()
   }
 }
 

@@ -14,7 +14,7 @@ nvml-wrapper = "0.13.0"
 minijinja = { version = "3", features = ["loop_controls", "preserve_order", "serde"] }
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 raw-cpuid = "11"
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Storage_FileSystem", "Win32_System_Performance", "Win32_System_SystemInformation"] }
+windows = { version = "0.58", features = ["Wdk_System_SystemServices", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Rpc", "Win32_System_SystemInformation", "Win32_System_Variant", "Win32_System_Wmi"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

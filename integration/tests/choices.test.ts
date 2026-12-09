@@ -8,18 +8,10 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { start, waitUntil, type Environment } from "./environment";
 
 let env: Environment;
 let p: Page;
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
 
 const get = async (route: string) => (await fetch(`${env.engine}/control/${route}`)).json();
 const state = () => get("state");
@@ -126,9 +118,9 @@ test("the computer's choices are saved and read back", async () => {
   expect(await ask(`computer.setSmallModels("all")`)).toBe("ok");
   expect((await get("computer")).small_models).toBe("all");
   expect(await ask(`computer.setSmallModels("one")`)).toBe("ok");
-  // A card left out of the models, if this PC has one that can be.
+  // A card left out of the models: the made-up computer has one that can be.
   const card = ((await get("computer")).gpus as any[]).find((g) => g.used && !g.note);
-  if (!card) return;
+  expect(card, "the made-up computer has a card the models use").toBeDefined();
   expect(await ask(`computer.setGpuUsed(${JSON.stringify(card.name)}, false)`)).toBe("ok");
   expect(((await get("computer")).gpus as any[]).find((g) => g.name === card.name).used).toBe(false);
   expect(saved().computer.unused_gpus).toEqual([card.name]);

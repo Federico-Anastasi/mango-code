@@ -14,7 +14,6 @@
   },
   "scripts": {
     "typecheck": "tsgo -b",
-    "typecheck:e2e": "tsgo -p e2e/tsconfig.json",
     "start": "vite",
     "dev": "vite",
     "build": "vite build",
@@ -23,13 +22,7 @@
     "test:unit": "bun test --timeout 30000 --conditions=solid --only-failures --preload ../ui/test/solid-jsx.ts --preload ./happydom.ts ./src",
     "test:browser": "bun test --timeout 30000 --conditions=browser --preload ../ui/test/solid-jsx.ts --preload ./happydom.ts ./test-browser",
     "test:components": "bun test --timeout 30000 --conditions=browser --preload ./test-components/solid-dom.ts --preload ./happydom.ts ./test-components",
-    "test:unit:watch": "bun test --conditions=solid --watch --preload ../ui/test/solid-jsx.ts --preload ./happydom.ts ./src",
-    "test:e2e": "playwright test",
-    "test:e2e:local": "playwright test",
-    "test:e2e:ui": "playwright test --ui",
-    "test:e2e:report": "playwright show-report e2e/playwright-report",
-    "test:stability": "bun test ./e2e/performance/unit/visual-stability.test.ts && playwright test --config e2e/performance/timeline-stability/playwright.config.ts",
-    "test:bench": "bun test ./e2e/performance/unit && playwright test --config e2e/performance/playwright.config.ts"
+    "test:unit:watch": "bun test --conditions=solid --watch --preload ../ui/test/solid-jsx.ts --preload ./happydom.ts ./src"
   },
   "license": "MIT",
   "devDependencies": {
@@ -49,7 +42,6 @@
     "vite-plugin-solid": "catalog:"
   },
   "dependencies": {
-    "@corvu/drawer": "catalog:",
     "@dnd-kit/abstract": "0.5.0",
     "@dnd-kit/dom": "0.5.0",
     "@dnd-kit/helpers": "0.5.0",
@@ -80,7 +72,6 @@
     "@solidjs/router": "catalog:",
     "@tanstack/solid-query": "5.91.4",
     "@tanstack/solid-virtual": "catalog:",
-    "@thisbeyond/solid-dnd": "0.7.5",
     "diff": "catalog:",
     "effect": "catalog:",
     "fuzzysort": "catalog:",

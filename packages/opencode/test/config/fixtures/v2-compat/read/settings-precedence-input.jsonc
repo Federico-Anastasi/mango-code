@@ -1,6 +1,4 @@
 {
-  "snapshot": false,
-  "snapshots": true,
   "attachment": { "image": { "max_width": 640 } },
   "media": { "image": { "max_width": 1920 } },
   "subagent_depth": 1,

@@ -5,12 +5,11 @@ import * as Observability from "@opencode-ai/core/observability"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Database } from "@opencode-ai/core/database/database"
 import { Auth } from "@/auth"
-import { Account } from "@/account/account"
 import { Config } from "@/config/config"
 import { Git } from "@/git"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Storage } from "@/storage/storage"
-import { Snapshot } from "@/snapshot"
+import { FileBackup } from "@/file-backup"
 import { Plugin } from "@/plugin"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 import { Provider } from "@/provider/provider"
@@ -31,7 +30,6 @@ import { SessionSummary } from "@/session/summary"
 import { SessionPrompt } from "@/session/prompt"
 import { Instruction } from "@/session/instruction"
 import { LLM } from "@/session/llm"
-import { LSP } from "@/lsp/lsp"
 import { MCP } from "@/mcp"
 import { McpAuth } from "@/mcp/auth"
 import { Command } from "@/command"
@@ -43,7 +41,6 @@ import { Project } from "@/project/project"
 import { Vcs } from "@/project/vcs"
 import { Workspace } from "@/control-plane/workspace"
 import { Worktree } from "@/worktree"
-import { Installation } from "@/installation"
 import { SessionShare } from "@/share/session"
 import { Npm } from "@opencode-ai/core/npm"
 import { memoMap } from "@opencode-ai/core/effect/memo-map"
@@ -60,11 +57,10 @@ export const AppLayer = AppNodeBuilderV1.build(
     FSUtil.node,
     Database.node,
     Auth.node,
-    Account.node,
     Config.node,
     Git.node,
     Storage.node,
-    Snapshot.node,
+    FileBackup.node,
     Plugin.node,
     ModelsDev.node,
     Provider.node,
@@ -89,7 +85,6 @@ export const AppLayer = AppNodeBuilderV1.build(
     SessionPrompt.node,
     Instruction.node,
     LLM.node,
-    LSP.node,
     MCP.node,
     McpAuth.node,
     Command.node,
@@ -101,8 +96,7 @@ export const AppLayer = AppNodeBuilderV1.build(
     Vcs.node,
     Workspace.node,
     Worktree.node,
-    Installation.node,
-    SessionShare.node,
+      SessionShare.node,
   ]),
 ).pipe(Layer.provideMerge(AppNodeBuilderV1.build(Ripgrep.node)), Layer.provideMerge(Observability.layer))
 

@@ -18,9 +18,6 @@ Use in user lists and headers.
 ### Behavior
 - Uses grapheme-aware fallback rendering.
 
-### Accessibility
-- TODO: provide alt text when using images; currently image is decorative.
-
 ### Theming/tokens
 - Uses \`data-component="avatar"\` with size and image state attributes.
 

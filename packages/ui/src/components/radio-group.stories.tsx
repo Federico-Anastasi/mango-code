@@ -19,9 +19,6 @@ Use for view toggles or mode selection.
 ### Behavior
 - Maps options to segmented items and manages selection.
 
-### Accessibility
-- TODO: confirm role/aria attributes from Kobalte SegmentedControl.
-
 ### Theming/tokens
 - Uses \`data-component="radio-group"\` with size/pad data attributes.
 

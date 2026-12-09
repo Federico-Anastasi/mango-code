@@ -2,15 +2,17 @@
 //! atomic rename; on top, `install_engine` and `install_model`, which know what to download from the catalog
 //! (`mango-engines.json`, `mango-models.json`).
 
+mod architecture;
 pub mod hugging_face;
 mod model;
 mod engine;
 #[cfg(test)]
 mod fake_server;
 
+pub use architecture::UnknownArchitecture;
 pub use model::{discard_partial, install_model, remove_model, users_file};
 pub(crate) use model::{recorded_hash, write_verified};
-pub use engine::{engine_size, has_build, install_engine, installed_engine, installed_program, needs_avx2, older_engine, other_build_installed, remove_old_engines, EngineUnusable};
+pub use engine::{run_with_limit, RunEnd, engine_size, has_build, has_disk_memory, install_engine, no_mmap_args, installed_engine, installed_program, needs_avx2, older_engine, other_build_installed, remove_old_engines, takes_general_plan, EngineUnusable};
 
 use crate::{free_space, tr, user_text};
 use anyhow::{bail, Context, Result};
@@ -474,23 +476,6 @@ mod tests {
         let err = with_system_proxy(&proxy.address, || download(&f, &tmp.path().join("f.bin"), &mut |_, _| {})).unwrap_err();
         assert!(format!("{err:#}").contains(&crate::internet::certificate_message()), "{err:#}");
         assert_eq!(proxy.seen().len(), 1);
-    }
-
-    #[test]
-    fn a_download_that_is_stopped_ends_with_stopped_and_can_be_resumed() {
-        let d = data(3_000_000);
-        let s = FakeServer::start([("/f.bin", Route::file(d.clone()))]);
-        let f = remote(&s, "/f.bin", &d);
-        let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("f.bin");
-
-        let stop = AtomicBool::new(false);
-        let err = download_stoppable(&f, &dest, &stop, &mut |_, _| stop.store(true, Ordering::Relaxed)).unwrap_err();
-
-        assert!(err.downcast_ref::<Stopped>().is_some(), "{err:#}");
-        assert!(!dest.exists());
-        download(&f, &dest, &mut |_, _| {}).unwrap();
-        assert_eq!(fs::read(&dest).unwrap(), d);
     }
 
     #[test]

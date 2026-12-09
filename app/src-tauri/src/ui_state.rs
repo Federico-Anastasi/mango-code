@@ -251,12 +251,23 @@ impl UiState {
         }
     }
 
+    /// The theme the user chose, for the window and its first page; `None` is Windows' own (or a state that cannot be read).
+    pub fn theme(&self) -> Option<tauri::Theme> {
+        match self.loaded().ok()?.data.lock().unwrap().entries.get(THEME_KEY)?.as_str() {
+            "light" => Some(tauri::Theme::Light),
+            "dark" => Some(tauri::Theme::Dark),
+            _ => None,
+        }
+    }
+
     /// The color scheme the page last saved, as a script for the page to run before its own: the page's storage of this
     /// origin may be empty (another port), and the script that paints the page cannot wait for the app's answer. Nothing
     /// when the state cannot be read yet or holds no color scheme: the page reports that itself.
     pub fn seed_script(&self) -> Option<String> {
-        let data = self.loaded().ok()?.data.lock().unwrap();
-        let scheme = data.entries.get(THEME_KEY).filter(|v| matches!(v.as_str(), "light" | "dark"))?;
+        let scheme = match self.theme()? {
+            tauri::Theme::Light => "light",
+            _ => "dark",
+        };
         Some(format!("try {{ localStorage.setItem({}, {}) }} catch (_) {{}}", serde_json::to_string(THEME_KEY).ok()?, serde_json::to_string(scheme).ok()?))
     }
 
@@ -537,6 +548,12 @@ pub async fn ui_state_apply(app: AppHandle, ops: Vec<Op>) -> Result<(), BridgeEr
     let theme = blocking(move || state.apply(ops)).await.map_err(|e| shown(&app, "io", "the interface's state was not saved", e))?;
     if theme {
         crate::seed::refresh(&app);
+        // Called from the window's thread `set_theme` would stop it: this command runs elsewhere (async).
+        if let Some(window) = crate::main_window(&app) {
+            if let Err(e) = window.set_theme(app.state::<UiState>().theme()) {
+                eprintln!("Window theme not set: {e}");
+            }
+        }
     }
     Ok(())
 }
@@ -1029,16 +1046,26 @@ mod tests {
     fn the_wait_for_the_writes_ends_when_none_is_running_or_after_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let ui = state(dir.path());
-        assert!(ui.settled(Duration::from_millis(10)), "nothing read yet");
+        // An answer comes at once when no write is running, so the long limit costs nothing; the short one is for the writes that hold the state.
+        assert!(ui.settled(Duration::from_secs(5)), "nothing read yet");
         ui.apply(vec![set("a", "1")]).unwrap();
-        assert!(ui.settled(Duration::from_millis(10)));
+        assert!(ui.settled(Duration::from_secs(5)));
         let writing = ui.loaded().unwrap().data.lock().unwrap();
         assert!(!ui.settled(Duration::from_millis(60)), "a write holds the state");
         drop(writing);
         let blob = ui.loaded().unwrap().blob_writes.lock().unwrap();
         assert!(!ui.settled(Duration::from_millis(60)), "an attachment is being written");
         drop(blob);
-        assert!(ui.settled(Duration::from_millis(10)));
+        assert!(ui.settled(Duration::from_secs(5)));
+    }
+    #[test]
+    fn the_theme_of_the_window_is_the_one_chosen_and_windows_own_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(state(dir.path()).theme(), None);
+        for (saved, theme) in [("dark", Some(tauri::Theme::Dark)), ("light", Some(tauri::Theme::Light)), ("system", None), ("pink", None)] {
+            state(dir.path()).apply(vec![set(THEME_KEY, saved)]).unwrap();
+            assert_eq!(state(dir.path()).theme(), theme, "{saved}");
+        }
     }
     #[test]
     fn the_page_is_given_its_color_scheme_before_it_loads_and_nothing_else() {

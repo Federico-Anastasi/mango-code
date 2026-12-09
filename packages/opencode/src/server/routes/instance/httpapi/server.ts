@@ -4,7 +4,6 @@ import { HttpMiddleware, HttpRouter, HttpServer, HttpServerResponse } from "effe
 import * as Socket from "effect/unstable/socket/Socket"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import * as Observability from "@opencode-ai/core/observability"
-import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
 import { Auth } from "@/auth"
 import { BackgroundJob } from "@/background/job"
@@ -15,8 +14,6 @@ import { Env } from "@/env"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Format } from "@/format"
 import { Git } from "@/git"
-import { Installation } from "@/installation"
-import { LSP } from "@/lsp/lsp"
 import { MCP } from "@/mcp"
 import { McpAuth } from "@/mcp/auth"
 import { Permission } from "@/permission"
@@ -42,7 +39,7 @@ import { Todo } from "@/session/todo"
 import { SessionShare } from "@/share/session"
 import { Skill } from "@/skill"
 import { Discovery } from "@/skill/discovery"
-import { Snapshot } from "@/snapshot"
+import { FileBackup } from "@/file-backup"
 import { Storage } from "@/storage/storage"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
@@ -74,7 +71,7 @@ import {
   VOICE_LIVE_START_PATH,
   voiceLiveEffect,
 } from "@/server/shared/voice"
-import { ENGINE_SPEED_PATH, engineSpeedEffect } from "@/server/shared/engine-speed"
+import { ENGINE_SPEED_PATH, announceEngineSpeed, engineSpeedEffect } from "@/server/shared/engine-speed"
 import { SESSION_WORK_PATH, sessionWorkEffect } from "@/server/shared/session-work"
 import { FOLDERS_PATH, foldersEffect } from "@/server/shared/mango-folders"
 import { PROJECT_SERVERS_PATH, projectServersEffect } from "@/server/shared/mango-project-servers"
@@ -83,6 +80,7 @@ import { HARNESS_PATH, harnessEffect } from "@/server/shared/mango-harness"
 import { LANGUAGE_PATH, languageEffect } from "@/server/shared/mango-language"
 import { FOLDER_PATH, projectFolderEffect } from "@/server/shared/mango-project-folder"
 import { CONTROL_ROUTES, controlEffect } from "@/server/shared/mango-control"
+import { startMangoStateFeed } from "@/server/shared/mango-state-feed"
 import { REWRITE_PATH, rewriteEffect } from "@/server/shared/mango-image-rewrite"
 import { QUIET_PATH, RELOAD_PATH, makeReload } from "@/server/shared/mango-reload"
 import { TEAM_STOP_PATH, teamStopEffect } from "@/server/shared/mango-team"
@@ -116,7 +114,6 @@ import { ptyConnectHandlers, ptyHandlers } from "./handlers/pty"
 import { questionHandlers } from "./handlers/question"
 import { sessionHandlers } from "./handlers/session"
 import { syncHandlers } from "./handlers/sync"
-import { tuiHandlers } from "./handlers/tui"
 import { handlers } from "@opencode-ai/server/handlers"
 import { buildLocationServiceMap, LocationServiceMap } from "@opencode-ai/core/location-services"
 import { layer as locationLayer } from "@opencode-ai/server/location"
@@ -185,7 +182,6 @@ const instanceApiRoutes = HttpApiBuilder.layer(InstanceHttpApi).pipe(
     providerHandlers,
     sessionHandlers,
     syncHandlers,
-    tuiHandlers,
     workspaceHandlers,
   ]),
 )
@@ -225,8 +221,20 @@ const engineSpeedRoute = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const database = yield* Database.Service
     yield* router.add("GET", ENGINE_SPEED_PATH, () => engineSpeedEffect(database))
+    yield* Effect.acquireRelease(
+      Effect.sync(() => announceEngineSpeed(database)),
+      (stop) => Effect.sync(stop),
+    )
   }),
 ).pipe(Layer.provide(authOnlyRouterLayer))
+
+// mango-code: the app's announcements of the model state, on the event stream (see shared/mango-state-feed.ts).
+const stateFeedLayer = Layer.effectDiscard(
+  Effect.acquireRelease(
+    Effect.sync(() => startMangoStateFeed()),
+    (stop) => Effect.sync(stop),
+  ),
+)
 
 // mango-code: model working time per step (see shared/session-work.ts).
 const sessionWorkRoute = HttpRouter.use((router) =>
@@ -353,13 +361,12 @@ const app = LayerNode.group([
   FSUtil.node,
   Database.node,
   Auth.node,
-  Account.node,
   Config.node,
   Env.node,
   Git.node,
   Ripgrep.node,
   Storage.node,
-  Snapshot.node,
+  FileBackup.node,
   Plugin.node,
   ModelsDev.node,
   Provider.node,
@@ -385,7 +392,6 @@ const app = LayerNode.group([
   SessionPrompt.node,
   Instruction.node,
   LLM.node,
-  LSP.node,
   MCP.node,
   McpAuth.node,
   Command.node,
@@ -396,7 +402,6 @@ const app = LayerNode.group([
   Vcs.node,
   Workspace.node,
   Worktree.node,
-  Installation.node,
   SessionShare.node,
   InstanceStore.node,
   httpClient,
@@ -420,6 +425,7 @@ export function createRoutes(
     docRoute,
     voiceRoute,
     engineSpeedRoute,
+    stateFeedLayer,
     sessionWorkRoute,
     foldersRoute,
     settingsRoute,
@@ -460,7 +466,7 @@ export function createRoutes(
     // Must stay last: layers provided later in this pipe build beneath earlier ones,
     // so Observability must come after every service graph. Otherwise eagerly forked
     // fibers (e.g. the ModelsDev background refresh) capture Effect's default stdout
-    // logger and corrupt the TUI (#34730).
+    // logger and write over the terminal output.
     Layer.provideMerge(Observability.layer),
   )
 }

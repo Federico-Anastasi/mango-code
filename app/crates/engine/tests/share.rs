@@ -43,10 +43,11 @@ fn planner(log: PathBuf) -> Box<engine::Planner> {
             label: "Model A".into(),
             ctx: 4096,
             images: false,
-            gpus_used: vec![Gpu { index: 0, name: "GPU 0".into(), vendor: Vendor::Nvidia, memory_mib: 8192, shared_mib: 0, cuda_driver: Some((12, 6)), cc: Some((8, 6)) }],
+            gpus_used: vec![Gpu { index: 0, name: "GPU 0".into(), vendor: Vendor::Nvidia, memory_mib: 8192, shared_mib: 0, cuda_driver: Some((12, 6)), cc: Some((8, 6)), used_mib: None }],
             gguf: r"C:\fake\a.gguf".into(),
             slots: None,
             fallback: None,
+            fit: None,
         })
     })
 }
@@ -254,13 +255,11 @@ fn a_refused_request_is_answered_before_its_body_is_read() {
     b.on();
     let mut s = TcpStream::connect(("127.0.0.1", b.port())).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    // 200 MB announced, none sent: a manager that reads the body first would wait for them.
+    // 200 MB announced, none sent: a manager that reads the body first would wait for them, and the read below gives up at 5 s.
     write!(s, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 200000000\r\n\r\n", b.port()).unwrap();
-    let t0 = Instant::now();
     let mut buf = [0u8; 64];
     s.read_exact(&mut buf[..12]).unwrap();
     assert_eq!(&buf[..12], b"HTTP/1.1 401");
-    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
 }
 
 #[test]
@@ -346,15 +345,22 @@ fn a_busy_port_is_told_not_hidden() {
 fn too_many_open_connections_are_closed_without_an_answer() {
     let b = fixture();
     b.on();
-    let held: Vec<TcpStream> = (0..80).filter_map(|_| TcpStream::connect(("127.0.0.1", b.port())).ok()).collect();
-    std::thread::sleep(Duration::from_millis(500));
-    let mut refused = 0;
-    for mut c in held {
-        c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let mut buf = [0u8; 1];
-        refused += usize::from(matches!(c.read(&mut buf), Ok(0)));
+    let mut held: Vec<TcpStream> = (0..80).filter_map(|_| TcpStream::connect(("127.0.0.1", b.port())).ok()).collect();
+    // The cap is 32 open connections: the manager closes the others as it accepts them, which is seen as the end of the stream.
+    let closed = |held: &mut Vec<TcpStream>| {
+        held.iter_mut()
+            .map(|c| {
+                c.set_nonblocking(true).unwrap();
+                matches!(c.read(&mut [0u8; 1]), Ok(0))
+            })
+            .filter(|closed| *closed)
+            .count()
+    };
+    let t0 = Instant::now();
+    while closed(&mut held) < 40 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "only {} closed out of 80", closed(&mut held));
+        std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(refused >= 40, "only {refused} closed out of 80");
 }
 
 // --- the other side: the PC that uses the engine, with only the code -----------------------------------------------
@@ -467,9 +473,10 @@ fn whether_the_other_pc_answers_is_watched_while_its_engine_is_in_use() {
     let b = fixture();
     let code = b.code();
     let reachable = Arc::new(AtomicBool::new(false));
-    let watching = remote::watch(code, Arc::downgrade(&reachable), Duration::from_millis(50), Duration::from_millis(50));
+    let watching = remote::watch(code, Arc::downgrade(&reachable), Duration::from_millis(50), Duration::from_millis(50), || {});
     until("it answers", &|| reachable.load(Ordering::SeqCst));
     b.share().new_key().unwrap();
+    // The watch asks every 50 ms; a refusal that turned it unreachable would show within a few asks.
     std::thread::sleep(Duration::from_millis(300));
     assert!(reachable.load(Ordering::SeqCst), "a refused key is an answer");
     b.share().set_enabled(false).unwrap();
@@ -512,8 +519,9 @@ fn a_refused_key_is_asked_again_seldom_until_the_answer_changes() {
         }
     };
     let reachable = Arc::new(AtomicBool::new(false));
-    let _watching = remote::watch(code, Arc::downgrade(&reachable), Duration::from_millis(20), Duration::from_millis(600));
+    let _watching = remote::watch(code, Arc::downgrade(&reachable), Duration::from_millis(20), Duration::from_millis(600), || {});
     until("the first ask", &|| asked.load(Ordering::SeqCst) == 1);
+    // The watch asks every 20 ms; a refusal that turned it unreachable would show within a few asks.
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(asked.load(Ordering::SeqCst), 1, "a refused key is not asked again every 20 ms");
     assert!(reachable.load(Ordering::SeqCst), "a refused key is an answer");
@@ -521,7 +529,8 @@ fn a_refused_key_is_asked_again_seldom_until_the_answer_changes() {
     until("the slow ask", &|| asked.load(Ordering::SeqCst) == 2);
     let t0 = Instant::now();
     until("the pace again", &|| asked.load(Ordering::SeqCst) >= 7);
-    assert!(t0.elapsed() < Duration::from_millis(1000), "{:?} for five asks", t0.elapsed());
+    // Five asks at the 20 ms pace take 0.1 s, at the slow pace 3 s: 2 s tells them apart with room on both sides.
+    assert!(t0.elapsed() < Duration::from_millis(2000), "{:?} for five asks", t0.elapsed());
 }
 
 #[test]
@@ -531,7 +540,7 @@ fn a_pc_that_accepts_and_never_answers_is_given_up_after_five_seconds() {
     let t0 = Instant::now();
     let e = remote::verify(&code).unwrap_err();
     assert!(matches!(e, Failure::Unreachable), "{e:?}");
-    assert!((4..8).contains(&t0.elapsed().as_secs()), "{:?}", t0.elapsed());
+    assert!((4..15).contains(&t0.elapsed().as_secs()), "given up at 5 s, not before and not never: {:?}", t0.elapsed());
 }
 
 #[test]

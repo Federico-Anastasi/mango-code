@@ -1,8 +1,9 @@
-// mango-code: the model, the downloads and the catalog of the app, read from the agent, and the
+// mango-code: the model, the downloads and the catalog of the app, as the agent tells them, and the
 // messages that wait for the model. One for the whole interface: the bar, the Home, the composer, the menus and the
-// status line show the same state, read every second while something is changing and every five seconds otherwise.
-// It is the only reader of `/mango/state`, `/mango/models` and `/mango/computer`. Without the app behind (an agent
-// started by hand) the routes answer 503 and nothing of this is shown.
+// status line show the same state. The app announces each change of it on the agent's event stream (`mango.state`); the
+// state is read once when the stream connects, and after a command that needs the answer. It is the only reader of
+// `/mango/state`, `/mango/models` and `/mango/computer`. Without the app behind (an agent started by hand) the routes
+// answer 503 and nothing of this is shown.
 import { batch, createEffect, createRoot, createSignal, onCleanup, untrack } from "solid-js"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { usePlatform, type Platform } from "@/context/platform"
@@ -22,27 +23,36 @@ import { Identifier } from "@/utils/id"
 import { createPictureEngine } from "@/utils/mango-picture-engine"
 import {
   becameReady,
+  arrivalsStep,
   canSend,
   conversationModel,
+  downloadedModels,
   newer,
   parseCatalog,
   parseComputer,
   parseImageModels,
   parseState,
-  pollDelay,
+  type Arrival,
   type CatalogEntry,
   type Computer,
   type ImageModels,
   type MangoState,
+  type Watched,
 } from "@/utils/mango-state"
 import { onWhere } from "@/components/mango-text"
 
 /** Reads in a row without an answer after which the state is no longer shown: it would be old. */
 const MAX_FAILURES = 3
+/** A catalog or a computer that did not read is read again after this long, doubled at each miss up to the last, if no
+ * announcement has made it come first. */
+const RETRY_READ_MS = 5000
+const RETRY_READ_MOST_MS = 300_000
 /** Tries for the waiting messages of a conversation, one at each read of the state, before they say they did not leave. */
 export const MAX_TRIES = 3
 /** How long a waiting message may take to reach the agent before the try counts as failed. */
 const SEND_TIMEOUT_MS = 60_000
+/** A try that failed is followed by a read of the state after this long: the next try goes with that read. */
+const RETRY_SEND_MS = 2000
 
 let pending: ReturnType<typeof createPending> | undefined
 let reader: ReturnType<typeof createReader> | undefined
@@ -69,8 +79,15 @@ const picturesOwed = {
   },
 }
 
-/** A sentence of the app for the user: what it answered when it refused. */
-export class MangoRefusal extends Error {}
+/** A sentence of the app for the user: what it answered when it refused, and the kind of refusal it named (`error.type`). */
+export class MangoRefusal extends Error {
+  constructor(
+    message: string,
+    readonly kind?: string,
+  ) {
+    super(message)
+  }
+}
 
 type Agent = { url: string; http: { username?: string; password?: string } }
 
@@ -88,17 +105,22 @@ async function call(agent: Agent, path: string, init?: { method?: string; body?:
   })
   const body = await response.json().catch(() => undefined)
   if (response.ok) return body
-  const message = (body as { error?: { message?: unknown } } | undefined)?.error?.message
-  if (typeof message === "string" && message) throw new MangoRefusal(message)
+  const refused = (body as { error?: { message?: unknown; type?: unknown } } | undefined)?.error
+  if (typeof refused?.message === "string" && refused.message)
+    throw new MangoRefusal(refused.message, typeof refused.type === "string" ? refused.type : undefined)
   throw new Error(`${response.status}`)
 }
 
+/** Tells `handler` each event of the agent's stream (its type and properties) until the returned function is called. */
+type Listen = (handler: (type: string, properties: unknown) => void) => () => void
+
 /**
- * The state, the catalog and the computer as the agent tells them, read in a loop until its owner is disposed. An answer
- * older than the one shown is left out; after `MAX_FAILURES` reads without an answer nothing is shown; the catalog and
- * the computer are read again when the catalog's revision changes, and at every read until they have come.
+ * The state, the catalog and the computer as the agent tells them, until its owner is disposed. The state comes as the
+ * app announces it (`listen`: the agent's event stream) and is read once when the stream connects. An answer older than the
+ * one shown is left out; after `MAX_FAILURES` reads without an answer, or when the agent says the app's stream was cut,
+ * nothing is shown; the catalog and the computer are read when the catalog's revision changes, and again until they have come.
  */
-export function createReader(agent: () => Agent) {
+export function createReader(agent: () => Agent, listen?: Listen) {
   const [state, setState] = createSignal<MangoState>()
   const [catalog, setCatalog] = createSignal<CatalogEntry[]>()
   const [computer, setComputer] = createSignal<Computer>()
@@ -115,13 +137,39 @@ export function createReader(agent: () => Agent) {
   // The model asked with «use», while the app answers.
   const [asked, setAsked] = createSignal<string>()
   const [failures, setFailures] = createSignal(0)
+  // The downloads seen on their way, and what arrived from them: the interface says it once, whatever page it is on.
+  const watched = new Map<string, Watched>()
+  const [arrivals, setArrivals] = createSignal<Arrival[]>([])
+  const watch = (catalogRead: boolean) => {
+    const shown = state()
+    if (!shown) return
+    const arrived = arrivalsStep(watched, shown, catalog(), catalogRevision, catalogRead)
+    if (arrived.length) setArrivals((list) => [...list, ...arrived])
+  }
   // A read went unanswered since the state shown: the app may have started again, its revision counting from zero.
   let gap = false
   let catalogRevision: number | undefined
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let reading = false
+  // the revision of the catalog being read, so that announcements of the same one do not start the read again
+  let catalogReading: number | undefined
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let retryMs = RETRY_READ_MS
   let stopped = false
-  const hidden = () => typeof document !== "undefined" && document.visibilityState === "hidden"
+  // A page that is leaving (a reload, another address) cuts the reads in flight: that is not a failure to tell.
+  let leaving = false
+  const leave = () => {
+    leaving = true
+  }
+  window.addEventListener("pagehide", leave)
+  // The seconds of a load are those of the last state: the page counts on with its own clock until the next one.
+  let counting: ReturnType<typeof setInterval> | undefined
+  const count = (next: MangoState) => {
+    clearInterval(counting)
+    if (next.model.phase !== "loading" || stopped) return
+    counting = setInterval(
+      () => setState((shown) => (shown?.model.phase === "loading" ? { ...shown, model: { ...shown.model, seconds: shown.model.seconds + 1 } } : shown)),
+      1000,
+    )
+  }
 
   const apply = (next: MangoState) => {
     const shown = state()
@@ -129,15 +177,15 @@ export function createReader(agent: () => Agent) {
     gap = false
     batch(() => {
       const model = next.model
-      const ended = (model.phase === "ready" || model.phase === "failed") && model.model
-      const active = next.downloads.filter((d) => d.state === "active").map((d) => d.model)
       const seen = downloaded()
-      const kept = [...new Set([...seen, ...active])].filter((key) => key !== ended)
+      const kept = downloadedModels(seen, next)
       if (kept.length !== seen.size || kept.some((key) => !seen.has(key))) setDownloaded(new Set(kept))
       if (becameReady(shown, next)) setJustReady(true)
       if (model.phase !== "ready") setJustReady(false)
       setState(next)
+      watch(false)
     })
+    count(next)
   }
   const readState = async () => {
     const next = await call(agent(), "/mango/state").then(parseState, () => undefined)
@@ -149,82 +197,128 @@ export function createReader(agent: () => Agent) {
     return next
   }
   // Only the answer to the last request of the catalog, and of the computer, is shown: an earlier one that arrives later
-  // (a read of the loop under way when the language changed) says what was true before.
+  // (a read of the loop under way when the language changed) says what was true before. A read that is left out ends
+  // when the last one is shown, so whoever waits for a read (the controls after a command) meets the state that was asked.
   let catalogAsked = 0
   let computerAsked = 0
+  let catalogLast: Promise<void> = Promise.resolve()
+  let computerLast: Promise<void> = Promise.resolve()
   // The revision is kept only once the catalog is read: one that did not come is asked again at the next read.
   const readCatalog = (revision: number) => {
     const asked = ++catalogAsked
-    return Promise.all([
-      call(agent(), "/mango/models").then(
-        (body) => {
-          if (asked !== catalogAsked) return
-          setImageModels(parseImageModels(body))
-          const next = parseCatalog(body)
-          if (!next && !catalogFailed()) console.error("/mango/models: none of the models could be read")
-          setCatalogFailed(!next)
-          if (!next) return
-          setCatalog(next)
-          catalogRevision = revision
-        },
-        () => undefined,
-      ),
-      readComputer(),
-    ])
+    catalogReading = revision
+    catalogLast = call(agent(), "/mango/models").then(
+      (body) => {
+        if (asked !== catalogAsked) return catalogLast
+        catalogReading = undefined
+        setImageModels(parseImageModels(body))
+        const next = parseCatalog(body)
+        if (!next && !catalogFailed()) console.error("/mango/models: none of the models could be read")
+        setCatalogFailed(!next)
+        if (!next) return
+        setCatalog(next)
+        catalogRevision = revision
+        watch(true)
+      },
+      () => {
+        if (asked === catalogAsked) catalogReading = undefined
+      },
+    )
+    return Promise.all([catalogLast, readComputer()])
   }
   // The log says why the computer does not read, once until it reads again.
   const readComputer = () => {
     const asked = ++computerAsked
-    return call(agent(), "/mango/computer")
+    computerLast = call(agent(), "/mango/computer")
       .then((body) => parseComputer(body) ?? Promise.reject(new Error("/mango/computer: unexpected answer")))
       .then(
         (next) => {
-          if (asked !== computerAsked) return
+          if (asked !== computerAsked) return computerLast
           batch(() => {
             setComputer(next)
             setComputerFailed(false)
           })
         },
         (cause: unknown) => {
-          if (asked !== computerAsked) return
-          if (!computerFailed()) console.error(`the computer could not be read: ${String(cause)}`)
+          if (asked !== computerAsked) return computerLast
+          // A read that did not come in time is slow, not unreachable: the page says it is reading and asks again (`again`).
+          if (cause instanceof Error && cause.name === "TimeoutError") return
+          if (cause instanceof MangoRefusal && cause.kind === "still_reading") return
+          if (!computerFailed() && !leaving) console.error(`the computer could not be read: ${String(cause)}`)
           setComputerFailed(true)
         },
       )
+    return computerLast
   }
   // After the state: the catalog, with the computer, when its revision changed or it has not read; otherwise the computer
-  // until it reads.
+  // until it reads. What did not read is read again after a while.
   const readRest = (next: MangoState) => {
-    if (next.catalog_revision !== catalogRevision || catalog() === undefined) return readCatalog(next.catalog_revision)
-    if (computerFailed() || computer() === undefined) return readComputer()
+    const reading =
+      next.catalog_revision === catalogReading
+        ? catalogLast
+        : next.catalog_revision !== catalogRevision || catalog() === undefined
+          ? readCatalog(next.catalog_revision)
+          : computerFailed() || computer() === undefined
+            ? readComputer()
+            : undefined
+    return again(next, reading)
   }
-  const tick = async () => {
-    if (reading || stopped) return
-    reading = true
-    clearTimeout(timer)
-    const next = await readState()
-    if (next) await readRest(next)
-    reading = false
-    if (!stopped) timer = setTimeout(tick, pollDelay(state(), { hidden: hidden(), failures: failures() }))
-  }
-  const visible = () => {
-    if (!hidden()) void tick()
+  const again = async (next: MangoState, reading: Promise<unknown> | undefined) => {
+    clearTimeout(retry)
+    await reading
+    if (stopped) return
+    if (catalog() !== undefined && computer() !== undefined) {
+      retryMs = RETRY_READ_MS
+      return
+    }
+    retry = setTimeout(() => void readRest(next), retryMs)
+    retryMs = Math.min(retryMs * 2, RETRY_READ_MOST_MS)
   }
   /** Reads the state, the catalog and the computer now. */
   const refresh = async () => {
     const next = await readState()
-    if (next) await readCatalog(next.catalog_revision)
+    if (next) await again(next, readCatalog(next.catalog_revision))
   }
-  if (typeof document !== "undefined") document.addEventListener("visibilitychange", visible)
   // The app's sentences (verdicts, where a model runs, the computer) are in the language of the moment they are read.
   const offLanguage = onLanguageSaved(() => void refresh())
   onCleanup(() => {
     stopped = true
-    clearTimeout(timer)
+    window.removeEventListener("pagehide", leave)
+    clearTimeout(retry)
+    clearInterval(counting)
     offLanguage()
-    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", visible)
   })
-  void tick()
+  // An exception of whoever reads the state shown must not stop the announcements that follow.
+  const announced = (next: MangoState) => {
+    try {
+      setFailures(0)
+      apply(next)
+    } catch (error) {
+      console.error("the state could not be shown", error)
+    }
+    return readRest(next)
+  }
+  const off = listen?.((type, properties) => {
+    // A stream that connects again may follow a new start of the app, whose revisions count from zero.
+    if (type === "server.connected") {
+      gap = true
+      return void refresh()
+    }
+    if (type === "mango.state.lost") {
+      gap = true
+      clearInterval(counting)
+      batch(() => {
+        setFailures(MAX_FAILURES)
+        setState(undefined)
+      })
+      return
+    }
+    if (type !== "mango.state") return
+    const next = parseState(properties)
+    if (next) void announced(next)
+  })
+  if (off) onCleanup(off)
+  void refresh()
 
   return {
     state,
@@ -236,6 +330,10 @@ export function createReader(agent: () => Agent) {
     /** No state is shown and the last read of it had no answer (an agent without the app behind, or the app gone). */
     failed: () => failures() > 0 && state() === undefined,
     downloaded,
+    /** What arrived and is not yet announced: a download that ended and whose model (or engine) is now on the computer. */
+    arrivals,
+    /** The arrivals announced. */
+    announced: () => setArrivals([]),
     justReady,
     /** The user has read «X is ready», or writes. */
     dismissReady: () => setJustReady(false),
@@ -281,6 +379,8 @@ export function createPending(platform: Platform) {
     // message id, kept across tries so that a message that reached the agent is not sent again.
     const failedAt = new Map<string, MangoState | undefined>()
     const attempts = new Map<string, { messageID: string; ids: string[] }>()
+    // The sends in progress: Stop waits for the one that is going to the agent before it asks what the agent has not read.
+    const sends = new Map<string, Promise<void>>()
     const info = (sessionID: string) => untrack(() => delivery[sessionID])
     let couldSend = false
     const waiting = (sessionID: string) => split(store.items[sessionID], RUN).waiting
@@ -328,6 +428,30 @@ export function createPending(platform: Platform) {
         setStore("items", item.draft.sessionID, (items) =>
           (items ?? []).map((other) => (other.id === item.id ? { ...other, run: "" } : other)),
         )
+      },
+      /**
+       * Stop: the messages that wait leave the wait and are returned, oldest first, to go back into the box. The group
+       * being sent is the agent's (`takeBack` returns it if the model has not read it) unless the send fails.
+       */
+      async stop(sessionID: string) {
+        const attempt = attempts.get(sessionID)
+        const sending = attempt?.ids ?? []
+        const behind = structuredClone(unwrap(waiting(sessionID).filter((item) => !sending.includes(item.id))))
+        remove(
+          sessionID,
+          behind.map((item) => item.id),
+        )
+        await sends.get(sessionID)
+        const failed = structuredClone(unwrap(waiting(sessionID)))
+        remove(
+          sessionID,
+          failed.map((item) => item.id),
+        )
+        // a send that failed may still have reached the agent: its message id lets the caller look before giving it back
+        return [
+          ...failed.map((item) => ({ draft: item.draft, messageID: sending.includes(item.id) ? attempt?.messageID : undefined })),
+          ...behind.map((item) => ({ draft: item.draft, messageID: undefined })),
+        ]
       },
       /** The user chose another model for the conversation: its waiting messages leave with it. */
       retarget(sessionID: string, model: FollowupDraft["model"]) {
@@ -403,7 +527,7 @@ export function createPending(platform: Platform) {
               remove(sessionID, attempt.ids)
             }
           }
-          void sendAll().then(
+          const sent = sendAll().then(
             () => {
               failedAt.delete(sessionID)
               setDelivery(sessionID, { sending: false, tries: 0 })
@@ -415,11 +539,16 @@ export function createPending(platform: Platform) {
               if (tries >= MAX_TRIES) onGiveUp(error)
             },
           )
+          sends.set(sessionID, sent)
+          void sent.finally(() => sends.get(sessionID) === sent && sends.delete(sessionID))
         }
       },
     }
   }, undefined)
 }
+
+/** The models whose «Use the processor» is on its way to the app. */
+const movingToProcessor = new Set<string>()
 
 export function useMango() {
   const serverSDK = useServerSDK()
@@ -427,7 +556,23 @@ export function useMango() {
   const language = useLanguage()
   const openSettings = useOpenSettings()
   // one for the whole interface, for as long as it lives
-  reader ??= createRoot(() => createReader(() => ({ url: serverSDK().url, http: serverSDK().server.http })))
+  reader ??= createRoot(() =>
+    createReader(
+      () => ({ url: serverSDK().url, http: serverSDK().server.http }),
+      (handler) => {
+        // the stream of whichever server the interface is on
+        let off = () => {}
+        createEffect(() => {
+          off = serverSDK().event.listen((event) => {
+            const details = event.details as { type: string; properties?: unknown }
+            handler(details.type, details.properties)
+          })
+          onCleanup(off)
+        })
+        return () => off()
+      },
+    ),
+  )
   pending ??= createPending(platform)
   const read = reader
   pictures ??= createRoot(() => {
@@ -453,9 +598,13 @@ export function useMango() {
     imageModels: read.imageModels,
     computer: read.computer,
     computerFailed: read.computerFailed,
+    /** The computer is neither read nor failed to read yet. */
+    computerPending: () => read.computer() === undefined && !read.computerFailed(),
     catalogFailed: read.catalogFailed,
     failed: read.failed,
     downloaded: read.downloaded,
+    arrivals: read.arrivals,
+    announced: read.announced,
     justReady: read.justReady,
     dismissReady: read.dismissReady,
     /** The model asked with «use» while the app answers. */
@@ -483,6 +632,19 @@ export function useMango() {
       })
     },
     retry: read.retry,
+    /** «Use the processor» after a start refused for the cards (`processorOffer`): the app sets it, brings its engine if missing, starts it. */
+    async runOnProcessor(key: string) {
+      const models = window.__MANGO_DESKTOP__?.models
+      // a second click before the first has answered would set the choice and queue the download again
+      if (!models || movingToProcessor.has(key)) return
+      movingToProcessor.add(key)
+      try {
+        await models.runOnProcessor(key)
+        await read.refresh()
+      } finally {
+        movingToProcessor.delete(key)
+      }
+    },
     /** The settings, on Models. */
     openModels: () => openSettings("models"),
     /** The settings, on Models at this model's row: its own, or the one of its download. */
@@ -510,6 +672,11 @@ export function useMangoPendingSender(onGiveUp: (error: unknown) => void) {
   // The agent takes the same message id again as a new turn (it rewrites the message, adds its parts again and answers
   // again): a try after one whose answer was lost first looks whether the message is already in the conversation.
   const send = (draft: FollowupDraft, messageID: string) =>
+    attempt(draft, messageID).catch((error: unknown) => {
+      setTimeout(() => void mango.refresh(), RETRY_SEND_MS)
+      throw error
+    })
+  const attempt = (draft: FollowupDraft, messageID: string) =>
     new Promise<unknown>((resolve, reject) =>
       createRoot((dispose) => {
         const sdk = serverSDK().ensureDirSdkContext(draft.sessionDirectory)

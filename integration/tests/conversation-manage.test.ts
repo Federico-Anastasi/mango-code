@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { photo, start, waitUntil, type Environment } from "./environment";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mango-manage-"));
 const site = path.join(root, "my-site");
@@ -24,16 +24,6 @@ let env: Environment;
 let p: Page;
 const TITLES = ["Alpha invoices", "Beta travel", "Gamma recipes", "Delta budget"];
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 30_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) {
-      const seen = await p.evaluate("document.body.innerText.slice(0, 900)").catch(() => "");
-      throw new Error(["waited too long for: " + what, "--- the page ---", seen, "--- console ---", ...p.console.slice(-5)].join("\n"));
-    }
-    await Bun.sleep(150);
-  }
-}
 const body = () => p.evaluate("document.body.innerText") as Promise<string>;
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 /** The titles the Home lists, in order. */
@@ -44,14 +34,6 @@ async function held() {
   return all.map((s) => ({ title: s.title, archived: !!s.time.archived }));
 }
 
-/** A picture of the window in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set. */
-async function shot(name: string) {
-  const folder = process.env.MANGO_TEST_SCREENSHOTS;
-  if (!folder) return;
-  fs.mkdirSync(folder, { recursive: true });
-  const taken = await p.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(folder, `${name}.png`), Buffer.from(taken.result.data, "base64"));
-}
 
 async function mouse(at: { x: number; y: number }, down = true) {
   await p.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
@@ -188,7 +170,7 @@ test("archive: the conversation leaves the list and waits under «Archiviate»; 
 
   await click(`document.querySelector('[data-action="home-toggle-archived"]')`, "Torna alle conversazioni");
   const shown = await waitUntil(async () => (await listed()).includes("Delta budget"), "the conversation back in the list", 10_000).then(() => true, () => false);
-  await shot("01-restored-conversation-missing-from-list");
+  await photo(p, "01-restored-conversation-missing-from-list");
   // the list is read again, so that the tests that follow start from the same state whatever the screen showed
   await home();
   expect(await listed()).toEqual(["Delta budget", "Beta holidays", "Alpha taxes"]);

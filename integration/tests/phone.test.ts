@@ -8,21 +8,13 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { freePort, start, type Environment } from "./environment";
+import { windowPage, type Page } from "./cdp";
 
 let env: Environment;
 let p: Page;
 let port: number;
 let base: string;
-
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
 
 beforeAll(async () => {
   port = await freePort();
@@ -31,16 +23,12 @@ beforeAll(async () => {
     window: true,
     env: { MANGO_PHONE_PC_ONLY: "1", MANGO_PHONE_PORT: String(port), MANGO_NETWORK_PUBLIC: "1" },
   });
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent));
+  p = await windowPage(env.cdp!, env.agent);
 }, 200_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 const bridge = (code: string) => p.evaluate(`window.__MANGO_DESKTOP__.phone.${code}`);
@@ -131,9 +119,9 @@ test("from a phone-sized page: the Home has «Archived» at the top, beside the 
   expect(Math.abs(button.y + button.height / 2 - (search!.y + search!.height / 2))).toBeLessThan(4);
   expect(button.width).toBeGreaterThanOrEqual(44);
   expect(button.x + button.width).toBeLessThanOrEqual(390);
-  if (process.env.MC_PHOTOS) {
-    fs.mkdirSync(process.env.MC_PHOTOS, { recursive: true });
-    await ui.screenshot({ path: path.join(process.env.MC_PHOTOS, "telefono-home-390.png") });
+  if (process.env.MANGO_TEST_SCREENSHOTS) {
+    fs.mkdirSync(process.env.MANGO_TEST_SCREENSHOTS, { recursive: true });
+    await ui.screenshot({ path: path.join(process.env.MANGO_TEST_SCREENSHOTS, "telefono-home-390.png") });
   }
   await archived.click();
   await ui.waitForSelector('[data-component="home-mobile"] input[type="search"]', { state: "detached" });
@@ -146,7 +134,7 @@ test("every section of the settings opens from the phone and says what is done f
   for (const section of SECTIONS) {
     await ui.goto(`${base}/settings?section=${section}`);
     await ui.waitForFunction((name: string) => document.querySelector(`[data-pane="${name}"]`) !== null && document.body.innerText.includes("Si fa dal computer"), section, { timeout: 30_000 });
-    if (process.env.MC_PHOTOS) await ui.screenshot({ path: path.join(process.env.MC_PHOTOS, `phone-settings-${section}-390.png`) });
+    if (process.env.MANGO_TEST_SCREENSHOTS) await ui.screenshot({ path: path.join(process.env.MANGO_TEST_SCREENSHOTS, `phone-settings-${section}-390.png`) });
   }
   // the models are read through the port: the list is there, what changes the computer is off
   await ui.goto(`${base}/settings?section=models`);
@@ -182,7 +170,7 @@ test("the phone reads the state, the models and the computer and chooses the mod
 async function otherPhone(options: Parameters<typeof start>[1]) {
   const phonePort = await freePort();
   const other = await start([], { ...options, window: true, env: { MANGO_PHONE_PC_ONLY: "1", MANGO_PHONE_PORT: String(phonePort), MANGO_NETWORK_PUBLIC: "1" } });
-  const app = await page(other.cdp!, (t) => t.url.startsWith(other.agent));
+  const app = await windowPage(other.cdp!, other.agent);
   await app.evaluate("window.__MANGO_DESKTOP__.phone.setEnabled(true)");
   const otherKey = JSON.parse(fs.readFileSync(path.join(other.data, "phone.json"), "utf8")).key as string;
   const { chromium } = await import("../../packages/app/node_modules/@playwright/test");
@@ -195,10 +183,6 @@ async function otherPhone(options: Parameters<typeof start>[1]) {
     await own.close();
     app.close();
     other.close();
-    Bun.sleepSync(1500);
-    try {
-      fs.rmSync(other.root, { recursive: true, force: true });
-    } catch {}
   };
   return { env: other, phone, address, close };
 }
@@ -208,7 +192,7 @@ test("a computer with no model: the phone gets the first-start Home, where nothi
   try {
     const phone = other.phone;
     await phone.waitForSelector('[data-component="mango-welcome"]', { timeout: 60_000 });
-    if (process.env.MC_PHOTOS) await phone.screenshot({ path: path.join(process.env.MC_PHOTOS, "telefono-primo-avvio-390.png") });
+    if (process.env.MANGO_TEST_SCREENSHOTS) await phone.screenshot({ path: path.join(process.env.MANGO_TEST_SCREENSHOTS, "telefono-primo-avvio-390.png") });
     expect(await phone.locator('[data-action="mango-start"]').count()).toBe(0);
     // nothing is downloaded from here: the note about the download («Ne aggiungi altri…») is not said
     expect(await phone.locator('[data-component="mango-recommended"]').innerText()).not.toContain("da scaricare");
@@ -235,7 +219,7 @@ test("a computer with no project yet: the phone cannot start the first conversat
   try {
     const phone = other.phone;
     await phone.waitForSelector('[data-slot="home-pc-only"]', { timeout: 60_000 });
-    if (process.env.MC_PHOTOS) await phone.screenshot({ path: path.join(process.env.MC_PHOTOS, "telefono-senza-progetti-390.png") });
+    if (process.env.MANGO_TEST_SCREENSHOTS) await phone.screenshot({ path: path.join(process.env.MANGO_TEST_SCREENSHOTS, "telefono-senza-progetti-390.png") });
     expect(await phone.locator('[data-slot="home-pc-only"]').innerText()).toContain("Si fa dal computer");
     expect(await phone.locator('[data-action="home-new-session"]').isDisabled()).toBe(true);
   } finally {

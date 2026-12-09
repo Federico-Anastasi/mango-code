@@ -205,20 +205,14 @@ export function PreviewPanel(props: {
     })
   })
 
-  // The model has written or changed a file of the page shown: the panel shows the new version without «Reload». Its file
-  // tools say each file at once; what a command of its shell changed in the project comes with the end of the step (the
-  // step's `patch` part).
+  // The model has written or changed a file of the page shown: the panel shows the new version without «Reload». The
+  // folder watcher says each file, whether a file tool or a command of the shell changed it.
   let reload: number | undefined
   const stopReload = server().event.listen((event) => {
-    const details = event.details as { type: string; properties?: { file?: unknown; part?: { type?: string; files?: unknown } } }
-    const part = details.properties?.part
-    const files =
-      details.type === "file.watcher.updated"
-        ? [details.properties?.file]
-        : details.type === "message.part.updated" && part?.type === "patch" && Array.isArray(part.files)
-          ? part.files
-          : []
-    if (!files.some((file) => typeof file === "string" && pageChangedBy(url(), file))) return
+    const details = event.details as { type: string; properties?: { file?: unknown } }
+    if (details.type !== "file.watcher.updated") return
+    const file = details.properties?.file
+    if (typeof file !== "string" || !pageChangedBy(url(), file)) return
     window.clearTimeout(reload)
     reload = window.setTimeout(() => nav("reload"), RELOAD_AFTER_MS)
   })

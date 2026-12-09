@@ -1,6 +1,6 @@
 import path from "node:path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { and, eq, sql } from "drizzle-orm"
+import { and, eq, inArray, sql } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { ProjectDirectoryTable, ProjectTable } from "@opencode-ai/core/project/sql"
 import { ProjectDirectories } from "@opencode-ai/core/project/directories"
@@ -10,7 +10,7 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { GlobalBus } from "@/bus/global"
 import { which } from "@opencode-ai/core/util/which"
 import { Command } from "@/command"
-import { isBroadFolder, refusesBroadFolder } from "@/project/broad-folder"
+import { insideFolder, inProjectsFolder, isBroadFolder, refusesBroadFolder, sameFolder } from "@/project/broad-folder"
 import { InstanceState } from "@/effect/instance-state"
 import { Effect, Layer, Scope, Context, Stream, Types, Schema } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
@@ -212,8 +212,8 @@ const layer = Layer.effect(
         )
     })
 
-    // mango-code: every folder Mango Code works in is a git repository with at least one commit (the agent's snapshots,
-    // diffs and the files the app opens all go through the project, whose identity is the first commit). A folder
+    // mango-code: every folder Mango Code works in is a git repository with at least one commit (the review of changes
+    // and the files the app opens all go through the project, whose identity is the first commit). A folder
     // without git gets `git init`; a repository without commits gets an empty first commit, made from the empty tree so
     // nothing the user staged ends up in it. The author is fixed: git on a new PC may have none configured. The message
     // carries a random id: without it two folders started in the same second would have the very same first commit,
@@ -260,8 +260,13 @@ const layer = Layer.effect(
 
       const found = yield* projectV2.resolve(AbsolutePath.make(directory))
       const without = found.id === ProjectV2.ID.global
-      if (without) yield* ensureGit(directory, !!found.vcs)
-      const data = without ? yield* projectV2.resolve(AbsolutePath.make(directory)) : found
+      // A project the app made in its projects folder is a repository of its own even when a repository surrounds the
+      // folder: in the surrounding one every project would share one identity,
+      // one root for the model and one name.
+      const surrounded =
+        process.env.MANGO_PROJECTS_GIT === "1" && !without && inProjectsFolder(directory) && !sameFolder(found.directory, directory)
+      if (without || surrounded) yield* ensureGit(directory, without && !!found.vcs)
+      const data = without || surrounded ? yield* projectV2.resolve(AbsolutePath.make(directory)) : found
       const worktree = data.id === ProjectV2.ID.make("global") && !data.vcs ? "/" : data.directory
 
       // Phase 2: upsert
@@ -343,6 +348,24 @@ const layer = Layer.effect(
           .where(and(eq(SessionTable.project_id, ProjectV2.ID.global), eq(SessionTable.directory, data.directory)))
           .run()
           .pipe(Effect.orDie)
+      }
+      if (surrounded && projectID !== found.id) {
+        // folders are compared as folders, not as strings: capitals, slashes, and the folders inside the project
+        const rows = yield* db
+          .select({ id: SessionTable.id, directory: SessionTable.directory })
+          .from(SessionTable)
+          .where(eq(SessionTable.project_id, found.id))
+          .all()
+          .pipe(Effect.orDie)
+        const moving = rows.filter((row) => insideFolder(row.directory, data.directory)).map((row) => row.id)
+        for (let at = 0; at < moving.length; at += 500) {
+          yield* db
+            .update(SessionTable)
+            .set({ project_id: projectID })
+            .where(inArray(SessionTable.id, moving.slice(at, at + 500)))
+            .run()
+            .pipe(Effect.orDie)
+        }
       }
 
       yield* saveProjectDirectory({

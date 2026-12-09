@@ -3,7 +3,7 @@
 // nothing loaded or with loading on request. Errors of adding say what is wrong in the app's own words; a server's models are
 // read by their names, never by a file path; the card names the models and keeps its buttons on one line; the default model
 // of new conversations is what the title bar says, with the same models as the menu under the chat; «Refresh the list» tells
-// what it changed; «Remove» asks first. The photos go to the folder `MANGO_TEST_SCREENSHOTS` names, else to the environment's.
+// what it changed; «Remove» asks first. The photos go to the folder `MANGO_TEST_SCREENSHOTS` names, if it is set.
 
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import fs from "node:fs";
@@ -11,7 +11,7 @@ import net from "node:net";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
 import { windowPage, type Page } from "./cdp";
-import { removeRoot, saveScreenshot, start, type Environment } from "./environment";
+import { b64, freePort, mouseClick, photo, start, waitUntil, type Environment } from "./environment";
 
 setDefaultTimeout(300_000);
 
@@ -47,24 +47,7 @@ function listen(port: number, set: Settings) {
   });
 }
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(300);
-  }
-}
-
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
-
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8"));
-const b64 = (t: string) => btoa(String.fromCharCode(...new TextEncoder().encode(t))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 
 let env: Environment;
 let p: Page;
@@ -102,7 +85,6 @@ const serviceWritten = () => {
   const f = path.join(env.data, "service.json");
   return fs.existsSync(f) ? fs.statSync(f).mtimeMs : 0;
 };
-const shot = async (name: string) => saveScreenshot(env, name, (await p.send("Page.captureScreenshot", { format: "png" })).result.data);
 
 async function startedAgain(before: number) {
   await waitUntil(() => serviceWritten() > before && readJson(path.join(env.data, "service.json")).agent !== undefined, "the app started again", 120_000);
@@ -117,14 +99,9 @@ const at = async (selector: string) => {
   if (!point) throw new Error(`not on the page: ${selector}`);
   return point as { x: number; y: number };
 };
-/** A click with the mouse, like a person: menus open on the pointer, not on a click event alone. */
-async function mouseClick(selector: string) {
-  const point = await at(selector);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await p.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", clickCount: 1 });
-}
 /** Types in a field as a person does: a click in it, what was there selected, then the text as the keyboard gives it. */
 async function typeInto(selector: string, text: string) {
-  await mouseClick(selector);
+  await mouseClick(p, selector);
   await p.evaluate(`document.querySelector(${JSON.stringify(selector)}).select()`);
   if (text) await p.send("Input.insertText", { text });
   else await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
@@ -138,7 +115,7 @@ const text = (selector: string): Promise<string> => p.evaluate(`document.querySe
 async function openConnections() {
   await p.send("Page.navigate", { url: `${service().agent}/settings?section=links` });
   await waitUntil(() => p.evaluate(`!!document.querySelector('[data-action="settings-servers-open"]')`), "the card", 60_000);
-  if (!(await p.evaluate(`!!document.querySelector('${CARD} [data-action="settings-servers-form"]')`))) await mouseClick('[data-action="settings-servers-open"]');
+  if (!(await p.evaluate(`!!document.querySelector('${CARD} [data-action="settings-servers-form"]')`))) await mouseClick(p, '[data-action="settings-servers-open"]');
   await waitUntil(() => p.evaluate(`!!document.querySelector('${CARD} [data-action="settings-servers-form"]')`), "the form", 20_000);
 }
 
@@ -161,12 +138,10 @@ beforeAll(async () => {
   p = await windowPage(env.cdp!, env.agent, 120_000);
 }, 200_000);
 
-afterAll(async () => {
+afterAll(() => {
   p?.close();
   env?.close();
   stoppers.forEach((stop) => stop());
-  await Bun.sleep(1500);
-  if (env) removeRoot(env.root);
 }, 60_000);
 
 test("a server that asks for a key, a wrong key, nothing listening and LM Studio with nothing loaded each say what is wrong", async () => {
@@ -174,20 +149,20 @@ test("a server that asks for a key, a wrong key, nothing listening and LM Studio
   const missing = await tryAdding(`127.0.0.1:${keyedPort}`, "");
   expect(missing).toContain("chiede una chiave");
   expect(missing).not.toContain("lasciala vuota");
-  await shot("01-add-key-missing");
+  await photo(p, "01-add-key-missing");
   const wrong = await tryAdding(`127.0.0.1:${keyedPort}`, "sk-wrong");
   expect(wrong).toContain("rifiuta la chiave");
   expect(wrong).not.toContain("chiede una chiave");
-  await shot("02-add-key-wrong");
+  await photo(p, "02-add-key-wrong");
   const silent = await tryAdding(`127.0.0.1:${await freePort()}`, "");
   expect(silent).toContain("non risponde");
   expect(silent).not.toMatch(/os error|\(io|10061|Impossibile|\(dettaglio/i);
-  await shot("03-add-nothing-listens");
+  await photo(p, "03-add-nothing-listens");
   const none = await tryAdding(`127.0.0.1:${lmPort}`, "");
   expect(none).toContain("LM Studio");
   expect(none).toContain("Just-In-Time");
   expect(none).not.toContain("nessun modello caricato");
-  await shot("04-add-lm-studio-nothing-loaded");
+  await photo(p, "04-add-lm-studio-nothing-loaded");
   expect(fs.existsSync(serversFile())).toBe(false);
 });
 
@@ -199,17 +174,17 @@ test("LM Studio that loads on request lists its models: they are offered, named 
   // LM Studio does not say the context: the card asks, proposing a number
   await waitUntil(() => p.evaluate(`document.querySelector('${CARD} input[aria-label="Contesto dei modelli, in token"]')?.value === "32768"`), "the context proposed", 60_000);
   expect(await text(`${CARD} [data-slot="settings-servers-status"]`)).toContain("non dice quanto contesto");
-  await mouseClick(`${CARD} [data-action="settings-servers-form"] button[type="submit"]`);
+  await mouseClick(p, `${CARD} [data-action="settings-servers-form"] button[type="submit"]`);
   await startedAgain(before);
   expect(readJson(serversFile()).list[0].models.map((m: { id: string }) => m.id)).toEqual(["qwen/qwen3-4b"]);
   await openConnections();
   expect(await text(`${CARD} [data-slot="settings-server-models"]`)).toBe("qwen/qwen3-4b");
-  await shot("05-lm-studio-added");
+  await photo(p, "05-lm-studio-added");
   const id = readJson(serversFile()).list[0].id;
   const before2 = serviceWritten();
-  await mouseClick(`${CARD} [data-server="127.0.0.1:${lmPort}"] [data-action="settings-server-remove"]`);
+  await mouseClick(p, `${CARD} [data-server="127.0.0.1:${lmPort}"] [data-action="settings-server-remove"]`);
   await waitUntil(() => p.evaluate(`!!document.querySelector('[data-action="settings-server-remove-confirm"]')`), "the confirmation", 20_000);
-  await mouseClick('[data-action="settings-server-remove-confirm"]');
+  await mouseClick(p, '[data-action="settings-server-remove-confirm"]');
   await startedAgain(before2);
   expect(readJson(serversFile()).list.some((s: { id: string }) => s.id === id)).toBe(false);
 });
@@ -224,17 +199,17 @@ test("a llama-server's models are named without folder and extension, the card s
   const card = `${CARD} [data-server="127.0.0.1:${llamaPort}"]`;
   expect(await text(`${card} [data-slot="settings-server-models"]`)).toBe(`${SHORT_NAME}, ${LONG_NAME}`);
   expect(await text(`${card} [data-action="settings-server-default"]`)).toBe("Non predefinito");
-  await shot("06-card-llama-server");
+  await photo(p, "06-card-llama-server");
   // a server of two models lists them with no search; with the long name chosen the card's buttons stay on its line
   expect(await exists(`${card} [data-slot="settings-server-small"]`)).toBe(false);
-  await mouseClick(`${card} [data-action="settings-server-default"]`);
+  await mouseClick(p, `${card} [data-action="settings-server-default"]`);
   const list = `${card} [data-component="server-model-list"]`;
   await waitUntil(() => exists(list), "the models", 20_000);
   expect(await exists(`${list} input`)).toBe(false);
   const options: string[] = await p.evaluate(`[...document.querySelectorAll('${list} button')].map((o) => o.textContent)`);
   expect(options).toEqual(["Non predefinito", SHORT_NAME, LONG_NAME]);
   await p.evaluate(`[...document.querySelectorAll('${list} button')].find((o) => o.textContent === ${JSON.stringify(LONG_NAME)}).setAttribute("data-test-pick", "")`);
-  await mouseClick(`[data-test-pick]`);
+  await mouseClick(p, `[data-test-pick]`);
   await waitUntil(async () => (await text(`${card} [data-action="settings-server-default"]`)) === LONG_NAME, "the long name chosen", 20_000);
   expect(await exists(list)).toBe(false);
   const tops: number[] = await p.evaluate(
@@ -245,7 +220,7 @@ test("a llama-server's models are named without folder and extension, the card s
   expect(Math.max(...heights)).toBeLessThan(40);
   // the bar names the model new conversations use now, at once, though the local model stays loaded
   await waitUntil(async () => (await text('[data-action="titlebar-model"]')).includes(LONG_NAME), "the bar names the new default", 3_000);
-  await shot("07-card-long-default");
+  await photo(p, "07-card-long-default");
 });
 
 test("with the default on the server the title bar names it, and its menu offers what the menu under the chat offers", async () => {
@@ -256,7 +231,7 @@ test("with the default on the server the title bar names it, and its menu offers
   const bar = '[data-action="titlebar-model"]';
   await waitUntil(async () => (await text(bar)).includes(LONG_NAME), "the bar names the default", 60_000);
   expect(await text(bar)).not.toContain("Nessun modello");
-  await mouseClick(bar);
+  await mouseClick(p, bar);
   await waitUntil(() => p.evaluate(`!!document.querySelector('[role="menu"] [data-option-key^="server-"]')`), "the server's models in the bar menu", 20_000);
   const menu = async (root: string) =>
     p.evaluate(`(() => {
@@ -269,22 +244,21 @@ test("with the default on the server the title bar names it, and its menu offers
   expect(inBar.whole).toContain("Questo PC");
   expect(inBar.whole).toContain(`127.0.0.1:${llamaPort}`);
   expect(inBar.whole.split("Predefinito").length - 1).toBe(1);
-  await shot("08-titlebar-menu-server-default");
+  await photo(p, "08-titlebar-menu-server-default");
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
 
   // the menu under the chat, in a conversation of the project
   const mc = new MangoCode((await find(env.data))!);
   const id = await mc.createSession(env.project, { title: "names" });
   await p.send("Page.navigate", { url: `${service().agent}/${b64(env.project)}/session/${id}` });
-  await waitUntil(() => p.evaluate(`!!document.querySelector('[data-action="prompt-model"]')`), "the model button", 60_000);
-  await Bun.sleep(1500);
-  await mouseClick('[data-action="prompt-model"]');
+  await waitUntil(() => p.evaluate(`(document.querySelector('[data-action="prompt-model"]')?.innerText.trim() ?? "") !== ""`), "the model button with its model", 60_000);
+  await mouseClick(p, '[data-action="prompt-model"]');
   await waitUntil(() => p.evaluate(`!!document.querySelector('[role="menu"] [data-option-key^="server-"]')`), "the server's models under the chat", 20_000);
   const underChat = await menu('[role="menu"]');
   expect(underChat.rows).toEqual(inBar.rows);
   expect(underChat.whole).toContain("Questo PC");
   expect(underChat.whole).toContain(`127.0.0.1:${llamaPort}`);
-  await shot("09-menu-under-the-chat");
+  await photo(p, "09-menu-under-the-chat");
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   // a new conversation says the same model as the bar, by its name
   await waitUntil(async () => (await text('[data-action="prompt-model"]')).includes(LONG_NAME) || (await text('[data-action="prompt-model"]')).includes(SHORT_NAME), "the button names a model", 20_000);
@@ -296,7 +270,7 @@ test("«Refresh the list» says in one line what it changed: the default model g
   const card = `${CARD} [data-server="127.0.0.1:${llamaPort}"]`;
   llama.models = [{ id: OTHER }];
   llama.ctx = 16384;
-  await mouseClick(`${card} [data-action="settings-server-refresh"]`);
+  await mouseClick(p, `${card} [data-action="settings-server-refresh"]`);
   await waitUntil(() => p.evaluate(`!!document.querySelector('${card} [data-slot="settings-server-notice"]')`), "the notice", 60_000);
   const notices: string[] = await p.evaluate(`[...document.querySelectorAll('${card} [data-slot="settings-server-notice"]')].map((n) => n.textContent)`);
   expect(notices).toEqual([
@@ -309,15 +283,15 @@ test("«Refresh the list» says in one line what it changed: the default model g
   expect(await text(`${card} [data-slot="settings-server-small"]`)).toStartWith(`«${OTHER_NAME}» ha 16.384 token di contesto`);
   // the bar does not keep naming the model that is gone
   await waitUntil(async () => (await text('[data-action="titlebar-model"]')).includes("Fake model"), "the bar names the local model", 3_000);
-  await shot("10-refresh-says-what-changed");
+  await photo(p, "10-refresh-says-what-changed");
 });
 
 test("«Remove» asks first: cancelling keeps the server, confirming removes it", async () => {
   const card = `${CARD} [data-server="127.0.0.1:${llamaPort}"]`;
-  await mouseClick(`${card} [data-action="settings-server-remove"]`);
+  await mouseClick(p, `${card} [data-action="settings-server-remove"]`);
   await waitUntil(() => p.evaluate(`!!document.querySelector('[data-action="settings-server-remove-confirm"]')`), "the confirmation", 20_000);
   expect(await p.evaluate(`document.querySelector('[role="dialog"]')?.textContent ?? ""`)).toContain(`Togli «127.0.0.1:${llamaPort}»?`);
-  await shot("11-remove-asks-first");
+  await photo(p, "11-remove-asks-first");
   expect(readJson(serversFile()).list.length).toBe(1);
   const cancel = await p.evaluate(`[...document.querySelectorAll('[role="dialog"] button')].findIndex((b) => b.textContent.trim() === "Annulla")`);
   expect(cancel).toBeGreaterThanOrEqual(0);
@@ -325,9 +299,9 @@ test("«Remove» asks first: cancelling keeps the server, confirming removes it"
   await waitUntil(() => p.evaluate(`!document.querySelector('[data-action="settings-server-remove-confirm"]')`), "the dialog closed", 20_000);
   expect(readJson(serversFile()).list.length).toBe(1);
   const before = serviceWritten();
-  await mouseClick(`${card} [data-action="settings-server-remove"]`);
+  await mouseClick(p, `${card} [data-action="settings-server-remove"]`);
   await waitUntil(() => p.evaluate(`!!document.querySelector('[data-action="settings-server-remove-confirm"]')`), "the confirmation again", 20_000);
-  await mouseClick('[data-action="settings-server-remove-confirm"]');
+  await mouseClick(p, '[data-action="settings-server-remove-confirm"]');
   await startedAgain(before);
   expect(readJson(serversFile()).list).toEqual([]);
 });
@@ -349,18 +323,18 @@ test("a service of many models: the default is chosen from a list with a search 
   expect(await text(button)).toBe("Non predefinito");
   expect(await exists(small)).toBe(false);
 
-  await mouseClick(button);
+  await mouseClick(p, button);
   await waitUntil(() => exists(list), "the list of the models", 20_000);
   expect(await exists(`${list} input[aria-label="Cerca un modello"]`)).toBe(true);
   expect(await rows()).toHaveLength(40);
   expect((await rows())[0]).toBe("Qwen3 235B A22B Thinking0,10 $ letti · 0,40 $ scritti, per milione di token");
   expect((await rows())[1]).toBe("Qwen3 CoderGratis");
   expect((await rows())[2]).toBe("Vendor model 10,30 $ letti · 1,20 $ scritti, per milione di token");
-  await shot("12-card-list-with-prices");
+  await photo(p, "12-card-list-with-prices");
 
   // typing to find a model chooses nothing: the default stays as it is and the agent is not started again
   const written = serviceWritten();
-  await mouseClick(`${list} input`);
+  await mouseClick(p, `${list} input`);
   for (const char of "qwen3 235") {
     await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: char, text: char });
     await p.send("Input.dispatchKeyEvent", { type: "keyUp", key: char });
@@ -373,7 +347,7 @@ test("a service of many models: the default is chosen from a list with a search 
   expect(await text(button)).toBe("Non predefinito");
 
   // a click on the model chooses it
-  await mouseClick(`${list} [data-action="mango-server-model"]`);
+  await mouseClick(p, `${list} [data-action="mango-server-model"]`);
   await waitUntil(() => readJson(serversFile()).default?.model === "qwen/qwen3-235b-a22b-thinking", "the default saved", 30_000);
   expect(readJson(serversFile()).default).toEqual({ server: readJson(serversFile()).list[0].id, model: "qwen/qwen3-235b-a22b-thinking" });
   await openConnections();
@@ -382,21 +356,21 @@ test("a service of many models: the default is chosen from a list with a search 
   expect(await exists(small)).toBe(false);
 
   // a default with a small context: the line names it
-  await mouseClick(button);
+  await mouseClick(p, button);
   await waitUntil(() => exists(list), "the list again", 20_000);
-  await mouseClick(`${list} input`);
+  await mouseClick(p, `${list} input`);
   await p.send("Input.insertText", { text: "coder" });
   await waitUntil(async () => (await rows()).length === 1, "the coder found", 20_000);
-  await shot("13-card-search-one-model");
-  await mouseClick(`${list} [data-action="mango-server-model"]`);
+  await photo(p, "13-card-search-one-model");
+  await mouseClick(p, `${list} [data-action="mango-server-model"]`);
   await waitUntil(() => readJson(serversFile()).default?.model === "qwen/qwen3-coder", "the coder saved", 30_000);
   await openConnections();
   expect(await text(button)).toBe("Qwen3 Coder");
   expect(await text(small)).toStartWith("«Qwen3 Coder» ha 4095 token di contesto");
-  await shot("14-card-default-small-context");
+  await photo(p, "14-card-default-small-context");
 
   // «Not the default» is a row of its own, reached and chosen with the keyboard
-  await mouseClick(button);
+  await mouseClick(p, button);
   await waitUntil(() => exists(list), "the list a third time", 20_000);
   await p.evaluate(`document.querySelector('${list} [data-action="mango-server-model-none"]').focus()`);
   await enter();

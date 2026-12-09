@@ -222,7 +222,7 @@ function createPromptStateValue(store: PromptStore, setStore: SetStoreFunction<P
       add(item: ContextItem) {
         const key = contextItemKey(item)
         if (store.context.items.find((x) => x.key === key)) return
-        setStore("context", "items", (items) => [...items, { key, ...item }])
+        setStore("context", "items", (items) => [...items, { ...item, key }])
       },
       remove(key: string) {
         setStore("context", "items", (items) => items.filter((x) => x.key !== key))

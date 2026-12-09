@@ -16,6 +16,7 @@ import { Hash } from "@opencode-ai/core/util/hash"
 import { engineIsRemote, engineOriginUrl } from "@/provider/engine-timings"
 import { tr } from "@/util/mango-language"
 import { DEFAULT } from "./harness"
+import { replaceFile } from "@/util/replace-file"
 
 /** An item with the text it adds to the prompt; without text (a server that is not connected) it cannot be measured. */
 export type Item = { kind: string; name: string; text?: string }
@@ -89,7 +90,7 @@ function save(next: Saved): string | undefined {
   try {
     fs.mkdirSync(path.dirname(file()), { recursive: true })
     fs.writeFileSync(temporary, JSON.stringify(next, null, 2) + "\n")
-    fs.renameSync(temporary, file())
+    replaceFile(temporary, file())
   } catch (e) {
     // a temporary file left behind is harmless: this process's next write replaces it
     void fs.promises.rm(temporary, { force: true }).catch(() => undefined)

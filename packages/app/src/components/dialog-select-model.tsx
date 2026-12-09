@@ -1,232 +1,47 @@
 import { Popover as Kobalte } from "@kobalte/core/popover"
-import { Component, ComponentProps, createEffect, createMemo, For, JSX, Show } from "solid-js"
+import { ComponentProps, createEffect, createMemo, For, JSX, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLocal } from "@/context/local"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
-import { popularProviders } from "@/hooks/use-providers"
-import { IconButton } from "@opencode-ai/ui/icon-button"
 import { ScrollView } from "@opencode-ai/ui/scroll-view"
-import { Tag } from "@opencode-ai/ui/tag"
-import { List } from "@opencode-ai/ui/list"
-import { Tooltip } from "@opencode-ai/ui/tooltip"
 import { Icon } from "@opencode-ai/ui/v2/icon"
-import { Tag as TagV2 } from "@opencode-ai/ui/v2/badge-v2"
+import { Tag } from "@opencode-ai/ui/v2/badge-v2"
 import { MenuV2 } from "@opencode-ai/ui/v2/menu-v2"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
 import { ModelTooltip } from "./model-tooltip"
 import { useLanguage } from "@/context/language"
 import { useMango } from "@/context/mango"
 import { MANGO_PROVIDER } from "@/utils/model-info"
-import { offered } from "@/utils/mango-state"
+import { engineMissing, offered } from "@/utils/mango-state"
 import { whereLine } from "./mango-text"
-import { decode64 } from "@/utils/base64"
 import { handleDocumentSearchKeydown } from "@/utils/search-keydown"
 import { createMenuDismissController } from "@/utils/menu-dismiss-controller"
 import { createEventListener } from "@solid-primitives/event-listener"
-import { compareModels, matchesModelSearch } from "./dialog-select-model-search"
+import { compareModels, groupModels, matchesModelSearch, paidProviders } from "./dialog-select-model-search"
 
 type ModelState = ReturnType<typeof useLocal>["model"]
 type ModelItem = ReturnType<ModelState["list"]>[number]
+/** What the menu reads of a model state: the list, which of them show, the one chosen, and the way to choose. */
+type ModelSource = Pick<ModelState, "list" | "visible" | "current" | "set">
+type MenuPlacement = "top-start" | "bottom-end"
 
 const modelKey = (model: ModelItem) => `${model.provider.id}:${model.id}`
 const manageKey = "action:manage"
 
-const sortModelGroups = (a: { category: string; items: ModelItem[] }, b: { category: string; items: ModelItem[] }) => {
-  // mango-code: this PC's models first, then the servers by name
-  if ((a.category === MANGO_PROVIDER) !== (b.category === MANGO_PROVIDER)) return a.category === MANGO_PROVIDER ? -1 : 1
-  const aIndex = popularProviders.indexOf(a.category)
-  const bIndex = popularProviders.indexOf(b.category)
-  const aPopular = aIndex >= 0
-  const bPopular = bIndex >= 0
-
-  if (aPopular && !bPopular) return -1
-  if (!aPopular && bPopular) return 1
-  if (aPopular && bPopular) return aIndex - bIndex
-  return a.items[0].provider.name.localeCompare(b.items[0].provider.name)
-}
-
-const ModelList: Component<{
-  provider?: string
-  class?: string
-  onSelect: () => void
-  action?: JSX.Element
-  model?: ModelState
-}> = (props) => {
-  const model = props.model ?? useLocal().model
-  const language = useLanguage()
-
-  const models = createMemo(() =>
-    model
-      .list()
-      .filter((m) => model.visible({ modelID: m.id, providerID: m.provider.id }))
-      .filter((m) => (props.provider ? m.provider.id === props.provider : true)),
-  )
-
-  return (
-    <List
-      class={`flex-1 px-3 min-h-0 [&_[data-slot=list-scroll]]:flex-1 [&_[data-slot=list-scroll]]:min-h-0 ${props.class ?? ""}`}
-      search={{ placeholder: language.t("dialog.model.search.placeholder"), autofocus: true, action: props.action }}
-      emptyMessage={language.t("dialog.model.empty")}
-      key={(x) => `${x.provider.id}:${x.id}`}
-      items={models}
-      current={model.current()}
-      filterKeys={["provider.name", "name", "id"]}
-      sortBy={compareModels}
-      groupBy={(x) => x.provider.name}
-      sortGroupsBy={(a, b) => {
-        const aProvider = a.items[0].provider.id
-        const bProvider = b.items[0].provider.id
-        if (popularProviders.includes(aProvider) && !popularProviders.includes(bProvider)) return -1
-        if (!popularProviders.includes(aProvider) && popularProviders.includes(bProvider)) return 1
-        return popularProviders.indexOf(aProvider) - popularProviders.indexOf(bProvider)
-      }}
-      itemWrapper={(item, node) => (
-        <Tooltip
-          class="w-full"
-          placement="right-start"
-          gutter={12}
-          openDelay={0}
-          value={<ModelTooltip model={item} latest={item.latest} />}
-        >
-          {node}
-        </Tooltip>
-      )}
-      onSelect={(x) => {
-        model.set(x ? { modelID: x.id, providerID: x.provider.id } : undefined, {
-          recent: true,
-        })
-        props.onSelect()
-      }}
-    >
-      {(i) => (
-        <div class="w-full flex items-center gap-x-2 text-13-regular">
-          <span class="truncate">{i.name}</span>
-          <Show when={i.latest}>
-            <Tag>{language.t("model.tag.latest")}</Tag>
-          </Show>
-        </div>
-      )}
-    </List>
-  )
-}
-
 type ModelSelectorTriggerProps = Omit<ComponentProps<typeof Kobalte.Trigger>, "as" | "ref">
 type ModelSelectorTrigger = (props: ModelSelectorTriggerProps) => JSX.Element
-type Dismiss = "escape" | "outside" | "select" | "manage" | "provider"
-
-export function ModelSelectorPopover(props: {
-  provider?: string
-  model?: ModelState
-  trigger: ModelSelectorTrigger
-  onClose?: (cause: "escape" | "select") => void
-}) {
-  const [store, setStore] = createStore<{
-    open: boolean
-    dismiss: Dismiss | null
-  }>({
-    open: false,
-    dismiss: null,
-  })
-  const dialog = useDialog()
-  const local = useLocal()
-  const directory = () => decode64(local.slug())
-
-  const close = (dismiss: Dismiss) => {
-    setStore("dismiss", dismiss)
-    setStore("open", false)
-  }
-
-  const handleManage = () => {
-    close("manage")
-    void import("./dialog-manage-models").then((x) => {
-      dialog.show(() => <x.DialogManageModels />)
-    })
-  }
-
-  const handleConnectProvider = () => {
-    close("provider")
-    void import("./dialog-connect-provider").then((x) => {
-      void dialog.show(() => <x.DialogConnectProvider directory={directory} />)
-    })
-  }
-  const language = useLanguage()
-
-  return (
-    <Kobalte
-      open={store.open}
-      onOpenChange={(next) => {
-        if (next) setStore("dismiss", null)
-        setStore("open", next)
-      }}
-      modal={false}
-      placement="top-start"
-      gutter={4}
-    >
-      <Kobalte.Trigger as={props.trigger} />
-      <Kobalte.Portal>
-        <Kobalte.Content
-          class="w-72 h-80 flex flex-col p-2 rounded-[10px] border border-border-base bg-surface-raised-stronger-non-alpha z-50 outline-none overflow-hidden"
-          onEscapeKeyDown={(event) => {
-            close("escape")
-            event.preventDefault()
-            event.stopPropagation()
-          }}
-          onPointerDownOutside={() => close("outside")}
-          onFocusOutside={() => close("outside")}
-          onCloseAutoFocus={(event) => {
-            const dismiss = store.dismiss
-            if (dismiss === "outside") event.preventDefault()
-            if (dismiss === "escape" || dismiss === "select") {
-              event.preventDefault()
-              props.onClose?.(dismiss)
-            }
-            setStore("dismiss", null)
-          }}
-        >
-          <Kobalte.Title class="sr-only">{language.t("dialog.model.select.title")}</Kobalte.Title>
-          <ModelList
-            provider={props.provider}
-            model={props.model}
-            onSelect={() => close("select")}
-            class="p-1"
-            action={
-              <div class="flex items-center gap-1">
-                <Tooltip placement="top" value={language.t("command.provider.connect")}>
-                  <IconButton
-                    icon="plus-small"
-                    variant="ghost"
-                    iconSize="normal"
-                    class="size-6"
-                    aria-label={language.t("command.provider.connect")}
-                    onClick={handleConnectProvider}
-                  />
-                </Tooltip>
-                <Tooltip placement="top" value={language.t("dialog.model.manage")}>
-                  <IconButton
-                    icon="sliders"
-                    variant="ghost"
-                    iconSize="normal"
-                    class="size-6"
-                    aria-label={language.t("dialog.model.manage")}
-                    onClick={handleManage}
-                  />
-                </Tooltip>
-              </div>
-            }
-          />
-        </Kobalte.Content>
-      </Kobalte.Portal>
-    </Kobalte>
-  )
-}
 
 export function ModelSelectorPopoverV2(props: {
   provider?: string
   /** mango-code: the providers whose models are listed, when not one alone (`provider`). */
   providers?: (id: string) => boolean
-  model?: ModelState
+  model?: ModelSource
   trigger: ModelSelectorTrigger
   onClose?: () => void
+  /** mango-code: where the menu opens from its button; under the composer it opens upwards. */
+  placement?: MenuPlacement
+  /** mango-code: rows between the models and the last item (the downloads on their way). */
+  after?: JSX.Element
   /** The last item of the menu: by default it manages the models of the providers. */
   manageLabel?: string
   onManage?: () => void
@@ -245,27 +60,34 @@ export function ModelSelectorPopoverV2(props: {
     onSelect: () => props.onClose?.(),
     onPick: (item, before) => props.onPick?.(item, before),
   })
-  // What the app says about its models: only those on the disk are listed, each with where it runs, «2 cards · 128k»,
-  // like the menu in the top bar. It is read again at every opening: a download or a choice changes it.
+  // What the app says about its models: only those on the disk are listed, each with its context after the name. It is
+  // read again at every opening: a download or a choice changes it.
   const refresh = () => void mango.refresh()
   const local = (item: ModelItem) => item.provider.id === MANGO_PROVIDER
+  // a model of this PC whose engine is not there: it cannot start, and its row in Models is where the engine comes from
+  const withoutEngine = (item: ModelItem) =>
+    local(item) && mango.state()?.model.phase !== "remote" && engineMissing(mango.catalog(), item.id)
 
   return (
     <ModelSelectorPopoverV2View
       trigger={props.trigger}
       detail={(item) =>
-        local(item) && mango.state()?.model.phase !== "remote"
-          ? whereLine(mango.catalog()?.find((m) => m.key === item.id)?.verdict.where ?? null, language)
-          : undefined
+        withoutEngine(item)
+          ? language.t("mango.menu.engineMissing")
+          : local(item) && mango.state()?.model.phase !== "remote"
+            ? whereLine(mango.catalog()?.find((m) => m.key === item.id)?.verdict.where ?? null, language)
+            : undefined
       }
       models={(search) =>
         controller.models(search).filter((item) => !local(item) || offered(mango.state(), mango.catalog(), item.id))
       }
       onOpen={refresh}
+      placement={props.placement ?? "top-start"}
+      after={props.after}
       tag={props.tag}
       groups={controller.groups}
       current={controller.current}
-      select={controller.select}
+      select={(item) => (withoutEngine(item) ? mango.openModelRow(item.id) : controller.select(item))}
       manageLabel={props.manageLabel}
       onManage={
         props.onManage ??
@@ -283,7 +105,7 @@ export function ModelSelectorPopoverV2(props: {
 function createModelSelectorController(input: {
   provider: () => string | undefined
   providers?: (id: string) => boolean
-  model?: ModelState
+  model?: ModelSource
   onSelect: () => void
   onPick?: (item: ModelItem, before?: { modelID: string; providerID: string }) => void
 }) {
@@ -304,11 +126,8 @@ function createModelSelectorController(input: {
       return [...filtered].sort(compareModels)
     },
     groups: (models: ModelItem[]) => {
-      const byProvider = new Map<string, ModelItem[]>()
-      for (const item of models) {
-        byProvider.set(item.provider.id, [...(byProvider.get(item.provider.id) ?? []), item])
-      }
-      return Array.from(byProvider, ([category, items]) => ({ category, items })).sort(sortModelGroups)
+      const paid = paidProviders(allModels())
+      return groupModels(models, paid).map((group) => ({ ...group, paid: paid.has(group.category) }))
     },
     current: () => {
       const value = model.current()
@@ -327,13 +146,15 @@ function ModelSelectorPopoverV2View(props: {
   trigger: ModelSelectorTrigger
   detail?: (item: ModelItem) => string | undefined
   models: (search: string) => ModelItem[]
-  groups: (models: ModelItem[]) => { category: string; items: ModelItem[] }[]
+  groups: (models: ModelItem[]) => { category: string; items: ModelItem[]; paid: boolean }[]
   current: () => string | undefined
   select: (item: ModelItem) => void
   manageLabel?: string
   onManage: () => void
   onClose: () => void
   onOpen?: () => void
+  placement: MenuPlacement
+  after?: JSX.Element
   tag?: (item: ModelItem) => string | undefined
 }) {
   const language = useLanguage()
@@ -344,7 +165,8 @@ function ModelSelectorPopoverV2View(props: {
 
   const models = createMemo(() => props.models(store.search))
   const groups = createMemo(() => props.groups(models()))
-  const keys = () => [...models().map(modelKey), manageKey]
+  // the arrows walk the rows in the order the groups show them
+  const keys = () => [...groups().flatMap((group) => group.items.map(modelKey)), manageKey]
   const initialActive = () => {
     const selected = props.current()
     const options = keys()
@@ -395,7 +217,7 @@ function ModelSelectorPopoverV2View(props: {
     queueMicrotask(() => activeItem()?.scrollIntoView({ block: "nearest" }))
   }
   const setSearch = (value: string) => {
-    const first = props.models(value)[0]
+    const first = props.groups(props.models(value))[0]?.items[0]
     setStore({ search: value, active: first ? modelKey(first) : manageKey })
   }
 
@@ -410,7 +232,7 @@ function ModelSelectorPopoverV2View(props: {
   })
 
   return (
-    <MenuV2 open={store.open} modal={false} placement="top-start" gutter={6} onOpenChange={setOpen}>
+    <MenuV2 open={store.open} modal={false} placement={props.placement} gutter={6} onOpenChange={setOpen}>
       <MenuV2.Trigger as={props.trigger} />
       <MenuV2.Portal>
         <MenuV2.Content
@@ -487,12 +309,15 @@ function ModelSelectorPopoverV2View(props: {
                 <For each={groups()}>
                   {(group) => (
                     <MenuV2.Group>
-                      <Show when={groups().length > 1}>
-                        <MenuV2.GroupLabel class="sticky top-0 z-10 gap-2 bg-v2-background-bg-layer-01 px-3">
+                      {/* a paid group always says so, even alone after a search */}
+                      <Show when={groups().length > 1 || group.paid}>
+                        <MenuV2.GroupLabel class="sticky top-0 z-10 gap-2 bg-v2-background-bg-layer-01 px-3 !uppercase !tracking-[0.08em] ![font-weight:600]">
                           <span class="min-w-0 truncate">
                             {group.category === MANGO_PROVIDER
                               ? language.t("mango.menu.thisPc")
-                              : group.items[0].provider.name}
+                              : group.paid
+                                ? language.t("mango.menu.cloud", { host: group.items[0].provider.name })
+                                : group.items[0].provider.name}
                           </span>
                         </MenuV2.GroupLabel>
                       </Show>
@@ -512,8 +337,7 @@ function ModelSelectorPopoverV2View(props: {
                                 value={modelKey(item)}
                                 data-option-key={modelKey(item)}
                                 data-selected-model={props.current() === modelKey(item) ? true : undefined}
-                                // a row grows with the line under the name (the menu's rows are 28 px high otherwise)
-                                class="scroll-my-6 w-full !h-auto min-h-7 py-1"
+                                class="scroll-mb-6 scroll-mt-8 w-full"
                                 classList={{ "!bg-v2-overlay-simple-overlay-hover": store.active === modelKey(item) }}
                                 onMouseEnter={() => {
                                   setStore("active", modelKey(item))
@@ -521,21 +345,21 @@ function ModelSelectorPopoverV2View(props: {
                                 }}
                                 onSelect={() => selectModel(item)}
                               >
-                                <span class="flex min-w-0 flex-1 flex-col">
-                                  <span class="min-w-0 truncate leading-5">{item.name}</span>
+                                <span class="flex min-w-0 flex-1 items-baseline gap-1">
+                                  <span class="min-w-0 truncate">{item.name}</span>
                                   <Show when={props.detail?.(item)}>
                                     {(line) => (
-                                      <span
-                                        data-slot="model-detail"
-                                        class="whitespace-normal text-[12px] font-[400] leading-4 text-v2-text-text-faint"
-                                      >
-                                        {line()}
-                                      </span>
+                                      <>
+                                        <span class="shrink-0 text-v2-text-text-faint">·</span>
+                                        <span data-slot="model-detail" class="shrink-0 text-v2-text-text-faint">
+                                          {line()}
+                                        </span>
+                                      </>
                                     )}
                                   </Show>
                                 </span>
                                 <Show when={item.latest}>
-                                  <TagV2 class="shrink-0">{language.t("model.tag.latest")}</TagV2>
+                                  <Tag class="shrink-0">{language.t("model.tag.latest")}</Tag>
                                 </Show>
                                 <Show when={props.tag?.(item)}>
                                   {(tag) => (
@@ -557,6 +381,7 @@ function ModelSelectorPopoverV2View(props: {
           </ScrollView>
           <div class="h-px bg-v2-border-border-muted" />
           <div class="flex flex-col p-0.5">
+            {props.after}
             <MenuV2.Item
               data-option-key={manageKey}
               classList={{ "!bg-v2-overlay-simple-overlay-hover": store.active === manageKey }}

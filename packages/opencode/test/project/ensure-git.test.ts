@@ -5,6 +5,10 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { Effect } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
+import type { ProjectV2 } from "@opencode-ai/core/project"
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { eq } from "drizzle-orm"
+import type { SessionID } from "@/session/schema"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -105,6 +109,126 @@ describe("Project.fromDirectory with MANGO_PROJECTS_GIT", () => {
       yield* project.fromDirectory(tmp)
 
       expect(yield* Effect.promise(() => fs.stat(path.join(tmp, ".git")).catch(() => undefined))).toBeUndefined()
+    }),
+  )
+})
+
+const withProjectsFolder = (folder: string) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const before = process.env.MANGO_PROJECTS_FOLDER
+      process.env.MANGO_PROJECTS_FOLDER = folder
+      return before
+    }),
+    (before) =>
+      Effect.sync(() => {
+        if (before === undefined) delete process.env.MANGO_PROJECTS_FOLDER
+        else process.env.MANGO_PROJECTS_FOLDER = before
+      }),
+  )
+
+const repositoryAround = (folder: string, message = "start") =>
+  Effect.promise(async () => {
+    await $`git init -q`.cwd(folder).quiet()
+    await $`git -c user.name=Test -c user.email=test@localhost commit -q --allow-empty -m ${message}`.cwd(folder).quiet()
+  })
+
+const exists = (target: string) => Effect.promise(() => fs.stat(target).then(() => true, () => false))
+
+describe("Project.fromDirectory with the projects folder", () => {
+  it.live("the folder that holds the projects is never turned into a repository", () =>
+    Effect.gen(function* () {
+      yield* withProjectsGit
+      const project = yield* Project.Service
+      const tmp = yield* tmpdirScoped()
+      yield* withProjectsFolder(tmp)
+
+      yield* project.fromDirectory(tmp)
+
+      expect(yield* exists(path.join(tmp, ".git"))).toBe(false)
+    }),
+  )
+
+  it.live("a project in the projects folder is a repository of its own, also when a repository surrounds the folder", () =>
+    Effect.gen(function* () {
+      yield* withProjectsGit
+      const project = yield* Project.Service
+      const tmp = yield* tmpdirScoped()
+      yield* withProjectsFolder(tmp)
+      yield* repositoryAround(tmp)
+      const [a, b] = [path.join(tmp, "a"), path.join(tmp, "b")]
+      yield* Effect.promise(() => Promise.all([fs.mkdir(a), fs.mkdir(b)]))
+
+      const first = yield* project.fromDirectory(a)
+      const second = yield* project.fromDirectory(b)
+
+      expect(yield* exists(path.join(a, ".git"))).toBe(true)
+      expect(yield* exists(path.join(b, ".git"))).toBe(true)
+      expect(first.sandbox).toBe(a)
+      expect(second.sandbox).toBe(b)
+      expect(second.project.id).not.toBe(first.project.id)
+    }),
+  )
+
+  it.live("the conversations a project already had follow it into its own repository, wherever they were made in it", () =>
+    Effect.gen(function* () {
+      yield* withProjectsGit
+      const project = yield* Project.Service
+      const database = yield* Database.Service
+      const tmp = yield* tmpdirScoped()
+      yield* withProjectsFolder(tmp)
+      yield* repositoryAround(tmp)
+      const [a, b] = [path.join(tmp, "a"), path.join(tmp, "b")]
+      yield* Effect.promise(() => Promise.all([fs.mkdir(a), fs.mkdir(b)]))
+      // the conversations are kept under the project of the surrounding repository, the only one there was
+      yield* project.fromDirectory(tmp)
+      const around = (yield* Effect.promise(() => $`git rev-list --max-parents=0 HEAD`.cwd(tmp).quiet().text())).trim()
+      const seed = (directory: string) =>
+        Effect.gen(function* () {
+          const id = crypto.randomUUID() as SessionID
+          const now = Date.now()
+          yield* database.db
+            .insert(SessionTable)
+            .values({ id, project_id: around as ProjectV2.ID, slug: id, directory, title: "old", version: "0.0.0-test", time_created: now, time_updated: now })
+            .run()
+            .pipe(Effect.orDie)
+          return id
+        })
+      const kept = {
+        plain: yield* seed(a),
+        // the same folder as another spelling writes it: capitals and slashes
+        spelled: yield* seed(a.replaceAll("\\", "/").toUpperCase()),
+        inside: yield* seed(path.join(a, "pages")),
+        sibling: yield* seed(b),
+        around: yield* seed(tmp),
+      }
+
+      const opened = yield* project.fromDirectory(a)
+
+      const projectOf = (id: SessionID) =>
+        database.db.select().from(SessionTable).where(eq(SessionTable.id, id)).get().pipe(Effect.orDie, Effect.map((row) => row?.project_id))
+      expect(opened.project.id).not.toBe(around)
+      expect(yield* projectOf(kept.plain)).toBe(opened.project.id)
+      expect(yield* projectOf(kept.spelled)).toBe(opened.project.id)
+      expect(yield* projectOf(kept.inside)).toBe(opened.project.id)
+      expect(yield* projectOf(kept.sibling)).toBe(around as ProjectV2.ID)
+      expect(yield* projectOf(kept.around)).toBe(around as ProjectV2.ID)
+    }),
+  )
+
+  it.live("a folder inside a repository elsewhere stays part of that repository", () =>
+    Effect.gen(function* () {
+      yield* withProjectsGit
+      const project = yield* Project.Service
+      const [projects, other] = [yield* tmpdirScoped(), yield* tmpdirScoped()]
+      yield* withProjectsFolder(projects)
+      yield* repositoryAround(other)
+      const inside = path.join(other, "site")
+      yield* Effect.promise(() => fs.mkdir(inside))
+
+      yield* project.fromDirectory(inside)
+
+      expect(yield* exists(path.join(inside, ".git"))).toBe(false)
     }),
   )
 })

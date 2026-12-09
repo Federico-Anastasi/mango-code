@@ -89,6 +89,17 @@ export const SettingsPage: Component = () => {
   // on in its own tab.
   const mango = useMango()
   const answering = useAnswering()
+  // The line lies over the foot of the page: the pane leaves under its last row as much room as the line takes, however
+  // many lines its text wraps to.
+  const [answeringRoom, setAnsweringRoom] = createSignal(0)
+  const watchAnswering = (line: HTMLElement) => {
+    const seen = new ResizeObserver(() => setAnsweringRoom(line.offsetHeight + (Number.parseFloat(getComputedStyle(line).bottom) || 0)))
+    seen.observe(line)
+    onCleanup(() => {
+      seen.disconnect()
+      setAnsweringRoom(0)
+    })
+  }
   const answeringLine = createMemo(() => {
     const model = mango.state()?.model
     const tab = answering()
@@ -202,7 +213,7 @@ export const SettingsPage: Component = () => {
           </div>
         </nav>
 
-        <main class="settings-page-main" ref={main}>
+        <main class="settings-page-main" ref={main} style={{ "--settings-answering-room": `${answeringRoom()}px` }}>
           <Show when={phone()}>
             <div class="settings-v2-phone-bar">
               <ButtonV2
@@ -223,12 +234,12 @@ export const SettingsPage: Component = () => {
           </Show>
           <Show when={answeringLine()}>
             {(line) => (
-              <p class="settings-page-answering" role="status" data-component="settings-answering">
+              <p class="settings-page-answering" ref={watchAnswering} role="status" data-component="settings-answering">
                 {line()}
               </p>
             )}
           </Show>
-          <Show when={query()} fallback={<Pane section={section()} focus={search.focus} />}>
+          <Show when={query()} fallback={<Pane section={section()} focus={search.focus} onChangeModelsFolder={() => go("computer", language.t("settings.computer.modelsFolder"))} />}>
             <Results found={found()} onPick={(item) => go(item.section, item.title)} />
           </Show>
         </main>
@@ -296,7 +307,7 @@ export const SectionBoundary: ParentComponent = (props) => {
 }
 
 /** One section of the page. */
-const Pane: Component<{ section: SettingsSection; focus?: string }> = (props) => {
+const Pane: Component<{ section: SettingsSection; focus?: string; onChangeModelsFolder: () => void }> = (props) => {
   return (
     <div class="settings-page-pane settings-v2-panel" data-pane={props.section}>
       <Show when={props.section} keyed>
@@ -304,7 +315,7 @@ const Pane: Component<{ section: SettingsSection; focus?: string }> = (props) =>
           <SectionBoundary>
             <Switch>
               <Match when={section === "models"}>
-                <SettingsModels focus={props.focus} />
+                <SettingsModels focus={props.focus} onChangeFolder={props.onChangeModelsFolder} />
               </Match>
               <Match when={section === "computer"}>
                 <SettingsComputer />

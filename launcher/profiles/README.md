@@ -26,9 +26,9 @@ A profile on an engine marked `avx2` in `mango-engines.json` (the forks) does no
 ```
 
 - `model`: the key in `mango-models.json`, or in the user's catalog (below).
-- `engine`, `build`: the engine folder (`llamacpp`, `prism`, `toq`) and the hardware it is built for (`cpu`, `vulkan`,
+- `engine`, `build`: the engine folder (`llamacpp`, `prism`, `prism2`, `toq`) and the hardware it is built for (`cpu`, `vulkan`,
   `cuda-12`, `cuda-13`). On a PC whose Turing cards are all of the GTX 16 family a `cuda-12` profile runs by itself on
-  the engine's `cuda-12-gtx16` build, if the engine has one (`prism`).
+  the engine's `cuda-12-gtx16` build, if the engine has one (`prism`, `prism2`).
 - `args`: the `llama-server` arguments beyond those common to all models; the model sits entirely on the GPUs
   (`-ngl 999`) or, with the `cpu` build, entirely on the CPU: never split (no `--fit`, `-ot`, `-ncmoe`, `-cmoe`);
   `ctx`, `ub` (`-ub`) and `ts` (`-ts`) have their own field. `env`: the engine's environment variables.
@@ -46,6 +46,10 @@ error. User models appear after the recommended ones and before the cloud ones, 
 listed; they are never the recommended one.
 
 The app writes this file from "Another model" in the settings, Models (`app/README.md`). A Hugging Face entry
-has `repo`, `revision` and `files` (`path` on disk, `size`, `sha256`, and `name` if the file sits in a folder of the
-repo); one for a file on the computer has the absolute path in `gguf` and only `path` and `size` in `files`. In all of
-them, `memory` (`kv_kib_token`, `state_mib`) comes from the GGUF header.
+has `repo`, `revision` and `files` (`path` on disk, `size`, `sha256`, `name` if the file sits in a folder of the
+repo, and `on_cpu` on the piece of a split model that holds only the table the engine keeps on the processor, which takes
+no memory of the graphics cards); one for a file on the computer has the absolute path in `gguf` and only `path`, `size` and, where it applies, `on_cpu` in `files`. In all of
+them, `memory` (`kv_kib_token`, `state_mib`) comes from the GGUF header: the cache per token of the layers that look at
+the whole context (a model that repeats layers counts each repetition), and in `state_mib` what does not grow with the
+context: the recurrent layers' state and the window of the layers that have a sliding window. `looped: true` marks a model
+that repeats layers: split over several cards, the engine's memory fit decides whether it fits (`app/README.md`).

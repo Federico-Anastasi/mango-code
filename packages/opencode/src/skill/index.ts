@@ -132,7 +132,7 @@ export interface Interface {
   readonly refresh: () => Effect.Effect<void>
 }
 
-const add = Effect.fnUntraced(function* (state: State, match: string, events: EventV2Bridge.Service["Service"]) {
+const read = Effect.fnUntraced(function* (match: string, events: EventV2Bridge.Service["Service"]) {
   const md = yield* Effect.tryPromise({
     try: () => ConfigMarkdown.parse(match),
     catch: (err) => err,
@@ -151,29 +151,37 @@ const add = Effect.fnUntraced(function* (state: State, match: string, events: Ev
   if (!md) return
 
   if (!isSkillFrontmatter(md.data)) return
+  return { name: md.data.name, description: md.data.description, location: match, content: md.content } satisfies Info
+})
 
-  if (state.skills[md.data.name]) {
-    yield* Effect.logWarning("duplicate skill name", {
-      name: md.data.name,
-      existing: state.skills[md.data.name].location,
-      duplicate: match,
-    })
-  }
-
-  state.dirs.add(path.dirname(match))
-  state.skills[md.data.name] = {
-    name: md.data.name,
-    description: md.data.description,
-    location: match,
-    content: md.content,
-  }
+/**
+ * Reads the skills of `matches` and puts them in `state` in the order of `matches`: of two with the same name the later
+ * one is kept, whichever file was read first, so the list the prompt shows is the same at every read.
+ */
+const load = Effect.fnUntraced(function* (state: State, matches: string[], events: EventV2Bridge.Service["Service"]) {
+  const skills = yield* Effect.forEach(matches, (match) => read(match, events), { concurrency: "unbounded" })
+  yield* Effect.forEach(
+    skills.filter((skill) => skill !== undefined),
+    (skill) =>
+      Effect.gen(function* () {
+        if (state.skills[skill.name])
+          yield* Effect.logWarning("duplicate skill name", {
+            name: skill.name,
+            existing: state.skills[skill.name].location,
+            duplicate: skill.location,
+          })
+        state.dirs.add(path.dirname(skill.location))
+        state.skills[skill.name] = skill
+      }),
+    { discard: true },
+  )
 })
 
 const scan = Effect.fnUntraced(function* (
   state: ScanState,
   root: string,
   pattern: string,
-  opts?: { dot?: boolean; scope?: string },
+  opts?: { scope?: string },
 ) {
   const matches = yield* Effect.tryPromise({
     try: () =>
@@ -182,7 +190,6 @@ const scan = Effect.fnUntraced(function* (
         absolute: true,
         include: "file",
         symlink: true,
-        dot: opts?.dot,
       }),
     catch: (error) => error,
   }).pipe(
@@ -194,7 +201,8 @@ const scan = Effect.fnUntraced(function* (
     }),
   )
 
-  for (const match of matches) {
+  // glob gives the files in no fixed order: by path, so that of two skills with the same name the same one is kept
+  for (const match of matches.toSorted()) {
     state.matches.add(match)
     state.dirs.add(path.dirname(match))
   }
@@ -220,15 +228,16 @@ const discoverSkills = Effect.fnUntraced(function* (
     for (const dir of externalDirs) {
       const root = path.join(global.home, dir)
       if (!(yield* fsys.isDir(root))) continue
-      yield* scan(state, root, EXTERNAL_SKILL_PATTERN, { dot: true, scope: "global" })
+      yield* scan(state, root, EXTERNAL_SKILL_PATTERN, { scope: "global" })
     }
 
     const upDirs = yield* fsys
       .up({ targets: externalDirs, start: directory, stop: worktree })
       .pipe(Effect.catch(() => Effect.succeed([] as string[])))
 
-    for (const root of upDirs) {
-      yield* scan(state, root, EXTERNAL_SKILL_PATTERN, { dot: true, scope: "project" })
+    // from the farthest folder to the working one: the nearest skill of a name is the one kept
+    for (const root of upDirs.toReversed()) {
+      yield* scan(state, root, EXTERNAL_SKILL_PATTERN, { scope: "project" })
     }
   }
 
@@ -267,10 +276,7 @@ const loadSkills = Effect.fnUntraced(function* (
   discovered: DiscoveryState,
   events: EventV2Bridge.Service["Service"],
 ) {
-  yield* Effect.forEach(discovered.matches, (match) => add(state, match, events), {
-    concurrency: "unbounded",
-    discard: true,
-  })
+  yield* load(state, discovered.matches, events)
 
   yield* Effect.logInfo("init", { count: Object.keys(state.skills).length })
 })
@@ -329,7 +335,7 @@ const layer = Layer.effect(
         if (yield* fsys.isDir(skills)) yield* scan(found, skills, SKILL_PATTERN)
       }
       const extra: State = { skills: {}, dirs: new Set() }
-      yield* Effect.forEach(found.matches, (match) => add(extra, match, events), { concurrency: "unbounded", discard: true })
+      yield* load(extra, [...found.matches], events)
       return extra
     })
 

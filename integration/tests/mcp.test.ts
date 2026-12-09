@@ -36,10 +36,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 /** A turn that calls the tool twice; `whenStarted` runs as soon as the first call is in progress. */

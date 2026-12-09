@@ -7,7 +7,7 @@ import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { Dialog } from "@opencode-ai/ui/dialog"
 import { List } from "@opencode-ai/ui/list"
 import { showToast } from "@/utils/toast"
-import { extractPromptFromParts } from "@/utils/prompt"
+import { extractCommentsFromParts, extractPromptFromParts } from "@/utils/prompt"
 import type { TextPart as SDKTextPart } from "@opencode-ai/sdk/v2/client"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { useLanguage } from "@/context/language"
@@ -68,7 +68,9 @@ export const DialogFork: Component = () => {
       .api.session.fork({ sessionID, messageID: item.id })
       .then((forked) => {
         dialog.close()
-        prompt.set(restored, undefined, { dir, id: forked.id })
+        const target = prompt.capture({ dir, id: forked.id })
+        target.set(restored)
+        extractCommentsFromParts(parts).forEach((comment) => target.context.add(comment))
         navigate(`/${dir}/session/${forked.id}`)
       })
       .catch((err: unknown) => {

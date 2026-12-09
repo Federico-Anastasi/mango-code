@@ -299,6 +299,56 @@ describe("the waiting messages, sent from an effect on the state", () => {
   })
 })
 
+describe("Stop takes back what waits", () => {
+  test("every message that waits leaves the wait, in order, and never goes to the model afterwards", async () => {
+    const { pending, sent, deliver } = await setup()
+    pending.add(draft("ses_1", "uno"))
+    pending.add(draft("ses_1", "due"))
+    pending.add(draft("ses_2", "altra"))
+    deliver(loading())
+
+    const back = await pending.stop("ses_1")
+    expect(back.map((item) => text(item.draft))).toEqual(["uno", "due"])
+    expect(pending.waiting("ses_1")).toEqual([])
+    expect(pending.waiting("ses_2")).toHaveLength(1)
+    deliver(ready())
+    expect(sent.map(text)).toEqual(["altra"])
+    expect(await pending.stop("ses_1")).toEqual([])
+  })
+
+  test("the group being sent is the server's to give back; what waits behind it comes back at once, after the send ends", async () => {
+    const { pending, sent, held, deliver, settle } = await setup()
+    pending.add(draft("ses_1", "uno"))
+    deliver(ready())
+    expect(sent.map(text)).toEqual(["uno"])
+    pending.add(draft("ses_1", "due"))
+
+    let done = false
+    const back = pending.stop("ses_1").then((drafts) => ((done = true), drafts))
+    await settle()
+    expect(done).toBe(false)
+    held[0].resolve()
+    expect((await back).map((item) => text(item.draft))).toEqual(["due"])
+    expect(sent.map(text)).toEqual(["uno"])
+    expect(pending.waiting("ses_1")).toEqual([])
+    expect(pending.sending("ses_1")).toBe(false)
+  })
+
+  test("a send that fails does not hold Stop, and its messages, which never reached the server, come back", async () => {
+    const { pending, held, deliver } = await setup()
+    pending.add(draft("ses_1", "uno"))
+    deliver(ready())
+    pending.add(draft("ses_1", "due"))
+    const back = pending.stop("ses_1")
+    held[0].reject(new Error("no answer"))
+    const given = await back
+    expect(given.map((item) => text(item.draft))).toEqual(["uno", "due"])
+    // the one whose send failed carries the id it was sent with: it may have reached the agent all the same
+    expect(given.map((item) => item.messageID !== undefined)).toEqual([true, false])
+    expect(pending.waiting("ses_1")).toEqual([])
+  })
+})
+
 describe("the box takes back what no longer waits", () => {
   test("an earlier start's message and one taken back with its X go before what is written, with their context", async () => {
     const shared = { key: "file:a.txt", type: "file" as const, path: "a.txt" }

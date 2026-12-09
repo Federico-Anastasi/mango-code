@@ -1,5 +1,6 @@
 import type { AgentPart as MessageAgentPart, FilePart, Part, TextPart } from "@opencode-ai/sdk/v2"
-import type { AgentPart, FileAttachmentPart, ImageAttachmentPart, Prompt } from "@/context/prompt"
+import type { AgentPart, FileAttachmentPart, FileContextItem, ImageAttachmentPart, Prompt } from "@/context/prompt"
+import { readCommentMetadata } from "@/utils/comment-note"
 import { createLegacyBlobReference } from "@/utils/draft-store"
 
 type Inline =
@@ -48,6 +49,25 @@ function textPartValue(parts: Part[]) {
     if (part.text.length > best.text.length) return part
     return best
   }, undefined)
+}
+
+/** The review comments a message carried, as the items the box holds them in (the words come from `extractPromptFromParts`). */
+export function extractCommentsFromParts(parts: Part[]): (FileContextItem & { key: string })[] {
+  return parts.flatMap((part) => {
+    const comment = part.type === "text" && part.synthetic ? readCommentMetadata(part.metadata) : undefined
+    if (!comment) return []
+    return [
+      {
+        key: part.id,
+        type: "file" as const,
+        path: comment.path,
+        selection: comment.selection,
+        comment: comment.comment,
+        preview: comment.preview,
+        commentOrigin: comment.origin,
+      },
+    ]
+  })
 }
 
 /**

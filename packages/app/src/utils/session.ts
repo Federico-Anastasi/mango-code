@@ -1,8 +1,13 @@
-import type { SessionApi, SessionInfo, SessionListInput } from "@opencode-ai/client/promise"
+import type { SessionInfo } from "@opencode-ai/client/promise"
 import type { Session } from "@opencode-ai/sdk/v2/client"
 import { withTimestampedFallback } from "./session-title"
 
-export function normalizeSessionInfo(input: SessionInfo | Session): Session {
+/** What the agent's undo did not do, which the client's `SessionInfo.revert` has no field for. */
+export type SessionInfoWithRevertNotes = SessionInfo & {
+  revert?: Pick<NonNullable<Session["revert"]>, "oldHistory" | "commands" | "changed">
+}
+
+export function normalizeSessionInfo(input: SessionInfoWithRevertNotes | Session): Session {
   if (!("location" in input)) return input
   return {
     id: input.id,
@@ -23,16 +28,10 @@ export function normalizeSessionInfo(input: SessionInfo | Session): Session {
       messageID: input.revert.messageID,
       partID: input.revert.partID,
       snapshot: input.revert.snapshot,
+      oldHistory: input.revert.oldHistory,
+      commands: input.revert.commands,
+      changed: input.revert.changed,
     },
   }
 }
 
-export async function listAllSessions(api: Pick<SessionApi, "list">, input: Omit<SessionListInput, "cursor">) {
-  const load = async (cursor?: string): Promise<Session[]> => {
-    const result = await api.list({ ...input, limit: input.limit ?? 100, cursor })
-    const sessions = result.data.map(normalizeSessionInfo)
-    if (result.data.length === 0 || !result.cursor.next) return sessions
-    return [...sessions, ...(await load(result.cursor.next))]
-  }
-  return load()
-}

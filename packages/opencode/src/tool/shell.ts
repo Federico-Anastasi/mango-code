@@ -30,6 +30,7 @@ import type { SessionID } from "@/session/schema"
 import { which } from "@opencode-ai/core/util/which"
 import { withoutKeys } from "@/util/mango-secrets"
 import { BashArity } from "@/permission/arity"
+import { MOST_SECONDS } from "@/mango-harness/limits"
 
 export { Parameters } from "./shell/prompt"
 
@@ -305,8 +306,10 @@ const ask = Effect.fn("ShellTool.ask")(function* (ctx: Tool.Context, scan: Scan,
 // quotes the whole line of an error, so there the command starts on a line of its own and the quote is only the
 // model's text; its errors then count lines from 2, and the notes of the prompt say so. Running the command as a
 // script block keeps line 1 but changes exit codes, parse errors and `return`: measured and left out. On a Windows in
-// another language its errors are in that language: they are asked in English, which the model reads best.
-const PS_SETUP = "[Threading.Thread]::CurrentThread.CurrentUICulture='en-US';[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+// another language its errors are in that language: they are asked in English, which the model reads best. What it pipes
+// into a program (a heredoc is one) is written in ASCII by 5.1, and in UTF-8 without a byte order mark here.
+const PS_SETUP =
+  "[Threading.Thread]::CurrentThread.CurrentUICulture='en-US';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.UTF8Encoding]::new($false);"
 
 // cmd has the same trouble: its messages and the programs that follow the console are written in the code page of the
 // computer. `chcp` changes the page, but a cmd takes it once, when it starts, and converts everything it writes with
@@ -391,9 +394,10 @@ export const ShellTool = Tool.define(
     const sessions = yield* Session.Service
     const defaultTimeoutMs = flags.bashDefaultTimeoutMs ?? 2 * 60 * 1000
 
+    // Not a login shell: the command runs without one, and a login shell's profile can mount /tmp on another folder.
     const cygpath = Effect.fn("ShellTool.cygpath")(function* (shell: string, text: string) {
       const lines = yield* spawner
-        .lines(ChildProcess.make(shell, ["-lc", 'cygpath -w -- "$1"', "_", text]))
+        .lines(ChildProcess.make(shell, ["-c", 'cygpath -w -- "$1"', "_", text]))
         .pipe(Effect.catch(() => Effect.succeed([] as string[])))
       const file = lines[0]?.trim()
       if (!file) return
@@ -646,7 +650,9 @@ export const ShellTool = Tool.define(
       const meta = [...input.notes]
       if (expired) {
         meta.push(
-          `shell tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.`,
+          input.timeout < MOST_SECONDS * 1000
+            ? `shell tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds, up to ${MOST_SECONDS * 1000}.`
+            : `shell tool terminated command after ${MOST_SECONDS} seconds, the longest a command may run. Run it in parts, or in the background with its output written to a file.`,
         )
       }
       if (aborted) meta.push("User aborted the command")
@@ -708,7 +714,8 @@ export const ShellTool = Tool.define(
               if (params.timeout !== undefined && params.timeout < 0) {
                 throw new Error(`Invalid timeout value: ${params.timeout}. Timeout must be a positive number.`)
               }
-              const timeout = params.timeout ?? defaultTimeoutMs
+              const longest = MOST_SECONDS * 1000
+              const timeout = Math.min(params.timeout ?? defaultTimeoutMs, longest)
               const env = yield* shellEnv(ctx, cwd)
               const missing = (program: string) => !which(program, env)
               const habits = windows
@@ -738,7 +745,14 @@ export const ShellTool = Tool.define(
                   cwd,
                   env,
                   timeout,
-                  notes: ps ? [...habits.notes, ...BashHabits.notes({ command, shell: name, missing })] : [],
+                  notes: [
+                    ...(params.timeout !== undefined && params.timeout > longest
+                      ? [
+                          `The time limit is at most ${MOST_SECONDS} seconds; the command was given ${MOST_SECONDS} seconds.`,
+                        ]
+                      : []),
+                    ...(ps ? [...habits.notes, ...BashHabits.notes({ command, shell: name, missing })] : []),
+                  ],
                 },
                 ctx,
               )

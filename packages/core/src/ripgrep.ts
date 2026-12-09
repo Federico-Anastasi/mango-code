@@ -56,6 +56,8 @@ export interface FindInput {
   readonly follow?: boolean
   readonly signal?: AbortSignal
   readonly onEntry?: (entry: Entry) => Effect.Effect<void>
+  /** Globs of paths left out, with rg's own matching: a folder named here is not walked. */
+  readonly exclude?: readonly string[]
 }
 
 export interface GlobInput {
@@ -195,6 +197,7 @@ const layer = Layer.effect(
             ...(input.hidden ? ["--hidden"] : []),
             ...(input.follow ? ["--follow"] : []),
             ...(input.pattern === "*" ? [] : [`--glob=${input.pattern}`]),
+            ...(input.exclude ?? []).map((glob) => `--glob=!${glob}`),
             "--glob=!**/.git/**",
             ".",
           ],

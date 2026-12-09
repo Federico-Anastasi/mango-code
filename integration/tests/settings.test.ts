@@ -9,7 +9,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
-import { start, REPO, type Environment } from "./environment";
+import { REPO, start, waitUntil, type Environment } from "./environment";
 import { systemMessages } from "./requests";
 
 let env: Environment;
@@ -27,10 +27,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 const url = () => `${env.agent}/mango/settings?directory=${encodeURIComponent(env.project)}`;
@@ -61,14 +57,6 @@ const chatRequests = () => engineRequests().filter((r) => r?.route?.startsWith("
 /** The weights the agent keeps for the settings page (its state folder, given by the app). */
 const WEIGHTS_FILE = () => path.join(env.data, "agent", "state", "opencode", "prompt-weights.json");
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8"));
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(200);
-  }
-}
 
 /** Closes the app and starts it again on the same folders, until its agent answers and its model is loaded. */
 async function restart() {
@@ -310,7 +298,7 @@ test("wrong requests or files that cannot be read say what is wrong", async () =
   const stop = mc.listen(env.project, (e) => e.properties?.sessionID === id && events.push(e));
   await Bun.sleep(300);
   await mc.send(id, env.project, "Hello", { model: "fake" });
-  for (let i = 0; i < 40 && !events.some((e) => e.type === "session.error"); i++) await Bun.sleep(250);
+  await waitUntil(() => events.some((e) => e.type === "session.error"), "the session error", 10_000);
   stop();
   const error = events.find((e) => e.type === "session.error");
   expect(error, JSON.stringify(events.map((e) => e.type))).toBeDefined();

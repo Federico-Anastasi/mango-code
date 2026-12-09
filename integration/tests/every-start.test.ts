@@ -8,29 +8,22 @@
 // one is there, and an update that failed says why in Computer with «Riprova». Fake
 // engine, no GPU used.
 // `bun test --cwd integration tests/every-start.test.ts`, after `cargo build -p mango-code -p engine` in app/. With
-// `MC_PHOTOS=<folder>` it saves a screenshot per step there.
+// `MANGO_TEST_SCREENSHOTS=<folder>` it saves a screenshot per step there.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
-import { page, windowPage, type Page } from "./cdp";
-import { FAKE_ENGINE_EXE, start, type Environment } from "./environment";
+import { windowPage, type Page } from "./cdp";
+import { engineCatalog, engineZip, mouseClick, photo, start, waitUntil, type Environment } from "./environment";
 
 let env: Environment;
 let mc: MangoCode;
 let p: Page;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
 const text = () => p.evaluate("document.body.innerText") as Promise<string>;
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const count = (selector: string) => p.evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`) as Promise<number>;
@@ -40,16 +33,6 @@ const chats = () =>
   (fs.existsSync(env.engineLog) ? fs.readFileSync(env.engineLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []).filter(
     (r: { route: string }) => r.route.startsWith("/v1/chat/completions"),
   );
-
-async function mouseClick(selector: string) {
-  const at = await p.evaluate(`(() => {
-    const q = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();
-    return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 };
-  })()`);
-  if (!at) throw new Error(`not on the page: ${selector}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"])
-    await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-}
 
 async function write(message: string) {
   await p.evaluate(`(() => { const el = document.querySelector('[contenteditable="true"]'); el.focus(); document.execCommand('insertText', false, ${JSON.stringify(message)}); })()`);
@@ -63,33 +46,12 @@ const computerText = () =>
 
 /** Settings › Computer, as the tray's «Settings…» opens a section. */
 async function openComputer() {
-  await p.evaluate(`window.dispatchEvent(new CustomEvent("mango-settings", { detail: { section: "computer" } }))`);
-  await waitUntil(async () => (await computerText()).includes("Motore"), "Settings › Computer");
-}
-
-/** The fake engine in a zip, as the catalog of the engines serves it. */
-function engineZip(name: string) {
-  const work = path.join(env.root, name);
-  fs.mkdirSync(work, { recursive: true });
-  fs.copyFileSync(FAKE_ENGINE_EXE, path.join(work, "llama-server.exe"));
-  const zipFile = path.join(env.root, `${name}.zip`);
-  const zipped = spawnSync("powershell", ["-NoProfile", "-Command", `Compress-Archive -Path '${path.join(work, "llama-server.exe")}' -DestinationPath '${zipFile}'`]);
-  expect(zipped.status).toBe(0);
-  return new Uint8Array(fs.readFileSync(zipFile));
-}
-
-/** The catalog of the engines with `version`, every build served at `url`. */
-function engineCatalog(version: string, url: string, zip: Uint8Array) {
-  const file = { url, size: zip.length, sha256: new Bun.CryptoHasher("sha256").update(zip).digest("hex") };
-  const builds = Object.fromEntries(["cpu", "vulkan", "cuda-12", "cuda-13"].map((b) => [b, file]));
-  fs.writeFileSync(path.join(env.root, "dist", "mango-engines.json"), JSON.stringify({ llamacpp: { version, gpu_check: false, build: builds } }));
-}
-
-async function photo(name: string) {
-  if (!process.env.MC_PHOTOS) return;
-  fs.mkdirSync(process.env.MC_PHOTOS, { recursive: true });
-  const shot = await p.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(process.env.MC_PHOTOS, `every-start-${name}.png`), Buffer.from(shot.result.data, "base64"));
+  // sent again while the section is not there: the page may have just opened and not be listening yet
+  await waitUntil(async () => {
+    await p.evaluate(`window.dispatchEvent(new CustomEvent("mango-settings", { detail: { section: "computer" } }))`);
+    await Bun.sleep(1000);
+    return (await computerText()).includes("Motore");
+  }, "Settings › Computer");
 }
 
 beforeAll(async () => {
@@ -108,21 +70,21 @@ afterAll(() => {
 test("the Home opens, never the last conversation, with the model's name in the top bar", async () => {
   await waitUntil(() => p.evaluate(`location.href === ${JSON.stringify(env.agent + "/")}`), "the window on the Home");
   await waitUntil(async () => (await barText()).startsWith("Fake model"), "the model in the bar");
-  await photo("1-home");
+  await photo(p, "every-start-1-home");
 }, 60_000);
 
 test("the model changes from the bar without waiting, and the bar says what it is doing", async () => {
-  await mouseClick('[data-action="titlebar-model"]');
-  await waitUntil(() => exists('[role="menu"] [data-option-key="second"]'), "the bar's menu");
-  await photo("2-menu");
-  await mouseClick('[role="menu"] [data-option-key="second"]');
+  await mouseClick(p, '[data-action="titlebar-model"]');
+  await waitUntil(() => exists('[role="menu"] [data-option-key="mango:second"]'), "the bar's menu");
+  await photo(p, "every-start-2-menu");
+  await mouseClick(p, '[role="menu"] [data-option-key="mango:second"]');
   await waitUntil(async () => (await control()).model.model === "second", "the second model chosen");
   await waitUntil(async () => (await barText()) === "Model second", "the second model in the bar", 120_000);
-  await photo("3-changed");
+  await photo(p, "every-start-3-changed");
 }, 180_000);
 
 test("a message written while the cards are lent waits; the X puts one back; when the model is ready they leave together", async () => {
-  await mouseClick('[aria-label="Nuova conversazione"]');
+  await mouseClick(p, '[aria-label="Nuova conversazione"]');
   await waitUntil(() => exists('[contenteditable="true"]'), "the composer of a new conversation");
   // another program takes the cards until it exits
   const holder = spawn("ping", ["-n", "120", "127.0.0.1"], { stdio: "ignore" });
@@ -139,7 +101,7 @@ test("a message written while the cards are lent waits; the X puts one back; whe
   await waitUntil(async () => (await count('[data-slot="mango-pending-item"]')) === 3, "the third waiting message");
   expect(await text()).toContain("In attesa: parte da sola appena il modello è pronto");
   expect(await text()).toContain("Le schede video sono in prestito");
-  await photo("4-waiting");
+  await photo(p, "every-start-4-waiting");
   // the X of the last one: back in the box, out of the waiting list
   await p.evaluate(`[...document.querySelectorAll('[data-action="mango-pending-restore"]')].at(-1).click()`);
   await waitUntil(async () => (await count('[data-slot="mango-pending-item"]')) === 2, "two waiting");
@@ -153,7 +115,7 @@ test("a message written while the cards are lent waits; the X puts one back; whe
   expect(JSON.stringify(sent.at(-1).body)).toMatch(/Sort the October invoices\\n\\nThen the November ones/);
   expect(JSON.stringify(sent.at(-1).body)).not.toContain("I put this back in the box");
   await waitUntil(async () => (await count('[data-slot="mango-pending-item"]')) === 0, "nothing waiting");
-  await photo("5-sent");
+  await photo(p, "every-start-5-sent");
 }, 240_000);
 
 test("in a long conversation the waiting message comes into view, with the line under it", async () => {
@@ -190,7 +152,7 @@ test("in a long conversation the waiting message comes into view, with the line 
     })()`;
     await waitUntil(() => p.evaluate(seen('[data-slot="mango-pending-item"]')), "the waiting message in view", 10_000);
     expect(await p.evaluate(seen('[data-slot="mango-pending-note"]'))).toBe(true);
-    await photo("5b-long-wait");
+    await photo(p, "every-start-5b-long-wait");
 
     // who scrolled up to read stays where they are when another message comes to wait
     const scroller = `(() => {
@@ -229,7 +191,7 @@ test("a start that fails says why on the Home, with Retry and the settings", asy
   expect(await exists('[data-action="mango-failed-settings"]')).toBe(true);
   // nothing is in use; the Home and the line above the box say why
   expect(await barText()).toBe("Nessun modello in uso");
-  await photo("6-does-not-start");
+  await photo(p, "every-start-6-does-not-start");
 }, 180_000);
 
 test("«Parti con …» starts the model that fits for this time only, and «Riprova» tries the one that did not start again", async () => {
@@ -239,7 +201,7 @@ test("«Parti con …» starts the model that fits for this time only, and «Rip
   expect(typeof proposal?.label).toBe("string");
   expect(await text()).toContain(`Parti con ${proposal.label}`);
   const defaultModel = (await control()).default_model;
-  await mouseClick('[data-action="mango-failed-proposal"]');
+  await mouseClick(p, '[data-action="mango-failed-proposal"]');
   await waitUntil(async () => (await control()).model.phase === "ready" && (await control()).model.model === proposal.model, "the proposed model ready", 120_000);
   await waitUntil(async () => (await barText()) === proposal.label, "the proposed model in the bar");
   expect(await exists('[data-component="mango-failed"]')).toBe(false);
@@ -259,16 +221,16 @@ test("«Parti con …» starts the model that fits for this time only, and «Rip
   } finally {
     fs.renameSync(`${weights}.away`, weights);
   }
-  await mouseClick('[data-action="mango-failed-retry"]');
+  await mouseClick(p, '[data-action="mango-failed-retry"]');
   await waitUntil(async () => (await control()).model.phase === "ready" && (await control()).model.model === "second", "the model loaded at the second try", 120_000);
   await waitUntil(async () => (await barText()) === "Model second", "the model in the bar");
   await waitUntil(async () => !(await exists('[data-component="mango-failed"]')), "the box gone");
-  await photo("6b-retry");
+  await photo(p, "every-start-6b-retry");
 }, 300_000);
 
 test("after an update of the app that brings a new engine, it arrives by itself: the bar, the Home and the line say so, never the welcome", async () => {
   // The new engine: the fake engine in a zip, served half at once and half when the test says so.
-  const zip = engineZip("new-engine");
+  const zip = engineZip(env, "new-engine");
   let release = () => {};
   const released = new Promise<void>((ok) => (release = ok));
   const server = http.createServer(async (req, res) => {
@@ -280,13 +242,13 @@ test("after an update of the app that brings a new engine, it arrives by itself:
   });
   await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
   try {
-    engineCatalog("new", `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/engine.zip`, zip);
+    engineCatalog(env, "new", `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/engine.zip`, zip);
 
     // the app updated: it starts again with the models on the disk and their engine at the old version
     p.close();
     await env.restart();
     await waitUntil(async () => (await control()).downloads?.some((d: { engine_only: boolean }) => d.engine_only), "the engine queued at the start", 180_000);
-    p = await page(env.cdp!, (t) => t.url.startsWith(env.agent), 120_000);
+    p = await windowPage(env.cdp!, env.agent, 120_000);
     await waitUntil(() => p.evaluate(`location.href === ${JSON.stringify(env.agent + "/")}`), "the window on the Home", 60_000);
     await waitUntil(async () => (await barText()).startsWith("Aggiorno il motore"), "the bar says the engine is updating");
     await waitUntil(() => exists('[data-component="mango-download"][data-engine]'), "the Home says the engine is arriving");
@@ -294,10 +256,10 @@ test("after an update of the app that brings a new engine, it arrives by itself:
     // the bar's name and its state are two pieces (the name gives way in a narrow window): read as the bar is read aloud
     expect(await barText()).toMatch(/^Aggiorno il motore · \d+%$/);
     expect((await (await fetch(`${env.engine}/control/computer`)).json()).engine.update).toBe(true);
-    await photo("7-updating-the-engine");
+    await photo(p, "every-start-7-updating-the-engine");
 
     // Models: one row brings the engine, named after it; the models that wait for it stay in their rows, with
-    // «Aspetta il motore nuovo», none among those to download
+    // «Il motore nuovo arriva da solo», none among those to download
     await p.evaluate(`window.dispatchEvent(new CustomEvent("mango-settings", { detail: { section: "models" } }))`);
     // the download's row comes with the state, the models' rows with the list read after it
     await waitUntil(async () => (await exists('[data-component="settings-models"] [data-download-row]')) && (await exists('[data-model-row="second"]')), "Settings › Models");
@@ -305,18 +267,18 @@ test("after an update of the app that brings a new engine, it arrives by itself:
     expect(await p.evaluate(`document.querySelector('[data-download-row]').innerText`)).toContain("llama.cpp");
     for (const key of ["fake", "second"]) {
       expect(await count(`[data-model-row="${key}"]`)).toBe(1);
-      expect(await p.evaluate(`document.querySelector('[data-model-row="${key}"]').innerText`)).toContain("Aspetta il motore nuovo");
+      expect(await p.evaluate(`document.querySelector('[data-model-row="${key}"]').innerText`)).toContain("Il motore nuovo arriva da solo");
     }
     // a model on the computer that does not fit says so with its row closed, once the hardware is read
     await waitUntil(async () => (await count('[data-model-row="huge"] [data-slot="settings-model-no-fit"]')) === 1, "«huge» does not fit");
     expect(await count('[data-model-row="fake"] [data-slot="settings-model-no-fit"]')).toBe(0);
-    await photo("7b-models-wait");
+    await photo(p, "every-start-7b-models-wait");
 
     // Computer: «Aggiorna il motore», and its answer under the engine's line
     await openComputer();
     expect(await p.evaluate(`document.querySelector('[data-action="settings-computer-update-engine"]').innerText`)).toBe("Aggiorna il motore");
     expect(await computerText()).toContain("questa versione di Mango Code ne porta uno nuovo");
-    await mouseClick('[data-action="settings-computer-update-engine"]');
+    await mouseClick(p, '[data-action="settings-computer-update-engine"]');
     await waitUntil(async () => (await computerText()).includes("Scarico la versione nuova del motore"), "the answer of «Aggiorna il motore»");
 
     release();
@@ -337,7 +299,7 @@ test("after an update of the app that brings a new engine, it arrives by itself:
 
 test("an update of the engine that failed says why in Computer, with «Riprova» that brings it", async () => {
   // the server refuses until the test lets it give the engine
-  const zip = engineZip("newer-engine");
+  const zip = engineZip(env, "newer-engine");
   let open = false;
   const server = http.createServer((req, res) => {
     if (req.url !== "/engine.zip" || !open) return void res.writeHead(404).end();
@@ -345,7 +307,7 @@ test("an update of the engine that failed says why in Computer, with «Riprova»
   });
   await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
   try {
-    engineCatalog("newer", `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/engine.zip`, zip);
+    engineCatalog(env, "newer", `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/engine.zip`, zip);
     p.close();
     await env.restart();
     await waitUntil(
@@ -353,7 +315,7 @@ test("an update of the engine that failed says why in Computer, with «Riprova»
       "the update of the engine failed",
       180_000,
     );
-    p = await page(env.cdp!, (t) => t.url.startsWith(env.agent), 120_000);
+    p = await windowPage(env.cdp!, env.agent, 120_000);
     await openComputer();
     await waitUntil(async () => (await computerText()).includes("L'aggiornamento del motore non è riuscito"), "Computer says why");
     expect(await computerText()).not.toContain("Scarico la versione nuova");
@@ -361,10 +323,10 @@ test("an update of the engine that failed says why in Computer, with «Riprova»
     expect(await computerText()).toContain("Il server non dà i file di «llama.cpp");
     expect(await computerText()).not.toContain("Fake model");
     expect(await p.evaluate(`document.querySelector('[data-action="settings-computer-update-engine"]').innerText`)).toBe("Riprova");
-    await photo("8-engine-failed");
+    await photo(p, "every-start-8-engine-failed");
 
     open = true;
-    await mouseClick('[data-action="settings-computer-update-engine"]');
+    await mouseClick(p, '[data-action="settings-computer-update-engine"]');
     await waitUntil(async () => (await control()).model.phase === "ready", "the model loads with the newer engine", 120_000);
     await waitUntil(async () => (await computerText()).includes("è quello di questa versione di Mango Code"), "Computer: the engine is this version's");
     expect(await computerText()).not.toContain("non è riuscito");

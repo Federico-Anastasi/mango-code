@@ -19,11 +19,10 @@
 //
 //   click, fill, fill_form, press_key, drag, hover, upload_file have includeSnapshot, which
 //   defaults to FALSE: if the tree is there, it is because the model asked for it. Cutting it
-//   behind its back - as the first version of this file did - made it blind right after a
-//   click: it asked for the page, got a note instead, concluded the panel was stuck and started
-//   pressing Escape at random. The context was saved and the navigation broke.
+//   behind its back makes it blind right after a click: it asks for the page, gets a note instead,
+//   concludes the panel is stuck and presses Escape at random.
 //
-// WHAT IT DOES NOW. For the second group it does NOT touch the output: it acts BEFORE, turns
+// So for the second group it does NOT touch the output: it acts BEFORE, turns
 // includeSnapshot off in the request, and then says so plainly in the reply. The model receives
 // exactly what the message describes - no surprises - and knows how to get the tree back if it
 // really needs it. This is the difference between optimizing and lying.

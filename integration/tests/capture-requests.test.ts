@@ -13,7 +13,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { MangoCode, find, type Step } from "../client/mango-code";
-import { FAKE_ENGINE_EXE, REPO, start } from "./environment";
+import { FAKE_ENGINE_EXE, freePort, REPO, start } from "./environment";
 import { chatRequests, type ChatBody } from "./requests";
 
 const FIXTURES = path.join(REPO, "app", "crates", "engine-cfg", "tests", "requests");
@@ -64,6 +64,9 @@ function normalize(value: unknown, places: [string, string][]): unknown {
   return value;
 }
 
+/** The slot that the engine's manager names in a request is not part of what the agent sends. */
+const withoutSlot = (body: ChatBody): ChatBody => Object.fromEntries(Object.entries(body).filter(([name]) => name !== "id_slot")) as ChatBody;
+
 /** Runs one scenario in its own environment and returns the request `pick` chooses, normalized. `to`: the model the turns
  *  use and the log of the engine that receives them, when it is not this PC's fake model. */
 async function capture(script: Script, options: Parameters<typeof start>[1], drive: Drive, pick: (requests: ChatBody[]) => ChatBody, to?: { model: string; log: string }) {
@@ -76,15 +79,14 @@ async function capture(script: Script, options: Parameters<typeof start>[1], dri
       for await (const step of mc.turn(id, env.project, text, { model: to?.model ?? "fake", attachments })) steps.push(step);
       expect(steps.at(-1)?.type).toBe("end");
     });
-    const body = pick(forTheModel(chatRequests(to?.log ?? env.engineLog).map((r) => r.body)));
-    const places = localPlaces([[env.project, "<WORKDIR>"], [env.method, "<WORKDIR>/method"], [env.root, "<TEMP>"], [os.tmpdir(), "<TEMP>"], [os.homedir(), "<HOME>"]]);
+    const body = pick(forTheModel(chatRequests(to?.log ?? env.engineLog).map((r) => withoutSlot(r.body))));
+    const places = localPlaces([[env.project, "<WORKDIR>"], [env.method, "<WORKDIR>/method"], [path.join(env.root, "temp"), "<TEMP>"], [env.root, "<TEMP>"], [os.tmpdir(), "<TEMP>"], [os.homedir(), "<HOME>"]]);
     const clean = normalize(body, places) as ChatBody;
     // Nothing of this PC may reach a file that is committed.
     for (const place of [os.homedir(), os.tmpdir()]) expect(JSON.stringify(clean).toLowerCase()).not.toContain(JSON.stringify(place).slice(1, -1).toLowerCase());
     return clean;
   } finally {
     env.close();
-    Bun.sleepSync(1500);
   }
 }
 
@@ -170,12 +172,7 @@ test("reasoning: the thinking of earlier turns", async () => {
 
 test("server: the first request of a conversation on an external server's model, as the server receives it", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mango-server-"));
-  const port = await new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
+  const port = await freePort();
   const log = path.join(dir, "requests.jsonl");
   const script = [{ text: "The project keyword is TANGERINE. — end" }];
   fs.writeFileSync(path.join(dir, "script.json"), JSON.stringify(script));

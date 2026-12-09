@@ -1987,3 +1987,34 @@ describe("session.message-v2.fromError: the engine of another PC", () => {
     expect(JSON.stringify(result)).not.toContain("0123456789abcdef")
   })
 })
+
+describe("session.message-v2.unread", () => {
+  const written = (id: string, extra: object = {}) =>
+    ({ ...basePart(id, `${id}-text`), type: "text", text: id, ...extra }) as SessionV1.Part
+  const sent = (id: string, ...parts: SessionV1.Part[]) => ({ info: userInfo(id), parts: parts.length ? parts : [written(id)] })
+  const ids = (list: SessionV1.WithParts[]) => list.map((message) => String(message.info.id))
+  const answered = (id: string, parentID: string) => ({ info: assistantInfo(id, parentID), parts: [] as SessionV1.Part[] })
+
+  test("the messages after the last one a step was given are unread; the ones before it stay", () => {
+    const all = [sent("m1"), answered("m2", "m1"), sent("m3"), sent("m4"), answered("m5", "m3"), sent("m6")]
+    expect(ids(MessageV2.unread(all))).toEqual(["m4", "m6"])
+  })
+
+  test("with no step at all, every message the user sent is unread", () => {
+    expect(ids(MessageV2.unread([sent("m1"), sent("m2")]))).toEqual(["m1", "m2"])
+    expect(MessageV2.unread([])).toEqual([])
+  })
+
+  test("what the loop wrote itself is not a message the user sent", () => {
+    const wake = sent("m3", written("m3", { synthetic: true }))
+    const compaction = sent("m4", { ...basePart("m4", "c"), type: "compaction", auto: true } as SessionV1.Part)
+    const attached = sent("m5", { ...basePart("m5", "f"), type: "file", mime: "image/png", url: "data:image/png;base64,AA==" } as SessionV1.Part)
+    const all = [sent("m1"), answered("m2", "m1"), wake, compaction, attached]
+    expect(ids(MessageV2.unread(all))).toEqual(["m5"])
+  })
+
+  test("a report the Team delivered is not the user's: it stays for the manager to read", () => {
+    const report = sent("m3", written("m3", { metadata: { team: { kind: "report", agent: "dev" } } }))
+    expect(ids(MessageV2.unread([sent("m1"), answered("m2", "m1"), report, sent("m4")]))).toEqual(["m4"])
+  })
+})

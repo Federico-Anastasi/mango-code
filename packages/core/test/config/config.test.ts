@@ -68,8 +68,8 @@ describe("Config", () => {
 
   it.effect("detects v1 configuration from any v1-only top-level key", () =>
     Effect.sync(() => {
-      expect(ConfigMigrateV1.isV1({ snapshot: false })).toBe(true)
-      expect(ConfigMigrateV1.isV1({ snapshot: false, agents: {} })).toBe(true)
+      expect(ConfigMigrateV1.isV1({ plugin: [] })).toBe(true)
+      expect(ConfigMigrateV1.isV1({ plugin: [], agents: {} })).toBe(true)
       expect(ConfigMigrateV1.isV1({ reference: {} })).toBe(true)
       expect(ConfigMigrateV1.isV1({ shell: "/bin/zsh", model: "anthropic/claude" })).toBe(false)
       expect(ConfigMigrateV1.isV1({ references: {} })).toBe(false)
@@ -310,7 +310,6 @@ describe("Config", () => {
                   prettier: { disabled: true },
                   custom: { command: ["custom-fmt", "$FILE"], extensions: [".foo"] },
                 },
-                lsp: { typescript: { disabled: true }, custom: { command: ["custom-lsp"], extensions: [".foo"] } },
                 attachments: {
                   image: { auto_resize: false, max_width: 1200, max_height: 900, max_base64_bytes: 1048576 },
                 },
@@ -392,10 +391,6 @@ describe("Config", () => {
             expect(documents[0]?.info.formatter).toEqual({
               prettier: { disabled: true },
               custom: { command: ["custom-fmt", "$FILE"], extensions: [".foo"] },
-            })
-            expect(documents[0]?.info.lsp).toEqual({
-              typescript: { disabled: true },
-              custom: { command: ["custom-lsp"], extensions: [".foo"] },
             })
             expect(documents[0]?.info.attachments).toEqual({
               image: { auto_resize: false, max_width: 1200, max_height: 900, max_base64_bytes: 1048576 },
@@ -501,7 +496,6 @@ describe("Config", () => {
               JSON.stringify({
                 shell: "/bin/zsh",
                 default_agent: "reviewer",
-                snapshot: false,
                 autoshare: true,
                 permission: {
                   bash: "ask",
@@ -581,7 +575,6 @@ describe("Config", () => {
             expect(documents[0]?.info).toBeInstanceOf(Config.Info)
             expect(documents[0]?.info.shell).toBe("/bin/zsh")
             expect(documents[0]?.info.default_agent).toBe("reviewer")
-            expect(documents[0]?.info.snapshots).toBe(false)
             expect(documents[0]?.info.share).toBe("auto")
             expect(documents[0]?.info.permissions).toEqual([
               { action: "bash", resource: "*", effect: "ask" },

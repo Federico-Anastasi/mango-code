@@ -57,7 +57,6 @@ export function adaptServerEvent(event: OpenCodeEvent): ServerEvent {
 }
 
 const coalescedKey = (event: QueuedServerEvent) => {
-  if (event.payload.type === "lsp.updated") return `lsp.updated:${event.directory}`
   if (event.payload.type === "message.part.updated") {
     const part = event.payload.properties.part
     return `message.part.updated:${event.directory}:${part.messageID}:${part.id}`

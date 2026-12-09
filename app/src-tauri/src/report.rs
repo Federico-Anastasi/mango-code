@@ -24,7 +24,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -499,12 +498,11 @@ fn issue_url(computer: &str, file: &Path) -> Url {
 
 /// Windows, processor, memory, cards and the model in use (`model`: the one the engine runs or is loading, "-" if none).
 fn computer(model: String) -> Computer {
-    let windows = std::process::Command::new("cmd")
-        .args(["/c", "ver"])
-        .creation_flags(mango_common::CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    // The plans' own reading (no WMI, no driver calls beyond the list): a report is often sent from a PC where something
+    // hangs, and it must not wait on it.
+    let v = engine_cfg::inspect::windows_version();
+    let build = v.revision.map_or(format!("{}.{}.{}", v.major, v.minor, v.build), |r| format!("{}.{}.{}.{r}", v.major, v.minor, v.build));
+    let windows = format!("Microsoft Windows [Version {build}]");
     match engine_cfg::hardware::detect_bare() {
         Ok(hw) => Computer {
             windows,
@@ -880,10 +878,8 @@ engine on http://127.0.0.1:8080, listening 0.0.0.0, Mango Code 0.1.0, version 10
     #[test]
     fn behind_a_company_filter_with_an_unknown_certificate_the_report_says_what_to_do() {
         let proxy = fake_proxy::FakeProxy::start(fake_proxy::Mode::Inspect);
-        // The one test of this file that touches the environment: the other tests only call this computer, which no proxy sees.
-        std::env::set_var("HTTPS_PROXY", &proxy.address);
-        let result = a_report().send("https://key@o1.ingest.de.sentry.io/2", "0.1.0", None, &[]);
-        std::env::remove_var("HTTPS_PROXY");
+        // The filter is named for this thread only: the other tests only call this computer, which no proxy sees.
+        let result = mango_common::internet::with_system_proxy(&proxy.address, || a_report().send("https://key@o1.ingest.de.sentry.io/2", "0.1.0", None, &[]));
         let e = result.unwrap_err();
         assert_eq!(e.code, "unavailable");
         assert!(e.message.contains(&mango_common::internet::certificate_message()), "{}", e.message);

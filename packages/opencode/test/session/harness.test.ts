@@ -161,6 +161,41 @@ describe("Mango Harness 1", () => {
   })
 })
 
+describe("the harness a catalog model declares", () => {
+  const catalog = (models: Record<string, unknown>) => {
+    const home = path.join(data, "home")
+    fs.mkdirSync(home, { recursive: true })
+    fs.writeFileSync(path.join(home, "mango-models.json"), JSON.stringify({ models }))
+    process.env.MANGO_HOME = home
+    Harness.forget()
+  }
+
+  test("is the model's, with no choice saved", () => {
+    catalog({ fusion: { harness: "mango-harness-2" }, other: {} })
+    expect(Harness.forModel("fusion").id).toBe("mango-harness-2")
+    expect(Harness.forModel("other").id).toBe(Harness.DEFAULT)
+  })
+
+  test("wins over a choice saved before the catalog declared it", () => {
+    own("mine", { name: "Mine", from: "mango-harness-1" })
+    choose({ fusion: "mine", other: "mine" })
+    catalog({ fusion: { harness: "mango-harness-2" }, other: {} })
+    expect(Harness.forModel("fusion").id).toBe("mango-harness-2")
+    expect(Harness.forModel("other").id).toBe("mine")
+  })
+
+  test("is not the harness of a server's model that has the same name", () => {
+    catalog({ fusion: { harness: "mango-harness-2" } })
+    expect(Harness.forModel("fusion", "server-1").id).toBe(Harness.DEFAULT)
+  })
+
+  test("is the shipped catalog's: Mango Fusion runs on Mango Harness 2", () => {
+    process.env.MANGO_HOME = path.join(import.meta.dir, "../../../../launcher")
+    Harness.forget()
+    expect(Harness.forModel("fusion").id).toBe("mango-harness-2")
+  })
+})
+
 describe("Mango Harness 2", () => {
   test("brings its prompt, its tools, its skills and its hooks with their numbers", () => {
     choose({ fusion: "mango-harness-2" })

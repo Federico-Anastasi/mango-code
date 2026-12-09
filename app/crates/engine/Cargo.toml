@@ -25,6 +25,12 @@ test = false
 [dev-dependencies]
 tempfile = "3.27.0"
 
+# A fake llama-fit-params (the memory fit of the official engine): the manager tests.
+[[bin]]
+name = "fake-fit-params"
+path = "src/bin/fake-fit-params.rs"
+test = false
+
 # The speed bench: each model started the way the app starts it.
 [[bin]]
 name = "mango-bench"

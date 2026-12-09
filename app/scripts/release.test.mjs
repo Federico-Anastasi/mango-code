@@ -38,10 +38,11 @@ test("release notes without a list of changes, or with an empty one, are an erro
   assert.throws(() => whatChanged("**Changed since 0.1.0**\n\n**What to expect**\n- Something.\n"), /empty/)
 })
 
-test("the notes of the release in the repo give the text the manifest carries", () => {
-  const notes = whatChanged(fs.readFileSync(path.join(app, "release-notes", "v0.1.0.md"), "utf8"))
-  assert.match(notes, /^- Mango Code on your phone is a web app made for the phone/)
-  assert.doesNotMatch(notes, /[`*]|Windows 10 or 11/)
+test("the notes give the manifest the list of changes alone, in plain text", () => {
+  const notes = whatChanged(
+    "Mango Code 0.9.0 for Windows 10 or 11.\n\n**Changed since 0.8.0**\n\n- The `Context` row says why.\n* **Faster** downloads.\n\n**What to expect**\n- Something else.\n",
+  )
+  assert.equal(notes, "- The Context row says why.\n- Faster downloads.")
 })
 
 test("the version is the same everywhere, the tag is v + version, the notes exist", () => {

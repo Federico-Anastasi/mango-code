@@ -1,7 +1,7 @@
-//! The PC's hardware: graphics cards of every brand, CPU, RAM. From here the engine build is chosen
+//! The PC's hardware as the plans read it: graphics cards of every brand, CPU, RAM. From here the engine build is chosen
 //! (`choose_build`) and it is decided whether an optimized profile applies (`profiles.rs`).
 //!
-//! Where each thing is read from:
+//! It is a projection of the readings of `inspect` (`Hardware::from_parts`), the one place that reads the computer:
 //! - **NVIDIA** from NVML (`nvml.dll`, the driver's library): name, memory, compute capability and the maximum
 //!   CUDA version the driver supports. No process to launch (so no console window), no text to interpret, and the
 //!   errors have a type. The index is that of `CUDA_DEVICE_ORDER=PCI_BUS_ID`, the same that `CUDA_VISIBLE_DEVICES`
@@ -11,29 +11,23 @@
 //!   sees the NVIDIA cards too, but doesn't give the CUDA version and for NVIDIA ones NVML rules; DXGI's NVIDIA
 //!   cards are only used if NVML doesn't answer (broken driver): they stay in the list, without CUDA version, and
 //!   the build will be Vulkan.
-//! - **the memory in use** on each card (`gpu_memory`): NVML for the NVIDIA cards, which is what the reserve of the
-//!   plans was measured with; for every other card Windows' counters of the memory dedicated to each adapter
+//! - **the memory in use** on each card (`gpu_memory`, and `Gpu::used_mib` less what Mango Code's own engine holds, which the
+//!   manager reports with `set_own_memory`): NVML for the NVIDIA cards; for every other card Windows' counters of the memory dedicated to each adapter
 //!   («GPU Adapter Memory», the ones Task Manager shows), matched to the DXGI adapter by its LUID. DXGI's own
-//!   `QueryVideoMemoryInfo` is not used: it counts only the calling process. The engine's `--list-devices`, which
+//!   `QueryVideoMemoryInfo` is not used for it: it counts only the calling process. The engine's `--list-devices`, which
 //!   gives the free memory of every brand, costs a process to start (and the card's driver loaded in it) at every
 //!   reading, and the reading is made whenever the state of the engine is asked.
 
-use crate::user;
+use crate::inspect::graphics::{self, Adapter, Graphics, NvidiaCard};
+use crate::inspect::{memory, processor::Processor, Inspection};
 use anyhow::{Context, Result};
-use mango_common::{tr, Build, Paths};
-use nvml_wrapper::error::NvmlError;
-use nvml_wrapper::Nvml;
+use mango_common::{Build, Paths};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE,
     PDH_MORE_DATA,
-};
-use windows::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, RelationProcessorCore, MEMORYSTATUSEX,
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,43 +54,64 @@ pub struct Gpu {
     pub cuda_driver: Option<(u32, u32)>,
     /// CUDA compute capability, e.g. (8, 6). NVIDIA with NVML only.
     pub cc: Option<(u32, u32)>,
+    /// Memory in use on the card by the programs other than Mango Code's own engine (the desktop, a game, another model), as
+    /// read when the hardware was detected. `None` when there is no reading (a card whose memory counters do not answer):
+    /// the plans then count nothing beyond what the engine itself takes.
+    #[serde(default)]
+    pub used_mib: Option<u64>,
+}
+
+/// Whether the name says the graphics are built into the processor. The BIOS gives such graphics part of the PC's own
+/// memory, and whether it counts as a card depends on how much (`Hardware::counts`). Windows does not say it in the
+/// adapter's description, so the name tells, and only a name that says it for certain is taken as integrated: any other is
+/// a card. Intel's integrated graphics are the HD, UHD and Iris ones, «Graphics» alone, «Arc Graphics» and the Arc 100V
+/// and 100T series; its discrete cards are the Arc A and B series (also the M ones of laptops), Iris Xe MAX and the Data
+/// Center GPUs. AMD's integrated ones end in «Graphics» (Radeon Graphics, Vega 8 Graphics, 780M Graphics) or are a number
+/// with an M and no RX; the cards named «RX <number>» and the professional ones (Pro, FirePro, WX) are discrete whatever
+/// the driver adds to the name.
+pub(crate) fn names_integrated_graphics(vendor: Vendor, name: &str) -> bool {
+    let name = name.replace("(TM)", "").replace("(tm)", "").replace("(R)", "").replace("(r)", "");
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    match vendor {
+        Vendor::Intel => {
+            let arc_card = |w: &&str| {
+                let number = w.strip_suffix('M').unwrap_or(*w);
+                number.starts_with(['A', 'B']) && (3..=4).contains(&number.len()) && digits(&number[1..])
+            };
+            let discrete = words.iter().any(|w| w.eq_ignore_ascii_case("MAX") || matches!(*w, "Data" | "Flex") || arc_card(w));
+            let rest = &words[words.len().min(1)..];
+            let integrated = words.iter().any(|w| matches!(*w, "HD" | "UHD" | "Iris"))
+                || rest == ["Graphics"]
+                || rest == ["Arc", "Graphics"]
+                || (rest.first() == Some(&"Arc") && words.iter().any(|w| w.strip_suffix(['V', 'T']).is_some_and(|n| n.len() == 3 && digits(n))));
+            integrated && !discrete
+        }
+        Vendor::Amd => {
+            let discrete_rx = words.windows(2).any(|w| w[0] == "RX" && w[1].starts_with(|c: char| c.is_ascii_digit()));
+            let professional = words.iter().any(|w| matches!(*w, "Pro" | "FirePro" | "WX"));
+            let mobile_number = words.iter().any(|w| w.strip_suffix('M').is_some_and(|n| n.len() == 3 && digits(n))) && !words.contains(&"RX");
+            !discrete_rx && !professional && (words.last() == Some(&"Graphics") || mobile_number)
+        }
+        Vendor::Nvidia | Vendor::Other => false,
+    }
+}
+
+/// The brand of a graphics card from the vendor number the adapter declares.
+pub(crate) fn vendor_from_id(id: u32) -> Vendor {
+    match id {
+        0x10DE => Vendor::Nvidia,
+        0x1002 | 0x1022 => Vendor::Amd,
+        0x8086 => Vendor::Intel,
+        _ => Vendor::Other,
+    }
 }
 
 impl Gpu {
-    /// The graphics built into the processor. The BIOS gives it part of the PC's own memory, and whether it counts as a
-    /// card depends on how much (`Hardware::counts`). Windows does not say it in the adapter's description, so the name tells, and
-    /// only a name that says it for certain is taken as integrated: any other is a card. Intel's integrated graphics are
-    /// the HD, UHD and Iris ones, «Graphics» alone, «Arc Graphics» and the Arc 100V and 100T series; its discrete cards
-    /// are the Arc A and B series (also the M ones of laptops), Iris Xe MAX and the Data Center GPUs. AMD's integrated
-    /// ones end in «Graphics» (Radeon Graphics, Vega 8 Graphics, 780M Graphics) or are a number with an M and no RX; the
-    /// cards named «RX <number>» and the professional ones (Pro, FirePro, WX) are discrete whatever the driver adds to
-    /// the name.
+    /// The graphics built into the processor, as its name says (`names_integrated_graphics`); whether it counts as a card
+    /// depends on its memory (`Hardware::counts`).
     pub fn is_integrated(&self) -> bool {
-        let name = self.name.replace("(TM)", "").replace("(tm)", "").replace("(R)", "").replace("(r)", "");
-        let words: Vec<&str> = name.split_whitespace().collect();
-        let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
-        match self.vendor {
-            Vendor::Intel => {
-                let arc_card = |w: &&str| {
-                    let number = w.strip_suffix('M').unwrap_or(*w);
-                    number.starts_with(['A', 'B']) && (3..=4).contains(&number.len()) && digits(&number[1..])
-                };
-                let discrete = words.iter().any(|w| w.eq_ignore_ascii_case("MAX") || matches!(*w, "Data" | "Flex") || arc_card(w));
-                let rest = &words[words.len().min(1)..];
-                let integrated = words.iter().any(|w| matches!(*w, "HD" | "UHD" | "Iris"))
-                    || rest == ["Graphics"]
-                    || rest == ["Arc", "Graphics"]
-                    || (rest.first() == Some(&"Arc") && words.iter().any(|w| w.strip_suffix(['V', 'T']).is_some_and(|n| n.len() == 3 && digits(n))));
-                integrated && !discrete
-            }
-            Vendor::Amd => {
-                let discrete_rx = words.windows(2).any(|w| w[0] == "RX" && w[1].starts_with(|c: char| c.is_ascii_digit()));
-                let professional = words.iter().any(|w| matches!(*w, "Pro" | "FirePro" | "WX"));
-                let mobile_number = words.iter().any(|w| w.strip_suffix('M').is_some_and(|n| n.len() == 3 && digits(n))) && !words.contains(&"RX");
-                !discrete_rx && !professional && (words.last() == Some(&"Graphics") || mobile_number)
-            }
-            Vendor::Nvidia | Vendor::Other => false,
-        }
+        names_integrated_graphics(self.vendor, &self.name)
     }
 
     /// Something is left on the card's own memory after the reserve; integrated graphics needs the memory of a card.
@@ -108,6 +123,27 @@ impl Gpu {
     /// lets them (`Hardware::borrows_ram`).
     pub fn needs_ram(&self) -> bool {
         self.is_integrated() && !self.holds_a_model()
+    }
+
+    /// What other programs hold on the card, in MiB; nothing when there is no reading.
+    pub fn others_mib(&self) -> u64 {
+        self.used_mib.unwrap_or(0)
+    }
+
+    /// What other programs hold, from `OTHER_PROGRAM_MIB` up: below it is the desktop, which the setups measured with the
+    /// profiles' engines already contain.
+    pub(crate) fn programs_mib(&self) -> u64 {
+        self.used_mib.filter(|&u| u >= OTHER_PROGRAM_MIB).unwrap_or(0)
+    }
+
+    /// What the engine and the driver take of the card (`most`: before any request), by what the measure covers: an NVIDIA card with
+    /// CUDA has it, the others keep the count from before.
+    fn reserve_mib(&self, most: bool) -> u64 {
+        match (self.vendor == Vendor::Nvidia && self.cuda_driver.is_some(), most) {
+            (true, false) => GPU_RESERVE_MIB,
+            (true, true) => GPU_MOST_RESERVE_MIB,
+            (false, _) => UNMEASURED_RESERVE_MIB,
+        }
     }
 
     /// The card has tensor cores, which llama.cpp's fast paths for reading the prompt count on. Volta and Ampere and
@@ -126,8 +162,11 @@ impl Gpu {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cpu {
     pub name: String,
-    /// Physical cores (not threads).
+    /// Physical cores (not threads), those of low efficiency included.
     pub cores: u32,
+    /// The cores of the highest efficiency class; 0 when it is not known (a computer described by hand).
+    #[serde(default)]
+    pub performance_cores: u32,
     pub avx2: bool,
     pub avx512: bool,
 }
@@ -143,22 +182,61 @@ pub struct Hardware {
     /// Why NVML didn't answer although the NVIDIA driver is there (an old card with a legacy driver, a broken
     /// installation). The NVIDIA cards then come from DXGI, without CUDA. For the startup log.
     pub nvml_error: Option<String>,
+    /// The bandwidth of the memory a model reaches writing on the processor, in MiB/s, from the computer's measure
+    /// (`measure::File::processor_bandwidth_mib_s`); `None` when it was not measured, and the speed bands use a fixed one.
+    #[serde(default)]
+    pub cpu_bandwidth_mib_s: Option<u64>,
 }
 
-/// Margin for the engine's compute buffers: what `-fit` would leave free by default.
-const COMPUTE_MARGIN_MIB: u64 = 1024;
+// The three constants below (`ENGINE_FLOOR_MIB`, `ENGINE_OVERHEAD_MIB`, `DRIVER_RESERVED_MIB`) are the estimate made before anything
+// starts: where a model runs, which cards it takes, what the settings offer. They come from one card and one model and can be wrong
+// for others, so the context a model on dedicated cards starts with is not theirs: official llama.cpp's own fit measures it at the
+// start (`fit.rs`).
 
-/// Memory that Windows (screen, DWM) and the CUDA context take from each card (measured, see `split.rs`) plus the
-/// margin for the engine's compute buffers.
-pub(crate) const GPU_RESERVE_MIB: u64 = 1100 + COMPUTE_MARGIN_MIB;
+/// What the engine takes on a card beyond weights, the image encoder and the cache: its CUDA context and its compute buffers. Measured
+/// with NVML's memory in use on an empty RTX 3060 Ti, official-engine arguments (`-fit off -ngl all --no-warmup`, default f16 cache),
+/// Mango Fusion 0.1 Q4_K_M (4600 MiB) with its f16 projector (817 MiB), engine b12110-5dc4b99 for CUDA 12: ready, 5785 MiB at 32,768
+/// tokens and 6529 at 131,072, which is 123 and 195 MiB over weights, projector and cache; after one request with a 1024x768
+/// picture 5921 and 6665, 136 MiB more at both (that is the encoder's compute, counted in the model's need:
+/// `catalog::ENCODER_COMPUTE_MIB`). This is the 195 at the largest context measured, rounded up.
+const ENGINE_FLOOR_MIB: u64 = 200;
+
+/// The same, counted with room to spare: the cost grows with the context (123 to 195 MiB over 98,304 more tokens, about 0.7 MiB for
+/// each 1,024), which at 262,144 tokens, the largest context of the catalog, makes about 300. It is one model on one card with
+/// one engine: other engines and models (the compute buffers follow the model's shape) may differ, which is what the gap to
+/// `ENGINE_FLOOR_MIB` is for.
+const ENGINE_OVERHEAD_MIB: u64 = 300;
+
+/// What the driver keeps of a card for itself, which NVML's memory in use does not count: total less in use less free, read on
+/// idle cards (RTX 3060 Ti 167 MiB, GTX 1660 SUPER 178 MiB), rounded up.
+pub(crate) const DRIVER_RESERVED_MIB: u64 = 180;
+
+/// What is taken off a card that nothing else holds, for a model to count on: the cards the measure above covers.
+pub(crate) const GPU_RESERVE_MIB: u64 = DRIVER_RESERVED_MIB + ENGINE_OVERHEAD_MIB;
+
+/// The same, for the most a model can count on.
+pub(crate) const GPU_MOST_RESERVE_MIB: u64 = DRIVER_RESERVED_MIB + ENGINE_FLOOR_MIB;
+
+/// What is taken off the other cards (AMD, Intel, NVIDIA without CUDA), as before that measure: 1100 MiB for the driver and the
+/// context, read from the profiles' engines' log on NVIDIA cards with CUDA, and the 1024 MiB that llama.cpp's own `-fit` leaves free
+/// on every device. No reading of those cards supports a smaller one.
+pub(crate) const UNMEASURED_RESERVE_MIB: u64 = 1100 + 1024;
+
+/// What a card holds from this on counts as another program's: the desktop of one screen was read at a few hundred MiB, and a
+/// large one, or two, hold less than this. Round, not measured.
+pub(crate) const OTHER_PROGRAM_MIB: u64 = 1024;
+
+/// What the engine's margin is counted at on the PC's memory that the integrated graphics borrows, which no reading covers: what
+/// llama.cpp's own `-fit` leaves free on every device by default (`-fitt`, 1024 MiB).
+const RAM_COMPUTE_MARGIN_MIB: u64 = 1024;
 
 /// RAM left to Windows and the other programs when a model takes the PC's memory: on the processor, or on the
 /// integrated graphics that borrows it.
 pub(crate) const RAM_RESERVE_MIB: u64 = 4096;
 
-/// A card counts only if something is left on it after the reserve. On a 2 GiB card (a GT 710) no model fits:
-/// counting it would pick an engine build for a card no model uses.
-const MIN_GPU_MEMORY_MIB: u64 = GPU_RESERVE_MIB + 1;
+/// A card counts only above 2 GiB: a GT 710, sold with 1 or 2 GiB, holds no model, and counting it would pick an engine build for a
+/// card no model uses.
+const MIN_GPU_MEMORY_MIB: u64 = 2049;
 
 /// Integrated graphics counts when the BIOS gives it 8 GB or more: a Ryzen AI Max, or a mini PC set that way. What a laptop gives
 /// by default (512 MiB to 4 GiB) is taken from the processor's memory without leaving room for a model and its
@@ -168,7 +246,7 @@ const MIN_INTEGRATED_GPU_MEMORY_MIB: u64 = 7 * 1024;
 /// CUDA version of the official llama.cpp builds: the driver must support it, and for 13 the cards must be Turing
 /// or later (CUDA 13 dropped the earlier architectures).
 const CUDA_12_BUILD: (u32, u32) = (12, 4);
-const CUDA_13_BUILD: (u32, u32) = (13, 4);
+const CUDA_13_BUILD: (u32, u32) = (13, 5);
 const CC_MIN_CUDA_13: (u32, u32) = (7, 5);
 
 impl Hardware {
@@ -217,12 +295,19 @@ impl Hardware {
     /// left to Windows and the other programs, less the engine's margin. Whether it really holds is seen at the start
     /// (`taken_before_start`), where the processor takes over if it does not.
     pub(crate) fn borrowable_mib(&self, g: &Gpu) -> u64 {
-        g.shared_mib.min(self.ram_mib.saturating_sub(RAM_RESERVE_MIB)).saturating_sub(COMPUTE_MARGIN_MIB)
+        g.shared_mib.min(self.ram_mib.saturating_sub(RAM_RESERVE_MIB)).saturating_sub(RAM_COMPUTE_MARGIN_MIB)
     }
 
-    /// The memory of `g` a model can count on for its weights and cache.
+    /// The memory of `g` a model can count on for its weights and cache with room to spare: what the card has beyond what other
+    /// programs hold, the driver's reserve and the engine's context and compute buffers (`GPU_RESERVE_MIB`).
     pub fn model_memory_mib(&self, g: &Gpu) -> u64 {
-        if self.borrows_ram(g) { self.borrowable_mib(g) } else { g.memory_mib.saturating_sub(GPU_RESERVE_MIB) }
+        if self.borrows_ram(g) { self.borrowable_mib(g) } else { g.memory_mib.saturating_sub(g.others_mib() + g.reserve_mib(false)) }
+    }
+
+    /// The most `g` can give a model: with only what the engine needs before a request (`ENGINE_FLOOR_MIB`). What is between this and
+    /// `model_memory_mib` is where the engine's start says whether the model fits.
+    pub fn most_memory_mib(&self, g: &Gpu) -> u64 {
+        if self.borrows_ram(g) { self.borrowable_mib(g) } else { g.memory_mib.saturating_sub(g.others_mib() + g.reserve_mib(true)) }
     }
 
     /// The PC has Turing cards (compute capability 7.5) and none of them has tensor cores: the GTX 16 family. An engine
@@ -237,7 +322,9 @@ impl Hardware {
 
 /// This PC's hardware with the user's choice on the integrated graphics: what every plan and every verdict reads.
 pub fn detect(paths: &Paths) -> Result<Hardware> {
-    Ok(Hardware { integrated: crate::choices::read(paths)?.computer.integrated, ..detect_bare()? })
+    let (choices, bare) = (crate::choices::read(paths)?, detect_bare()?);
+    let cpu_bandwidth_mib_s = crate::measure::processor_bandwidth_mib_s(paths, bare.cpu.cores, choices.computer.threads);
+    Ok(Hardware { integrated: choices.computer.integrated, cpu_bandwidth_mib_s, ..bare })
 }
 
 /// This PC's hardware as it is, without the user's choices. Development builds read it from the JSON file `MANGO_HARDWARE`
@@ -249,15 +336,57 @@ pub fn detect_bare() -> Result<Hardware> {
             return serde_json::from_str(&text).with_context(|| format!("MANGO_HARDWARE {}", file.to_string_lossy()));
         }
     }
-    let (nvidia, nvml_error) = match nvidia_gpus() {
-        Ok(gpus) => (gpus.into_iter().map(|(gpu, _)| gpu).collect(), None),
-        // No NVIDIA driver on this PC: nothing to report.
-        Err(NvmlError::DriverNotLoaded | NvmlError::LibraryNotFound | NvmlError::LibloadingError(_)) => (Vec::new(), None),
-        // A driver that doesn't answer as asked (a GT 710's legacy driver lacks functions of today's NVML) must not
-        // keep the app from starting: DXGI's cards stand in (`merge`) and at worst the model runs on the processor.
-        Err(e) => (Vec::new(), Some(e.to_string())),
-    };
-    Ok(Hardware { gpus: merge(nvidia, dxgi_gpus()?), cpu: cpu()?, ram_mib: ram_mib()?, integrated: false, nvml_error })
+    let (graphics, nvidia_used) = graphics::read_with_memory(false)?;
+    let mut hw = Hardware::from_parts(&graphics, &crate::inspect::processor::read()?, memory::total_mib()?);
+    // The counters of the other brands cost the first reading of a process about a second: asked only if a card needs them.
+    let others_count = hw.gpus.iter().skip(graphics.nvidia.len()).any(|g| g.holds_a_model());
+    let nvidia: Vec<(NvidiaCard, u64)> = graphics.nvidia.iter().cloned().zip(nvidia_used).collect();
+    let in_use = if others_count || graphics.nvidia.is_empty() { adapter_memory() } else { HashMap::new() };
+    hw.read_memory(&memory_of(&nvidia, &graphics.adapters, &in_use), &own_memory());
+    Ok(hw)
+}
+
+impl Hardware {
+    /// The hardware the plans read, from the readings of `inspect`. The NVIDIA cards are NVML's, in PCI order; the other
+    /// adapters of Windows follow them, and DXGI's NVIDIA ones count only when NVML sees none. The processor's cores are
+    /// the physical ones, those of low efficiency included.
+    pub(crate) fn from_parts(graphics: &Graphics, processor: &Processor, ram_mib: u64) -> Hardware {
+        let nvidia = graphics.nvidia.iter().enumerate().map(|(i, card)| Gpu {
+            index: i as u32,
+            name: card.name.value.clone(),
+            vendor: Vendor::Nvidia,
+            memory_mib: card.memory_mib.value,
+            shared_mib: 0,
+            cuda_driver: Some(card.cuda_driver.value),
+            cc: Some(card.compute_capability.value),
+            used_mib: None,
+        });
+        let others = beside_nvml(graphics.nvidia.is_empty(), &graphics.adapters).enumerate().map(|(i, (vendor, a))| Gpu {
+            index: (graphics.nvidia.len() + i) as u32,
+            name: a.name.value.clone(),
+            vendor,
+            memory_mib: a.dedicated_mib.value,
+            shared_mib: a.shared_mib.value,
+            cuda_driver: None,
+            cc: None,
+            used_mib: None,
+        });
+        let features = processor.features.value;
+        Hardware {
+            gpus: nvidia.chain(others).collect(),
+            cpu: Cpu { name: processor.name.value.clone(), cores: processor.physical_cores.value, performance_cores: processor.performance_cores.value, avx2: features.avx2, avx512: features.avx512f },
+            ram_mib,
+            integrated: false,
+            nvml_error: graphics.nvml_error.clone(),
+            cpu_bandwidth_mib_s: None,
+        }
+    }
+}
+
+impl From<&Inspection> for Hardware {
+    fn from(i: &Inspection) -> Hardware {
+        Hardware::from_parts(&i.graphics, &i.processor, i.memory.total_mib.value)
+    }
 }
 
 /// Which llama.cpp build suits this hardware.
@@ -282,57 +411,103 @@ pub fn choose_build(hw: &Hardware) -> Build {
     Build::Vulkan
 }
 
-// --- NVIDIA (NVML) ---------------------------------------------------------------------------
+// --- memory in use of every card -------------------------------------------------------------
 
-/// The NVIDIA cards in PCI order, as NVML gives them, each with the MiB in use on it. What an error means is decided by
-/// `detect`.
-fn nvidia_gpus() -> Result<Vec<(Gpu, u64)>, NvmlError> {
-    let nvml = Nvml::init()?;
-    let version = nvml.sys_cuda_driver_version()?;
-    let cuda_driver = ((version / 1000) as u32, ((version % 1000) / 10) as u32);
-    let mut found = Vec::new();
-    for i in 0..nvml.device_count()? {
-        let d = nvml.device_by_index(i)?;
-        let pci = d.pci_info()?;
-        let cc = d.cuda_compute_capability()?;
-        let memory = d.memory_info()?;
-        found.push(((pci.domain, pci.bus, pci.device), d.name()?, memory.total >> 20, memory.used >> 20, (cc.major as u32, cc.minor as u32)));
+/// What the engines of this process hold on the cards: one entry for each manager (its owner number), with what it holds on each
+/// card (index, MiB) and, once it stopped, the moment from which the card has given the memory back.
+struct Own {
+    owner: u64,
+    held: Vec<(u32, u64)>,
+    until: Option<std::time::Instant>,
+}
+
+static OWN_ENGINES: std::sync::Mutex<Vec<Own>> = std::sync::Mutex::new(Vec::new());
+
+fn own_engines() -> std::sync::MutexGuard<'static, Vec<Own>> {
+    OWN_ENGINES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The manager `owner` says what its engine holds on the cards it runs on. A plan made while the engine runs counts that memory as
+/// free: the model it starts takes the engine's place. It is the gain in the memory in use of the whole card while the engine loaded
+/// (NVML gives no memory by process for a card Windows drives: `nvidia-smi` shows N/A), so what another program took meanwhile is
+/// counted as the engine's.
+pub fn set_own_memory(owner: u64, held: Vec<(u32, u64)>) {
+    let mut all = own_engines();
+    all.retain(|o| o.owner != owner);
+    all.push(Own { owner, held, until: None });
+}
+
+/// The engine of `owner` stopped: the cards give its memory back within `within`, and until then it is still not another program's.
+pub fn release_own_memory(owner: u64, within: std::time::Duration) {
+    if let Some(o) = own_engines().iter_mut().find(|o| o.owner == owner) {
+        o.until = Some(std::time::Instant::now() + within);
     }
-    // CUDA_DEVICE_ORDER=PCI_BUS_ID numbers the cards by PCI address: they are ordered explicitly, without trusting
-    // NVML's order.
-    found.sort_by_key(|t| t.0);
-    Ok(found
-        .into_iter()
-        .enumerate()
-        .map(|(i, (_, name, memory_mib, used_mib, cc))| {
-            (Gpu { index: i as u32, name, vendor: Vendor::Nvidia, memory_mib, shared_mib: 0, cuda_driver: Some(cuda_driver), cc: Some(cc) }, used_mib)
-        })
-        .collect())
+}
+
+/// The manager `owner` is gone.
+pub fn forget_own_memory(owner: u64) {
+    own_engines().retain(|o| o.owner != owner);
+}
+
+/// A stopped engine's memory is still counted as its own, for the cards have not given it back yet: whoever shows what the cards
+/// hold reads them again when this ends.
+pub fn own_memory_settling() -> bool {
+    own_memory_settles_at().is_some()
+}
+
+/// When the last stopped engine's memory stops being counted as its own, if one still is: whoever shows what the cards hold
+/// looks again then.
+pub fn own_memory_settles_at() -> Option<std::time::Instant> {
+    let now = std::time::Instant::now();
+    own_engines().iter().filter_map(|o| o.until).filter(|u| *u > now).max()
+}
+
+fn own_memory() -> Vec<(u32, u64)> {
+    let now = std::time::Instant::now();
+    let mut held: Vec<(u32, u64)> = Vec::new();
+    for o in own_engines().iter().filter(|o| o.until.is_none_or(|u| u > now)) {
+        for (index, mib) in &o.held {
+            match held.iter_mut().find(|h| h.0 == *index) {
+                Some(h) => h.1 += mib,
+                None => held.push((*index, *mib)),
+            }
+        }
+    }
+    held
+}
+
+impl Hardware {
+    /// Sets `Gpu::used_mib` from `used` (as `gpu_memory` gives it): the memory in use on each card less `own`, what Mango Code's
+    /// own engine holds there. A card that `used` does not tell keeps no reading.
+    pub(crate) fn read_memory(&mut self, used: &[(u32, u64, u64)], own: &[(u32, u64)]) {
+        for g in self.gpus.iter_mut() {
+            let held = own.iter().find(|o| o.0 == g.index).map_or(0, |o| o.1);
+            g.used_mib = used.iter().find(|u| u.0 == g.index).map(|u| u.1.saturating_sub(held));
+        }
+    }
 }
 
 /// Memory in use right now on each card, numbered as `detect` numbers them: (index, MiB used, MiB total). A card that cannot
 /// be read is not in the list: whoever needs it says so, it is not a card with nothing in use.
 pub fn gpu_memory() -> Vec<(u32, u64, u64)> {
-    let nvidia = nvidia_gpus().unwrap_or_default();
-    match dxgi_gpus() {
-        Ok(dxgi) => memory_of(&nvidia, &dxgi, &adapter_memory()),
+    let nvidia = graphics::nvidia_cards().unwrap_or_default();
+    match graphics::adapters(false) {
+        Ok(adapters) => memory_of(&nvidia, &adapters, &adapter_memory()),
         Err(_) => memory_of(&nvidia, &[], &HashMap::new()),
     }
 }
 
 /// `gpu_memory` from its three sources: the NVML cards with what is in use on them, the DXGI adapters, and the bytes of
-/// dedicated memory in use by LUID. The cards are numbered as `merge` numbers them.
-fn memory_of(nvidia: &[(Gpu, u64)], dxgi: &[DxgiGpu], in_use: &HashMap<u64, u64>) -> Vec<(u32, u64, u64)> {
-    let mut cards: Vec<(u32, u64, u64)> = nvidia.iter().map(|(gpu, used)| (gpu.index, *used, gpu.memory_mib)).collect();
-    for (i, (_, adapter)) in beside_nvml(nvidia.is_empty(), dxgi).enumerate() {
+/// dedicated memory in use by LUID. The cards are numbered as `Hardware::from_parts` numbers them.
+fn memory_of(nvidia: &[(NvidiaCard, u64)], adapters: &[Adapter], in_use: &HashMap<u64, u64>) -> Vec<(u32, u64, u64)> {
+    let mut cards: Vec<(u32, u64, u64)> = nvidia.iter().enumerate().map(|(i, (card, used))| (i as u32, *used, card.memory_mib.value)).collect();
+    for (i, (_, adapter)) in beside_nvml(nvidia.is_empty(), adapters).enumerate() {
         if let Some(bytes) = in_use.get(&adapter.luid) {
-            cards.push(((nvidia.len() + i) as u32, bytes >> 20, adapter.memory_mib));
+            cards.push(((nvidia.len() + i) as u32, bytes >> 20, adapter.dedicated_mib.value));
         }
     }
     cards
 }
-
-// --- memory in use of every card (Windows' counters) -----------------------------------------
 
 /// Bytes of dedicated memory in use on each graphics adapter by all the programs together, by the adapter's LUID. An adapter
 /// that does not answer is not in the map.
@@ -372,139 +547,16 @@ fn luid_of(instance: &str) -> Option<u64> {
     Some(high << 32 | low)
 }
 
-// --- all the cards (DXGI) --------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DxgiGpu {
-    name: String,
-    vendor_id: u32,
-    memory_mib: u64,
-    shared_mib: u64,
-    /// What Windows' counters name the adapter by.
-    luid: u64,
-}
-
-/// Windows' graphics adapters, without the software ones (Microsoft Basic Render Driver).
-fn dxgi_gpus() -> Result<Vec<DxgiGpu>> {
-    let err = |e: windows::core::Error| user(&tr!("Non riesco a leggere le schede video del computer.", "I can't read the computer's graphics cards."), e);
-    // SAFETY: read-only COM calls on the graphics system, no pointer passed by us.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
-        let mut v = Vec::new();
-        // `EnumAdapters1` ends with DXGI_ERROR_NOT_FOUND: it's the end of the list, not a failure.
-        let mut i = 0;
-        while let Ok(a) = factory.EnumAdapters1(i) {
-            i += 1;
-            let d = a.GetDesc1().map_err(err)?;
-            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-            v.push(DxgiGpu {
-                name: String::from_utf16_lossy(&d.Description[..end]),
-                vendor_id: d.VendorId,
-                memory_mib: d.DedicatedVideoMemory as u64 / (1 << 20),
-                shared_mib: d.SharedSystemMemory as u64 / (1 << 20),
-                luid: u64::from(d.AdapterLuid.HighPart as u32) << 32 | u64::from(d.AdapterLuid.LowPart),
-            });
-        }
-        Ok(v)
-    }
-}
-
-fn vendor_from_id(id: u32) -> Vendor {
-    match id {
-        0x10DE => Vendor::Nvidia,
-        0x1002 | 0x1022 => Vendor::Amd,
-        0x8086 => Vendor::Intel,
-        _ => Vendor::Other,
-    }
-}
-
-/// The DXGI adapters that are cards of the list after the NVML ones, with their brand: the NVIDIA ones only if NVML sees no
-/// NVIDIA card (`nvml_empty`).
-fn beside_nvml(nvml_empty: bool, dxgi: &[DxgiGpu]) -> impl Iterator<Item = (Vendor, &DxgiGpu)> {
-    dxgi.iter().map(|d| (vendor_from_id(d.vendor_id), d)).filter(move |(vendor, _)| *vendor != Vendor::Nvidia || nvml_empty)
-}
-
-/// The NVIDIA cards come from NVML; DXGI adds the others. If NVML sees no NVIDIA but DXGI does, it keeps them
-/// (without CUDA version).
-fn merge(nvidia: Vec<Gpu>, dxgi: Vec<DxgiGpu>) -> Vec<Gpu> {
-    let mut gpus = nvidia;
-    for (vendor, d) in beside_nvml(gpus.is_empty(), &dxgi) {
-        let index = gpus.len() as u32;
-        gpus.push(Gpu { index, name: d.name.clone(), vendor, memory_mib: d.memory_mib, shared_mib: d.shared_mib, cuda_driver: None, cc: None });
-    }
-    gpus
-}
-
-// --- CPU and RAM -----------------------------------------------------------------------------
-
-fn cpu() -> Result<Cpu> {
-    let name = raw_cpuid::CpuId::new()
-        .get_processor_brand_string()
-        .map(|b| plain_cpu_name(b.as_str()))
-        .with_context(|| tr!("la CPU non dice il suo nome", "the CPU doesn't say its name"))?;
-    Ok(Cpu {
-        name,
-        cores: physical_cores()?,
-        avx2: std::is_x86_feature_detected!("avx2"),
-        avx512: std::is_x86_feature_detected!("avx512f"),
-    })
-}
-
-/// The processor's name as a person writes it: «Intel(R) Core(TM) i7-10700K CPU @ 3.80GHz» is «Intel Core i7-10700K»,
-/// «AMD Ryzen 9 5900X 12-Core Processor» is «AMD Ryzen 9 5900X». Without the trademarks, the word «CPU», the clock after
-/// «@», the graphics after «with» and the count of cores; the name is only shown, nothing is matched on it.
-fn plain_cpu_name(brand: &str) -> String {
-    let name = brand.split(" @ ").next().unwrap_or(brand);
-    let name = name.split(" with ").next().unwrap_or(name);
-    let words: Vec<&str> = name.split_whitespace().collect();
-    let cores = |w: &str| w.strip_suffix("-Core").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-    let cut = words.iter().position(|w| cores(w)).filter(|&i| words[i + 1..] == ["Processor"]).unwrap_or(words.len());
-    words[..cut]
-        .iter()
-        .map(|w| w.replace("(R)", "").replace("(r)", "").replace("(TM)", "").replace("(tm)", ""))
-        .filter(|w| !w.is_empty() && w != "CPU")
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Physical cores: `std::thread::available_parallelism` counts threads, and llama.cpp is slower with the twin
-/// hyper-threading threads.
-fn physical_cores() -> Result<u32> {
-    // SAFETY: two calls to the same Windows function: the first says how many bytes are needed, the second fills a
-    // buffer of that size. Each element declares its length (`Size`).
-    unsafe {
-        let mut bytes = 0u32;
-        let _ = GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut bytes);
-        let mut buf = vec![0u8; bytes as usize];
-        GetLogicalProcessorInformationEx(RelationProcessorCore, Some(buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()), &mut bytes)
-            .with_context(|| tr!("Non riesco a contare i core della CPU.", "I can't count the CPU cores."))?;
-        let (mut core, mut pos) = (0, 0usize);
-        while pos < bytes as usize {
-            let e = &*buf.as_ptr().add(pos).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
-            core += 1;
-            pos += e.Size as usize;
-        }
-        Ok(core)
-    }
+/// The adapters of Windows that are cards of the list after the NVML ones, with their brand: the NVIDIA ones only if NVML
+/// sees no NVIDIA card (`nvml_empty`).
+fn beside_nvml(nvml_empty: bool, adapters: &[Adapter]) -> impl Iterator<Item = (Vendor, &Adapter)> {
+    adapters.iter().map(|a| (a.vendor.value, a)).filter(move |(vendor, _)| *vendor != Vendor::Nvidia || nvml_empty)
 }
 
 /// The RAM the programs leave free right now.
 pub fn free_ram_mib() -> Result<u64> {
-    Ok(memory_status()?.ullAvailPhys / (1 << 20))
-}
-
-fn ram_mib() -> Result<u64> {
-    Ok(memory_status()?.ullTotalPhys / (1 << 20))
-}
-
-fn memory_status() -> Result<MEMORYSTATUSEX> {
-    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    // SAFETY: `m` is initialized with its length, as the function requires.
-    unsafe { GlobalMemoryStatusEx(&mut m) }.with_context(|| tr!("Non riesco a leggere la memoria del computer.", "I can't read the computer's memory."))?;
-    Ok(m)
+    memory::free_mib()
 }
 
 #[cfg(test)]
@@ -512,25 +564,31 @@ pub(crate) mod fixture {
     use super::*;
 
     pub fn nvidia(index: u32, name: &str, memory_mib: u64, cc: (u32, u32), cuda_driver: (u32, u32)) -> Gpu {
-        Gpu { index, name: name.into(), vendor: Vendor::Nvidia, memory_mib, shared_mib: 0, cuda_driver: Some(cuda_driver), cc: Some(cc) }
+        Gpu { index, name: name.into(), vendor: Vendor::Nvidia, memory_mib, shared_mib: 0, cuda_driver: Some(cuda_driver), cc: Some(cc), used_mib: None }
     }
 
     pub fn other(index: u32, name: &str, vendor: Vendor, memory_mib: u64) -> Gpu {
-        Gpu { index, name: name.into(), vendor, memory_mib, shared_mib: 0, cuda_driver: None, cc: None }
+        Gpu { index, name: name.into(), vendor, memory_mib, shared_mib: 0, cuda_driver: None, cc: None, used_mib: None }
     }
 
     /// The processor's graphics, with the memory the BIOS gives it and the memory of the PC it may borrow.
     pub fn integrated(index: u32, name: &str, memory_mib: u64, shared_mib: u64) -> Gpu {
         let vendor = if name.starts_with("Intel") { Vendor::Intel } else { Vendor::Amd };
-        Gpu { index, name: name.into(), vendor, memory_mib, shared_mib, cuda_driver: None, cc: None }
+        Gpu { index, name: name.into(), vendor, memory_mib, shared_mib, cuda_driver: None, cc: None, used_mib: None }
     }
 
     pub fn fake_cpu() -> Cpu {
-        Cpu { name: "Fake CPU".into(), cores: 8, avx2: true, avx512: false }
+        Cpu { name: "Fake CPU".into(), cores: 8, performance_cores: 8, avx2: true, avx512: false }
     }
 
     pub fn pc(gpus: Vec<Gpu>, ram_mib: u64) -> Hardware {
-        Hardware { gpus, cpu: fake_cpu(), ram_mib, integrated: false, nvml_error: None }
+        Hardware { gpus, cpu: fake_cpu(), ram_mib, integrated: false, nvml_error: None, cpu_bandwidth_mib_s: None }
+    }
+
+    /// What `detect` assembles from the readings: the cards NVML lists and the adapters Windows lists.
+    pub fn from_readings(nvidia: Vec<crate::inspect::NvidiaCard>, adapters: Vec<crate::inspect::Adapter>, ram_mib: u64) -> Hardware {
+        use crate::inspect::tests::{graphics, processor};
+        Hardware::from_parts(&graphics(adapters, nvidia), &processor(8, 0), ram_mib)
     }
 
     /// Two identical cards, RTX 3060 12 GB, and a GTX 1080, in PCI order.
@@ -562,6 +620,8 @@ pub(crate) mod fixture {
 mod tests {
     use super::fixture::*;
     use super::*;
+    use crate::inspect::graphics::adapter;
+    use crate::inspect::tests::nvidia_card;
 
     #[test]
     fn identical_cards_are_told_apart_by_their_order_and_a_name_alone_names_them_all() {
@@ -575,26 +635,6 @@ mod tests {
         assert_eq!(named("NVIDIA GeForce RTX 3060 #3"), Vec::<u32>::new());
         let three = three_gpus();
         assert!(three.gpus.iter().all(|g| three.card_id(g) == g.name), "a card without a twin keeps its name");
-    }
-
-    /// Real brand strings of Intel and AMD processors, as the CPU gives them.
-    #[test]
-    fn the_processor_is_named_as_a_person_writes_it() {
-        for (brand, name) in [
-            ("Intel(R) Core(TM) i7-10700K CPU @ 3.80GHz", "Intel Core i7-10700K"),
-            ("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz  ", "Intel Core i5-8250U"),
-            ("12th Gen Intel(R) Core(TM) i7-12700K", "12th Gen Intel Core i7-12700K"),
-            ("Intel(R) Core(TM) Ultra 7 155H", "Intel Core Ultra 7 155H"),
-            ("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", "Intel Xeon E5-2680 v4"),
-            ("AMD Ryzen 7 5825U with Radeon Graphics         ", "AMD Ryzen 7 5825U"),
-            ("AMD Ryzen 5 2500U with Radeon Vega Mobile Gfx  ", "AMD Ryzen 5 2500U"),
-            ("AMD Ryzen 9 5900X 12-Core Processor            ", "AMD Ryzen 9 5900X"),
-            ("AMD Ryzen Threadripper 3970X 32-Core Processor", "AMD Ryzen Threadripper 3970X"),
-            ("AMD Ryzen 7 7800X3D 8-Core Processor", "AMD Ryzen 7 7800X3D"),
-            ("AMD Athlon(tm) II X2 250 Processor", "AMD Athlon II X2 250 Processor"),
-        ] {
-            assert_eq!(plain_cpu_name(brand), name, "{brand}");
-        }
     }
 
     #[test]
@@ -700,14 +740,14 @@ mod tests {
             hw.integrated = on;
             assert_eq!(hw.usable().count(), 1);
             assert!(!hw.borrows_ram(&hw.gpus[0]));
-            assert_eq!(hw.model_memory_mib(&hw.gpus[0]), 65_536 - GPU_RESERVE_MIB);
+            assert_eq!(hw.model_memory_mib(&hw.gpus[0]), 65_536 - UNMEASURED_RESERVE_MIB, "a card of another brand keeps the count from before the measure");
         }
     }
 
     #[test]
     fn dxgi_gives_the_memory_an_adapter_may_borrow() {
-        let dxgi = vec![DxgiGpu { name: "AMD Radeon(TM) Graphics".into(), vendor_id: 0x1002, memory_mib: 512, shared_mib: 7_700, luid: 0x200 }];
-        assert_eq!(merge(vec![], dxgi)[0].shared_mib, 7_700);
+        let hw = from_readings(vec![], vec![adapter("AMD Radeon(TM) Graphics", 0x1002, 0x1638, 512, 7_700, 0x200)], 16_384);
+        assert_eq!(hw.gpus[0].shared_mib, 7_700);
     }
 
     /// Next to an NVIDIA card with CUDA the engine uses only that one, as with any card of another brand.
@@ -754,7 +794,7 @@ mod tests {
 
     #[test]
     fn nvidia_with_a_cuda_13_driver_and_recent_cards_uses_cuda_13() {
-        let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 5070", 12_227, (12, 0), (13, 4))], 32_768);
+        let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 5070", 12_227, (12, 0), (13, 5))], 32_768);
         assert_eq!(choose_build(&hw), Build::Cuda13);
     }
 
@@ -770,19 +810,21 @@ mod tests {
     fn a_pascal_card_stays_on_cuda_12_even_with_a_13_driver() {
         let hw = pc(
             vec![
-                nvidia(0, "NVIDIA GeForce RTX 3060 Ti", 8192, (8, 6), (13, 4)),
-                nvidia(1, "NVIDIA GeForce GTX 1080", 8192, (6, 1), (13, 4)),
+                nvidia(0, "NVIDIA GeForce RTX 3060 Ti", 8192, (8, 6), (13, 5)),
+                nvidia(1, "NVIDIA GeForce GTX 1080", 8192, (6, 1), (13, 5)),
             ],
             65_536,
         );
         assert_eq!(choose_build(&hw), Build::Cuda12);
     }
 
-    /// A CUDA 13.0-13.3 driver isn't enough for build 13.4 but supports 12.
+    /// A CUDA 13.0-13.4 driver isn't enough for build 13.5 but supports 12.
     #[test]
     fn an_old_13_driver_uses_cuda_12() {
-        let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 4090", 24_564, (8, 9), (13, 0))], 65_536);
-        assert_eq!(choose_build(&hw), Build::Cuda12);
+        for driver in [(13, 0), (13, 4)] {
+            let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 4090", 24_564, (8, 9), driver)], 65_536);
+            assert_eq!(choose_build(&hw), Build::Cuda12, "{driver:?}");
+        }
     }
 
     #[test]
@@ -812,12 +854,11 @@ mod tests {
 
     #[test]
     fn merging_nvml_and_dxgi_does_not_duplicate_the_nvidia_cards() {
-        let nvml = vec![nvidia(0, "NVIDIA GeForce RTX 3060", 12_288, (8, 6), (12, 6))];
-        let dxgi = vec![
-            DxgiGpu { name: "NVIDIA GeForce RTX 3060".into(), vendor_id: 0x10DE, memory_mib: 12_090, shared_mib: 0, luid: 0x100 },
-            DxgiGpu { name: "AMD Radeon(TM) Graphics".into(), vendor_id: 0x1002, memory_mib: 512, shared_mib: 0, luid: 0x200 },
+        let adapters = vec![
+            adapter("NVIDIA GeForce RTX 3060", 0x10DE, 0x2504, 12_090, 0, 0x100),
+            adapter("AMD Radeon(TM) Graphics", 0x1002, 0x1638, 512, 0, 0x200),
         ];
-        let v = merge(nvml, dxgi);
+        let v = from_readings(vec![nvidia_card("NVIDIA GeForce RTX 3060", 12_288, (8, 6), (12, 6))], adapters, 32_768).gpus;
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].memory_mib, 12_288, "for NVIDIA cards NVML rules");
         assert_eq!((v[1].vendor, v[1].index, v[1].cuda_driver), (Vendor::Amd, 1, None));
@@ -827,12 +868,12 @@ mod tests {
     /// list of `detect`. An adapter the counters do not give is not in the reading, and the cards after it keep their numbers.
     #[test]
     fn the_memory_in_use_is_read_for_every_brand_with_the_numbers_of_the_list() {
-        let dxgi = |luid: u64, vendor_id: u32, memory_mib: u64| DxgiGpu { name: String::new(), vendor_id, memory_mib, shared_mib: 0, luid };
+        let dxgi = |luid: u64, vendor_id: u32, memory_mib: u64| adapter("", vendor_id, 0, memory_mib, 0, luid);
         let adapters = [dxgi(0x100, 0x10DE, 12_090), dxgi(0x200, 0x1002, 16_368), dxgi(0x300, 0x8086, 128), dxgi(0x400, 0x1002, 8_176)];
         let gib = |n: u64| n << 30;
         let in_use = HashMap::from([(0x100, gib(1)), (0x200, gib(15)), (0x300, 5 << 20), (0x999, gib(3))]);
 
-        let nvml = vec![(nvidia(0, "NVIDIA GeForce RTX 3060", 12_288, (8, 6), (12, 6)), 700)];
+        let nvml = vec![(nvidia_card("NVIDIA GeForce RTX 3060", 12_288, (8, 6), (12, 6)), 700)];
         assert_eq!(memory_of(&nvml, &adapters, &in_use), [(0, 700, 12_288), (1, 15_360, 16_368), (2, 5, 128)], "NVML rules for the NVIDIA card; the fourth adapter has no counter");
 
         let radeon = [adapters[1].clone()];
@@ -852,8 +893,7 @@ mod tests {
 
     #[test]
     fn if_nvml_is_silent_dxgis_nvidia_cards_stay_without_cuda() {
-        let dxgi = vec![DxgiGpu { name: "NVIDIA GeForce GTX 1650".into(), vendor_id: 0x10DE, memory_mib: 4096, shared_mib: 0, luid: 0x100 }];
-        let v = merge(vec![], dxgi);
+        let v = from_readings(vec![], vec![adapter("NVIDIA GeForce GTX 1650", 0x10DE, 0x1F82, 4096, 0, 0x100)], 16_384).gpus;
         assert_eq!(v.len(), 1);
         assert_eq!((v[0].vendor, v[0].cuda_driver, v[0].cc), (Vendor::Nvidia, None, None));
         assert_eq!(choose_build(&pc(v, 16_384)), Build::Vulkan);
@@ -865,11 +905,11 @@ mod tests {
     #[test]
     fn an_old_small_nvidia_card_read_from_dxgi_leaves_the_processor() {
         for memory_mib in [1024, 2048] {
-            let dxgi = vec![
-                DxgiGpu { name: "NVIDIA GeForce GT 710".into(), vendor_id: 0x10DE, memory_mib, shared_mib: 0, luid: 0x100 },
-                DxgiGpu { name: "Intel(R) Graphics".into(), vendor_id: 0x8086, memory_mib: 128, shared_mib: 0, luid: 0x200 },
+            let adapters = vec![
+                adapter("NVIDIA GeForce GT 710", 0x10DE, 0x128B, memory_mib, 0, 0x100),
+                adapter("Intel(R) Graphics", 0x8086, 0x4680, 128, 0, 0x200),
             ];
-            let hw = pc(merge(vec![], dxgi), 16_384);
+            let hw = from_readings(vec![], adapters, 16_384);
             assert_eq!(hw.usable().count(), 0, "{memory_mib} MiB");
             assert_eq!(choose_build(&hw), Build::Cpu, "{memory_mib} MiB");
         }
@@ -890,5 +930,28 @@ mod tests {
         assert_eq!(choose_build(&hw), Build::Cuda12);
         assert!(hw.cpu.cores >= 1 && hw.cpu.avx2 && !hw.cpu.name.is_empty());
         assert!(hw.ram_mib > 4096);
+    }
+}
+
+#[cfg(test)]
+mod own_memory_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// What an engine of ours holds is not another program's, also for the time the cards take to give it back after it stopped;
+    /// then it is gone, and a manager that is gone takes its memory with it. Card numbers of this test are its own.
+    #[test]
+    fn a_stopped_engines_memory_is_ours_until_the_cards_have_given_it_back() {
+        let held = |index: u32| own_memory().iter().find(|h| h.0 == index).map(|h| h.1);
+        set_own_memory(9_001, vec![(9_000, 6000)]);
+        set_own_memory(9_002, vec![(9_000, 500), (9_001, 100)]);
+        assert_eq!((held(9_000), held(9_001)), (Some(6500), Some(100)), "two managers, each its own");
+        release_own_memory(9_001, Duration::from_secs(60));
+        assert!(own_memory_settling() && held(9_000) == Some(6500), "just stopped: still counted");
+        release_own_memory(9_001, Duration::ZERO);
+        assert_eq!(held(9_000), Some(500), "given back");
+        forget_own_memory(9_002);
+        assert_eq!(held(9_000), None);
+        forget_own_memory(9_001);
     }
 }

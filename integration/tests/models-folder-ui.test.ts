@@ -1,7 +1,9 @@
 // Choosing where the models are kept from Settings, in the app's real window with the mouse and the real Windows folder
 // picker: Settings › Computer has the row «Cartella dei modelli» («Cambia…», the question with what the move would do,
 // «Sposta», «Annulla», «Usa questa cartella» for a folder with files of its own, the progress and the end of a move in the
-// row), and a model's detail in Settings › Models puts that model's files in another folder and back. Fake engine, no GPU.
+// row), and a model's detail in Settings › Models puts that model's files in another folder and back. What the window cannot
+// show is read from the bridge's `modelsDir` commands (their refusals and messages) and from the engine: it starts from
+// the folder the models are in. Fake engine, no GPU.
 // Run under off-screen: `off-screen bun test --cwd integration tests/models-folder-ui.test.ts`, after
 // `cargo build -p mango-code -p engine` in app/ and `app\scripts\build-agent.ps1`.
 
@@ -11,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
 import { answer } from "./dialog";
-import { start, type Environment } from "./environment";
+import { mouseClick, start, waitUntil, type Environment } from "./environment";
 
 let env: Environment;
 let p: Page;
@@ -22,41 +24,23 @@ const serviceFile = () => path.join(env.data, "service.json");
 const appPid = () => readJson(serviceFile()).pid as number;
 const running = async () => (await (await fetch(`${env.engine}/engine`)).json()).phase === "running";
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 90_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const text = (selector: string) => p.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ""`) as Promise<string>;
 const texts = (selector: string) => p.evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].map((e) => e.textContent).join("\\n")`) as Promise<string>;
 const dir = (call: string) => p.evaluate(`window.__MANGO_DESKTOP__.modelsDir.${call}.then((v) => JSON.stringify(v ?? null), (e) => "rejected " + JSON.stringify(e))`) as Promise<string>;
 const state = async () => JSON.parse(await dir("state()"));
+const catalog = async () => (await (await fetch(`${env.engine}/control/models`)).json()).models as { key: string; present: boolean }[];
+const useModel = (model: string) => fetch(`${env.engine}/engine/model`, { method: "POST", body: JSON.stringify({ model }), headers: { "content-type": "application/json" } });
+/** The models the fake engine was started with, in order: the `-m` of each request it logged. */
+const started = () =>
+  (fs.existsSync(env.engineLog) ? fs.readFileSync(env.engineLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).model_path as string) : []).filter(
+    (m, i, all) => m && m !== all[i - 1],
+  );
 
 /**
  * A click with the mouse, like a person, on the first enabled element of `selector` whose text starts with `label` (any, if
  * empty): a button that is off while the row finishes a command is waited for.
  */
-async function mouseClick(selector: string, label = "") {
-  const where = () =>
-    p.evaluate(`(() => {
-      const el = [...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => !e.disabled && e.innerText.trim().startsWith(${JSON.stringify(label)}));
-      el?.scrollIntoView({ block: "center" });
-      const q = el?.getBoundingClientRect();
-      return q && { x: q.x + q.width / 2, y: q.y + q.height / 2 };
-    })()`) as Promise<{ x: number; y: number } | undefined>;
-  let at = await where();
-  for (let waited = 0; !at && waited < 15_000; waited += 200) {
-    await Bun.sleep(200);
-    at = await where();
-  }
-  if (!at) throw new Error(`not on the page (or off): ${selector} ${label}`);
-  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"])
-    await p.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
-}
-
 /** Clicks `selector` the moment it is on the page (an observer in the page): for a button that lives as long as a quick step. */
 const clickWhenShown = (selector: string) =>
   p.evaluate(`new Promise((ok, fail) => {
@@ -99,7 +83,7 @@ async function choose(folder: string) {
   // the Windows picker takes a folder that is there (it has «New folder» for the rest)
   fs.mkdirSync(folder, { recursive: true });
   await waitUntil(() => exists(`${CHANGE}:not([disabled])`), "«Cambia…» ready");
-  await mouseClick(CHANGE);
+  await mouseClick(p, CHANGE);
   const picked = await answer(appPid(), "-Path", folder);
   expect(picked.code, picked.output).toBe(0);
   await waitUntil(() => exists(ASK), "the question about the folder");
@@ -122,6 +106,10 @@ afterAll(() => {
 
 test("Settings › Computer shows the models folder, and the question about a folder changes nothing until «Sposta»", async () => {
   await openSettings("computer", CHANGE);
+  expect(await state()).toMatchObject({ path: env.modelsDir, default_path: env.modelsDir, chosen: false, pinned: false, moving: { status: "idle" } });
+  expect(started().at(-1)).toBe(path.join(env.modelsDir, "fake.gguf"));
+  expect(await dir("cancel()"), "nothing moves").toMatch(/Nessuno spostamento in corso|No move in progress/);
+  expect(await dir("restart()"), "nothing is done").toMatch(/Nessuno spostamento da concludere|No move to finish/);
   const line = await texts('[data-slot="settings-v2-row-title"]');
   expect(line).toContain("Cartella dei modelli");
   const rowText = (await p.evaluate(`document.querySelector(${JSON.stringify(CHANGE)}).closest('[data-component="settings-v2-row"]').innerText`)) as string;
@@ -139,10 +127,27 @@ test("Settings › Computer shows the models folder, and the question about a fo
   expect(await exists('[data-action="settings-move-use"]')).toBe(false);
   expect(fs.readdirSync(target)).toEqual([]);
   expect(fs.readdirSync(env.modelsDir).sort()).toEqual(["fake.gguf", "second.gguf"]);
+  expect(JSON.parse(await dir(`preview(${JSON.stringify(target)})`))).toMatchObject({
+    files: 2,
+    same_volume: true,
+    destination: "empty",
+    refusal: null,
+    move_refusal: null,
+    links: [],
+    partial_files: 0,
+  });
+  // the question about a folder that is not there does not make it
+  const absent = path.join(env.root, "not there");
+  expect(JSON.parse(await dir(`preview(${JSON.stringify(absent)})`))).toMatchObject({ files: 2, refusal: null });
+  expect(fs.existsSync(absent)).toBe(false);
 
-  await mouseClick('[data-action="settings-move-dismiss"]');
+  await mouseClick(p, '[data-action="settings-move-dismiss"]');
   await waitUntil(async () => !(await exists(ASK)), "the question gone");
   expect(fs.existsSync(path.join(env.data, "models-dir.txt"))).toBe(false);
+
+  // the folder the models are in is not a place to move them to
+  expect(JSON.parse(await dir(`preview(${JSON.stringify(env.modelsDir)})`)).refusal).not.toBeNull();
+  expect(await dir(`move(${JSON.stringify(env.modelsDir)})`)).toStartWith("rejected");
 }, 120_000);
 
 test("a file another program holds stops the move: the row says so, and everything is as it was", async () => {
@@ -152,7 +157,7 @@ test("a file another program holds stops the move: the row says so, and everythi
   const pid = appPid();
 
   await choose(path.join(env.root, "blocked"));
-  await mouseClick('[data-action="settings-move-go"]');
+  await mouseClick(p, '[data-action="settings-move-go"]');
   await waitUntil(() => exists('[data-slot="settings-move-failed"]'), "the failure in the row", 60_000);
   expect((await text('[data-slot="settings-move-failed"]')).length).toBeGreaterThan(10);
   expect(await exists(ASK)).toBe(false);
@@ -169,7 +174,7 @@ test("a move cancelled from the row stops, says so, and leaves the folder as it 
   await openSettings("computer", CHANGE);
   const pid = appPid();
   await choose(path.join(env.root, "cancelled"));
-  await mouseClick('[data-action="settings-move-go"]');
+  await mouseClick(p, '[data-action="settings-move-go"]');
   // the model and the downloads are stopped first: «Annulla» is in the row while that goes on, and is pressed as it appears
   await clickWhenShown('[data-action="settings-move-stop"]');
   await waitUntil(async () => (await state()).moving.status === "cancelled" || (await state()).moving.status === "restarting", "the move over");
@@ -185,13 +190,13 @@ test("a move cancelled from the row stops, says so, and leaves the folder as it 
 
 test("one model's files go to another folder from its detail, and come back", async () => {
   await openSettings("models", `${row("second")} > button`);
-  await mouseClick(`${row("second")} > button`);
+  await mouseClick(p, `${row("second")} > button`);
   await waitUntil(() => exists(`${row("second")} [data-action="settings-model-move"]`), "the detail of the model");
   expect(await exists(`${row("second")} [data-action="settings-model-move-back"]`), "not elsewhere yet: no way back").toBe(false);
 
   const fast = path.join(env.root, "fast disk");
   fs.mkdirSync(fast);
-  await mouseClick(`${row("second")} [data-action="settings-model-move"]`);
+  await mouseClick(p, `${row("second")} [data-action="settings-model-move"]`);
   const picked = await answer(appPid(), "-Path", fast);
   expect(picked.code, picked.output).toBe(0);
   await waitUntil(() => exists(`${row("second")} ${ASK}`), "the question about the model");
@@ -202,22 +207,28 @@ test("one model's files go to another folder from its detail, and come back", as
   expect(fs.existsSync(path.join(env.modelsDir, "second.gguf"))).toBe(true);
 
   const pid = appPid();
-  await mouseClick(`${row("second")} [data-action="settings-move-go"]`);
+  await mouseClick(p, `${row("second")} [data-action="settings-move-go"]`);
   await waitUntil(() => exists(`${row("second")} [data-slot="settings-model-placed"]`), "the row says where the files are", 60_000);
   expect(await text(`${row("second")} [data-slot="settings-model-placed"]`)).toContain(fast);
   expect(fs.existsSync(path.join(fast, "second.gguf"))).toBe(true);
   expect(fs.existsSync(path.join(env.modelsDir, "second.gguf"))).toBe(false);
   expect(appPid(), "the app did not start again").toBe(pid);
+  const placed = JSON.parse(fs.readFileSync(path.join(env.data, "model-files.json"), "utf8")).files;
+  expect(placed.second ?? placed["second.gguf"]).toMatchObject({ at: path.join(fast, "second.gguf"), own: true });
   await waitUntil(() => exists(`${row("second")} [data-action="settings-model-move-back"]`), "the way back");
+  expect((await catalog()).find((m) => m.key === "second")?.present).toBe(true);
+  expect((await useModel("second")).ok).toBe(true);
+  await waitUntil(() => started().at(-1) === path.join(fast, "second.gguf"), "the engine started from the new place", 60_000);
 
-  await mouseClick(`${row("second")} [data-action="settings-model-move-back"]`);
+  await mouseClick(p, `${row("second")} [data-action="settings-model-move-back"]`);
   await waitUntil(() => exists(`${row("second")} ${ASK}`), "the question about putting it back");
   expect(await text(`${row("second")} ${ASK}`)).toContain(`Riportare`);
-  await mouseClick(`${row("second")} [data-action="settings-move-go"]`);
+  await mouseClick(p, `${row("second")} [data-action="settings-move-go"]`);
   await waitUntil(async () => !(await exists(`${row("second")} [data-slot="settings-model-placed"]`)), "the row without a place", 60_000);
   expect(fs.existsSync(path.join(env.modelsDir, "second.gguf"))).toBe(true);
   expect(fs.existsSync(path.join(fast, "second.gguf"))).toBe(false);
   expect(await exists(`${row("second")} [data-action="settings-model-move-back"]`)).toBe(false);
+  expect(fs.existsSync(path.join(env.data, "model-files.json"))).toBe(false);
 }, 180_000);
 
 test("the models move to the folder chosen, the app starts again by itself and the row shows the new folder", async () => {
@@ -225,7 +236,7 @@ test("the models move to the folder chosen, the app starts again by itself and t
   const target = path.join(env.root, "chosen folder");
   const closed = appPid();
   await choose(target);
-  await mouseClick('[data-action="settings-move-go"]');
+  await mouseClick(p, '[data-action="settings-move-go"]');
   await restarted(closed);
 
   expect(fs.readFileSync(path.join(env.data, "models-dir.txt"), "utf8").trim()).toBe(target);
@@ -235,6 +246,8 @@ test("the models move to the folder chosen, the app starts again by itself and t
   const rowText = (await p.evaluate(`document.querySelector(${JSON.stringify(CHANGE)}).closest('[data-component="settings-v2-row"]').innerText`)) as string;
   expect(rowText).toContain(target);
   await waitUntil(running, "the model loaded from the new folder");
+  expect(started().at(-1)).toBe(path.join(target, "fake.gguf"));
+  expect((await (await fetch(`${env.engine}/control/computer`)).json()).disk.path).toBe(target);
 }, 300_000);
 
 test("a folder with files of its own is not merged: «Usa questa cartella» takes it as it is", async () => {
@@ -249,13 +262,19 @@ test("a folder with files of its own is not merged: «Usa questa cartella» take
   expect(asked).toContain("Non unisco due cartelle");
   expect(asked).toContain(previous);
   expect(await exists('[data-action="settings-move-go"]'), "nothing to move").toBe(false);
+  // the bridge refuses the move too, not only the page that hides it
+  const preview = JSON.parse(await dir(`preview(${JSON.stringify(mine)})`));
+  expect(preview).toMatchObject({ destination: "has_files", refusal: null });
+  expect(preview.move_refusal).not.toBeNull();
+  expect(await dir(`move(${JSON.stringify(mine)})`)).toStartWith("rejected");
 
   const closed = appPid();
-  await mouseClick('[data-action="settings-move-use"]');
+  await mouseClick(p, '[data-action="settings-move-use"]');
   await restarted(closed);
   expect(fs.readFileSync(path.join(env.data, "models-dir.txt"), "utf8").trim()).toBe(mine);
   expect(fs.readFileSync(path.join(mine, "notes.txt"), "utf8")).toBe("mine");
   expect(fs.readdirSync(previous).sort(), "nothing moved").toEqual(["fake.gguf", "second.gguf"]);
+  expect((await catalog()).map((m) => m.present)).toEqual([false, false]);
   await openSettings("computer", CHANGE);
   expect(await texts('[data-component="settings-v2-row"]')).toContain(mine);
 }, 300_000);
@@ -279,16 +298,38 @@ test("a move that leaves something behind waits in the row until «Riavvia»", a
   await openSettings("computer", CHANGE);
   await choose(target);
   expect(await text(ASK)).toContain("Restano dove sono, con i modelli che contengono: linked");
-  await mouseClick('[data-action="settings-move-go"]');
+  await mouseClick(p, '[data-action="settings-move-go"]');
   await waitUntil(() => exists('[data-action="settings-move-restart"]'), "«Riavvia» in the row", 90_000);
   expect(await text('[data-component="settings-v2-row"]:has([data-action="settings-move-restart"])')).toContain("Nella vecchia restano: linked");
   expect(fs.readFileSync(path.join(env.data, "models-dir.txt"), "utf8").trim()).toBe(target);
+  expect(await dir("cancel()"), "the choice is written: too late").toMatch(/Non si può più annullare|can no longer be cancelled/);
+  expect(await dir(`move(${JSON.stringify(path.join(env.root, "another"))})`), "nothing else moves from the folder in memory").toStartWith("rejected");
   await Bun.sleep(3000);
   expect(appPid(), "the app waits for the user").toBe(closed);
+  // what the move stopped stays stopped: the app has the old folder in memory, so the model does not start on it
+  expect((await useModel("fake")).status, "the engine does not start on the old folder while the app waits").toBe(422);
+  expect(await running()).toBe(false);
 
-  await mouseClick('[data-action="settings-move-restart"]');
+  await mouseClick(p, '[data-action="settings-move-restart"]');
   await restarted(closed);
+  expect(await dir("restart()"), "the new app has no move to finish").toMatch(/Nessuno spostamento da concludere|No move to finish/);
   await openSettings("computer", CHANGE);
   expect(await texts('[data-component="settings-v2-row"]')).toContain(target);
   fs.rmdirSync(link);
+}, 300_000);
+
+test("the default folder chosen again takes the choice away, and a file that is not Mango Code's stays where it is", async () => {
+  const current = path.join(env.root, "target with a link behind");
+  fs.writeFileSync(path.join(current, "notes.txt"), "mine");
+  const preview = JSON.parse(await dir(`preview(${JSON.stringify(env.modelsDir)})`));
+  expect(preview).toMatchObject({ files: 0, foreign_files: 1, refusal: null, move_refusal: null });
+  expect(preview.staying).toContain("1");
+
+  const closed = appPid();
+  expect(await dir(`move(${JSON.stringify(env.modelsDir)})`)).toBe("null");
+  await restarted(closed);
+  expect(fs.existsSync(path.join(env.data, "models-dir.txt"))).toBe(false);
+  expect(await state()).toMatchObject({ path: env.modelsDir, chosen: false });
+  expect(fs.readFileSync(path.join(current, "notes.txt"), "utf8"), "a file that is not Mango Code's stays").toBe("mine");
+  expect(fs.existsSync(path.join(env.modelsDir, "notes.txt"))).toBe(false);
 }, 300_000);

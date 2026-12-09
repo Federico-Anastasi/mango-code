@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createRoot, For, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createRoot, For, onCleanup, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { DragDropProvider, PointerSensor } from "@dnd-kit/solid"
 import { isSortable, useSortable } from "@dnd-kit/solid/sortable"
@@ -19,6 +19,12 @@ import { canStartTabDrag, isTabCloseTarget } from "./titlebar-tab-gesture"
 import { mergeVisibleTabOrder } from "./titlebar-tab-order"
 import type { Session } from "@opencode-ai/sdk/v2"
 import { sessionTitle } from "@/utils/session-title"
+import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
+import { IconButtonV2 } from "@opencode-ai/ui/v2/icon-button-v2"
+import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
+
+/** The width of the button that signals tabs out of sight, at each end of the strip. */
+const SIGN = 28
 
 function SessionTabSlot(props: {
   tab: SessionTab
@@ -28,7 +34,7 @@ function SessionTabSlot(props: {
   session: () => Session | undefined
   fallbackTitle?: string
   onRename: (title: string) => Promise<void>
-  onNavigate: (element: HTMLDivElement) => void
+  onNavigate: () => void
   onClose: () => void
 }) {
   const sortable = useSortable({
@@ -39,7 +45,6 @@ function SessionTabSlot(props: {
       return props.index()
     },
   })
-  let ref!: HTMLDivElement
 
   return (
     <div
@@ -50,15 +55,12 @@ function SessionTabSlot(props: {
       class="relative flex w-56 min-w-36 max-w-56 flex-shrink"
     >
       <TabNavItem
-        ref={(el) => {
-          ref = el
-        }}
         href={tabHref(props.tab)}
         server={props.tab.server}
         session={props.session}
         fallbackTitle={props.fallbackTitle}
         onRename={props.onRename}
-        onNavigate={() => props.onNavigate(ref)}
+        onNavigate={props.onNavigate}
         onClose={props.onClose}
         active={props.active()}
         dragging={sortable.isDragSource()}
@@ -74,7 +76,7 @@ function SessionTabEntry(props: {
   active: () => boolean
   serverCtx: () => ServerCtx | undefined
   onVisibleChange: (visible: boolean) => void
-  onNavigate: (element: HTMLDivElement) => void
+  onNavigate: () => void
   onClose: () => void
 }) {
   const tabs = useTabs()
@@ -171,7 +173,7 @@ function DraftTabSlot(props: {
   index: () => number
   active: () => boolean
   title: string
-  onNavigate: (element: HTMLDivElement) => void
+  onNavigate: () => void
   onClose: () => void
 }) {
   const sortable = useSortable({
@@ -182,7 +184,6 @@ function DraftTabSlot(props: {
       return props.index()
     },
   })
-  let ref!: HTMLDivElement
 
   return (
     <div
@@ -193,13 +194,10 @@ function DraftTabSlot(props: {
       class="relative flex w-56 min-w-36 max-w-56 flex-shrink"
     >
       <DraftTabItem
-        ref={(el) => {
-          ref = el
-        }}
         href={tabHref(props.tab)}
         title={props.title}
         icon={props.tab.type === "settings" ? "settings-gear" : "edit"}
-        onNavigate={() => props.onNavigate(ref)}
+        onNavigate={props.onNavigate}
         onClose={props.onClose}
         active={props.active()}
         dragging={sortable.isDragSource()}
@@ -211,32 +209,104 @@ function DraftTabSlot(props: {
 export function TitlebarTabStrip(props: {
   tabs: Tab[]
   currentTab: () => Tab | undefined
-  onNavigate: (tab: Tab, el?: HTMLDivElement) => void
+  onNavigate: (tab: Tab) => void
   onClose: (tab: Tab) => void
   onReorder: (keys: string[]) => void
 }) {
   const global = useGlobal()
   const language = useLanguage()
+  let rootRef!: HTMLDivElement
   let scrollRef!: HTMLDivElement
   let listRef!: HTMLDivElement
   const [visibility, setVisibility] = createStore<Record<string, boolean>>({})
   const visibleTabs = createMemo(() => props.tabs.filter((tab) => tab.type !== "session" || visibility[tabKey(tab)]))
   const visibleTabIds = () => visibleTabs().map(tabKey)
 
-  // The tabs keep a width that reads; when they do not fit the strip scrolls and the tab in use stays in view.
+  // Tabs out of sight at either end are signalled by a button beside the strip, from where the strip is scrolled to.
+  const [hidden, setHidden] = createStore({ before: false, after: false })
+  const measure = () =>
+    setHidden({
+      before: scrollRef.scrollLeft > 1,
+      after: scrollRef.scrollWidth - scrollRef.clientWidth - scrollRef.scrollLeft > 1,
+    })
+  // The tabs keep a width that reads; when they do not fit the strip scrolls and the tab in use stays whole in it. The
+  // strip is moved by hand, not with `scrollIntoView`, which scrolls the bar around it too. The strip is shorter by a
+  // button on each side that has tabs out of sight: the tab is placed for the strip with both.
+  const reveal = () => {
+    const tab = scrollRef.querySelector<HTMLElement>('[data-titlebar-tab-slot][data-active="true"]')
+    if (!tab) return
+    const left = tab.getBoundingClientRect().left - scrollRef.getBoundingClientRect().left + scrollRef.scrollLeft
+    const room = rootRef.clientWidth - 2 * SIGN
+    const target = left < scrollRef.scrollLeft ? left : Math.max(scrollRef.scrollLeft, left + tab.offsetWidth - room)
+    if (target !== scrollRef.scrollLeft) scrollRef.scrollTo({ left: target, behavior: "instant" })
+  }
   createEffect(() => {
-    props.currentTab()
-    queueMicrotask(() => scrollRef.querySelector('[data-active="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" }))
+    const current = props.currentTab()
+    // a conversation's tab shows a moment after it is chosen, once the conversation is read
+    if (current) visibility[tabKey(current)]
+    queueMicrotask(reveal)
   })
+
+  // the wheel, which turns vertically, moves the strip sideways; a gesture that is mostly sideways (a touchpad) is left
+  // alone. A wheel that counts in lines or pages is turned into pixels.
+  const wheel = (event: WheelEvent) => {
+    if (Math.abs(event.deltaY) <= Math.abs(event.deltaX) || scrollRef.scrollWidth <= scrollRef.clientWidth) return
+    event.preventDefault()
+    const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? scrollRef.clientWidth : 1
+    scrollRef.scrollBy({ left: event.deltaY * unit, behavior: "instant" })
+  }
+  onMount(() => {
+    measure()
+    scrollRef.addEventListener("wheel", wheel, { passive: false })
+    // a tab that grows or shrinks (its title, its close button) changes what is out of sight
+    const resized = new ResizeObserver(measure)
+    resized.observe(scrollRef)
+    resized.observe(listRef)
+    // the window or the bar changes size: the tab in use stays in view
+    let width = rootRef.clientWidth
+    const barResized = new ResizeObserver(() => {
+      if (rootRef.clientWidth === width) return
+      width = rootRef.clientWidth
+      reveal()
+    })
+    barResized.observe(rootRef)
+    const changed = new MutationObserver(measure)
+    changed.observe(listRef, { childList: true })
+    onCleanup(() => {
+      scrollRef.removeEventListener("wheel", wheel)
+      resized.disconnect()
+      barResized.disconnect()
+      changed.disconnect()
+    })
+  })
+  const slide = (direction: -1 | 1) => scrollRef.scrollBy({ left: direction * scrollRef.clientWidth * 0.6, behavior: "smooth" })
 
   return (
     // mango-code: the tabs scroll, so they give way first: with many open the model's name in the bar stays readable
-    // instead of shrinking to its first letter along with them.
-    <div data-slot="titlebar-tabs" class="relative min-w-0 shrink-[1000]">
+    // instead of shrinking to its first letter along with them, down to one whole tab between its two buttons.
+    <div
+      ref={rootRef}
+      data-slot="titlebar-tabs"
+      class="flex min-w-0 shrink-[1000] flex-row items-center has-[[data-titlebar-tab-slot]]:min-w-[200px]"
+    >
+      <Show when={hidden.before}>
+        <div data-slot="titlebar-tabs-more-before" class="flex shrink-0 items-center [app-region:no-drag]" style={{ width: `${SIGN}px` }}>
+          <TooltipV2 placement="bottom" value={language.t("titlebar.tabs.before")}>
+            <IconButtonV2
+              type="button"
+              variant="ghost-muted"
+              icon={<IconV2 name="chevron-left" />}
+              aria-label={language.t("titlebar.tabs.before")}
+              onClick={() => slide(-1)}
+            />
+          </TooltipV2>
+        </div>
+      </Show>
       <div
         data-slot="titlebar-tabs-scroll"
         class="flex min-w-0 flex-row items-center gap-1.5 overflow-x-auto no-scrollbar [app-region:no-drag]"
         ref={scrollRef}
+        onScroll={measure}
       >
         <DragDropProvider
           sensors={[
@@ -259,8 +329,7 @@ export function TitlebarTabStrip(props: {
             if (!source) return
             const tab = props.tabs.find((item) => tabKey(item) === source.id.toString())
             if (!tab) return
-            const tabEl = source.element?.querySelector<HTMLDivElement>("[data-titlebar-tab]")
-            props.onNavigate(tab, tabEl ?? undefined)
+            props.onNavigate(tab)
           }}
           onDragEnd={(event) => {
             const current = visibleTabIds()
@@ -297,9 +366,9 @@ export function TitlebarTabStrip(props: {
                       id={id}
                       index={visibleIndex}
                       active={() => props.currentTab() === tab}
-                                    serverCtx={serverCtx}
+                      serverCtx={serverCtx}
                       onVisibleChange={(visible) => setVisibility(id, visible)}
-                      onNavigate={(element) => props.onNavigate(tab, element)}
+                      onNavigate={() => props.onNavigate(tab)}
                       onClose={() => props.onClose(tab)}
                     />
                   )
@@ -312,7 +381,7 @@ export function TitlebarTabStrip(props: {
                     index={visibleIndex}
                     active={() => props.currentTab() === tab}
                     title={language.t(tab.type === "settings" ? "sidebar.settings" : "command.session.new")}
-                    onNavigate={(element) => props.onNavigate(tab, element)}
+                    onNavigate={() => props.onNavigate(tab)}
                     onClose={() => props.onClose(tab)}
                   />
                 )
@@ -321,16 +390,19 @@ export function TitlebarTabStrip(props: {
           </div>
         </DragDropProvider>
       </div>
-      <div
-        data-slot="titlebar-tabs-fade-left"
-        aria-hidden="true"
-        class="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-[linear-gradient(to_right,var(--v2-background-bg-deep),transparent)]"
-      />
-      <div
-        data-slot="titlebar-tabs-fade-right"
-        aria-hidden="true"
-        class="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-[linear-gradient(to_left,var(--v2-background-bg-deep),transparent)]"
-      />
+      <Show when={hidden.after}>
+        <div data-slot="titlebar-tabs-more-after" class="flex shrink-0 items-center justify-end [app-region:no-drag]" style={{ width: `${SIGN}px` }}>
+          <TooltipV2 placement="bottom" value={language.t("titlebar.tabs.after")}>
+            <IconButtonV2
+              type="button"
+              variant="ghost-muted"
+              icon={<IconV2 name="chevron-right" />}
+              aria-label={language.t("titlebar.tabs.after")}
+              onClick={() => slide(1)}
+            />
+          </TooltipV2>
+        </div>
+      </Show>
     </div>
   )
 }

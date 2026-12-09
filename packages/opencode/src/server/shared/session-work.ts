@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
-import { eq, inArray } from "drizzle-orm"
+import { and, eq, inArray, sql } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, PartTable } from "@opencode-ai/core/session/sql"
 import { workSteps } from "@/session/work-time"
@@ -23,7 +23,8 @@ export function sessionWorkEffect(request: HttpServerRequest.HttpServerRequest, 
       .all()
       .pipe(Effect.orDie)
 
-    // The parts are needed only for answers left without an end.
+    // The parts of answers left without an end tell when they stopped; every answer's questions tell how long the model
+    // waited for the user, which is not its work.
     const open = rows
       .filter((row) => {
         const data = row.data as { role?: string; time?: { completed?: number } }
@@ -31,15 +32,28 @@ export function sessionWorkEffect(request: HttpServerRequest.HttpServerRequest, 
       })
       .map((row) => row.id)
     const parts = new Map<string, unknown[]>()
-    if (open.length > 0) {
-      const partRows = yield* db
-        .select({ messageID: PartTable.message_id, data: PartTable.data })
-        .from(PartTable)
-        .where(inArray(PartTable.message_id, open))
-        .all()
-        .pipe(Effect.orDie)
+    const keep = (partRows: { messageID: string; data: unknown }[]) => {
       for (const row of partRows) parts.set(row.messageID, [...(parts.get(row.messageID) ?? []), row.data])
     }
+    const isQuestion = sql`json_extract(${PartTable.data}, '$.tool') = 'question'`
+    keep(
+      yield* db
+        .select({ messageID: PartTable.message_id, data: PartTable.data })
+        .from(PartTable)
+        .where(and(eq(PartTable.session_id, sessionID as typeof PartTable.$inferSelect.session_id), isQuestion))
+        .all()
+        .pipe(Effect.orDie),
+    )
+    if (open.length > 0)
+      keep(
+        yield* db
+          .select({ messageID: PartTable.message_id, data: PartTable.data })
+          .from(PartTable)
+          // `is not`: a part without a tool (text, reasoning) has NULL there, and `not (NULL = ...)` would leave it out
+          .where(and(inArray(PartTable.message_id, open), sql`json_extract(${PartTable.data}, '$.tool') is not 'question'`))
+          .all()
+          .pipe(Effect.orDie),
+      )
 
     return HttpServerResponse.jsonUnsafe({ steps: workSteps(rows, (id) => parts.get(id) ?? []) })
   })

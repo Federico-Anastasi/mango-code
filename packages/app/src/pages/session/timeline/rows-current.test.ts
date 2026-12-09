@@ -44,7 +44,6 @@ describe("current session timeline rows", () => {
       (messageID) => messages.get(messageID),
       (messageID) => normalized.parts.get(messageID) ?? [],
       "busy",
-      true,
       normalized.messages.filter((message) => message.role === "user"),
     )
 
@@ -80,7 +79,6 @@ describe("current session timeline rows", () => {
       (messageID) => messages.get(messageID),
       (messageID) => normalized.parts.get(messageID) ?? [],
       "idle",
-      true,
       normalized.messages.filter((message) => message.role === "user"),
     )
 
@@ -120,7 +118,6 @@ describe("current session timeline rows", () => {
       (messageID) => messages.get(messageID),
       (messageID) => normalized.parts.get(messageID) ?? [],
       "idle",
-      true,
       normalized.messages.filter((message) => message.role === "user"),
     )
 
@@ -152,7 +149,6 @@ describe("current session timeline rows", () => {
         messageID === optimistic.id ? optimistic : normalized.messages.find((message) => message.id === messageID),
       () => [],
       "busy",
-      true,
       [...normalized.messages.filter((message) => message.role === "user"), optimistic],
     )
 
@@ -194,7 +190,6 @@ describe("current session timeline rows", () => {
       (messageID) => messages.get(messageID),
       (messageID) => normalized.parts.get(messageID) ?? [],
       "busy",
-      true,
       normalized.messages.filter((message) => message.role === "user"),
     )
 

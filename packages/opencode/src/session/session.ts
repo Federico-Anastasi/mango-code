@@ -31,7 +31,7 @@ import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
 import type { InstanceContext } from "../project/instance-context"
 import { InstanceState } from "@/effect/instance-state"
-import { Snapshot } from "@/snapshot"
+import { FileDiff } from "@opencode-ai/schema/file-diff"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { SessionID, MessageID, PartID } from "./schema"
@@ -78,6 +78,9 @@ export function fromRow(row: SessionRow): Info {
         partID: row.revert.partID ? PartID.make(row.revert.partID) : undefined,
         snapshot: row.revert.snapshot,
         diff: row.revert.diff,
+        oldHistory: row.revert.oldHistory,
+        commands: row.revert.commands,
+        changed: row.revert.changed && [...row.revert.changed],
       }
     : undefined
   return {
@@ -153,6 +156,9 @@ export function toRow(info: Info) {
           partID: info.revert.partID,
           snapshot: info.revert.snapshot,
           diff: info.revert.diff,
+          oldHistory: info.revert.oldHistory,
+          commands: info.revert.commands,
+          changed: info.revert.changed,
         }
       : null,
     permission: info.permission,
@@ -181,7 +187,7 @@ const Summary = Schema.Struct({
   additions: Schema.Finite,
   deletions: Schema.Finite,
   files: Schema.Finite,
-  diffs: optional(Schema.Array(Snapshot.FileDiff)),
+  diffs: optional(Schema.Array(FileDiff.Info)),
 })
 
 const Tokens = Schema.Struct({
@@ -216,6 +222,9 @@ const Revert = Schema.Struct({
   partID: optional(PartID),
   snapshot: optional(Schema.String),
   diff: optional(Schema.String),
+  oldHistory: optional(Schema.Boolean),
+  commands: optional(Schema.Boolean),
+  changed: optional(Schema.Array(Schema.String)),
 })
 
 const Model = Schema.Struct({
@@ -385,8 +394,7 @@ export const getUsage = (input: { model: Provider.Model; usage: Usage; metadata?
         .add(new Decimal(tokens.output).mul(finite(costInfo?.output ?? 0)).div(1_000_000))
         .add(new Decimal(tokens.cache.read).mul(finite(costInfo?.cache?.read ?? 0)).div(1_000_000))
         .add(new Decimal(tokens.cache.write).mul(finite(costInfo?.cache?.write ?? 0)).div(1_000_000))
-        // TODO: update models.dev to have better pricing model, for now:
-        // charge reasoning tokens at the same rate as output tokens
+        // reasoning tokens are charged at the same rate as output tokens
         .add(new Decimal(tokens.reasoning).mul(finite(costInfo?.output ?? 0)).div(1_000_000))
         .toNumber(),
     ),
@@ -434,7 +442,7 @@ export interface Interface {
   readonly setSummary: (input: { sessionID: SessionID; summary: Info["summary"] }) => Effect.Effect<void>
   readonly setShare: (input: { sessionID: SessionID; share: Info["share"] }) => Effect.Effect<void>
   readonly setWorkspace: (input: { sessionID: SessionID; workspaceID: Info["workspaceID"] }) => Effect.Effect<void>
-  readonly diff: (sessionID: SessionID) => Effect.Effect<Snapshot.FileDiff[]>
+  readonly diff: (sessionID: SessionID) => Effect.Effect<FileDiff.Info[]>
   readonly messages: (input: { sessionID: SessionID; limit?: number }) => Effect.Effect<SessionV1.WithParts[], NotFound>
   readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
   readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound>
@@ -882,7 +890,7 @@ const layer: Layer.Layer<
 
     const diff = Effect.fn("Session.diff")(function* (sessionID: SessionID) {
       void sessionID
-      return [] as Snapshot.FileDiff[]
+      return [] as FileDiff.Info[]
     })
 
     const messages: Interface["messages"] = Effect.fn("Session.messages")(function* (input) {

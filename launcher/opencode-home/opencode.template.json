@@ -107,7 +107,7 @@
   "_compaction": "prune false: pruning old tool outputs changes the old part of the conversation and the engine re-reads everything after it. Auto compaction summarizes once when 90% of the context is used (earlier on a small context, which keeps 8,192 tokens free).",
 
   "plugin": [{{PLUGIN_LIST}}],
-  "_plugin": "Normally empty: the plugins in the plugin folder next to this file load by themselves. Filled only for the Team manager, whose config folder is elsewhere, with absolute paths (for the dev it would load the plugin twice).",
+  "_plugin": "The plugins in the plugin folder next to this file load by themselves. The list is filled with absolute paths by the app, for the plugins that need node_modules next to them: the Team's (the Team manager, whose config folder is elsewhere; for the dev it would load the plugin twice) and the companions' (the app's server only).",
 
   "mcp": {
     "web-search": {

@@ -8,11 +8,13 @@
 
 use crate::catalog::{load_models, model_cfg, setup_for, ModelCfg, ModelsFile, Origin, Setup};
 use crate::choices::{self, Choices, ChoicesFile, SmallModels, WhereChoice};
+use crate::fit_check::{self, FitWanted};
 use crate::general::{self, Fit, Located, Placement};
 use crate::hardware::{choose_build, Gpu, Hardware, Vendor};
 use crate::profiles::Profile;
 use crate::reasoning;
-use crate::speed::{cpu_speed, Speed};
+use crate::measure::{self, MeasuredSpeed};
+use crate::speed::{cpu_speed_at, Speed};
 use crate::split::MIN_CTX;
 use anyhow::Result;
 use mango_common::catalog::Sampling;
@@ -24,6 +26,23 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Assessed {
     pub setup: Result<Setup>,
     pub located: Located,
+    /// The engine's answer about this plan is still to come (`fit_check`): what the app must ask it.
+    pub wanted: Option<FitWanted>,
+}
+
+/// The engine `setup` runs with is on the disk. A program that holds the cards may send the model to the processor, whose engine
+/// is not: the model is still on the computer with the engine of its place with the cards free, and its start says the cards are
+/// taken (`taken_since_plan`).
+pub(crate) fn engine_on_disk(paths: &Paths, file: &ModelsFile, key: &str, cfg: &ModelCfg, hw: &Hardware, choices: &ChoicesFile, setup: &Setup) -> bool {
+    use mango_common::download::installed_engine;
+    if installed_engine(paths, setup.engine(), setup.build()).is_some() {
+        return true;
+    }
+    let free = Hardware {
+        gpus: hw.gpus.iter().map(|g| Gpu { used_mib: g.used_mib.map(|u| if g.programs_mib() > 0 { 0 } else { u }), ..g.clone() }).collect(),
+        ..hw.clone()
+    };
+    free.gpus != hw.gpus && assess(paths, file, key, cfg, &free, choices, &[]).setup.as_ref().is_ok_and(|s| installed_engine(paths, s.engine(), s.build()).is_some())
 }
 
 /// Where `cfg` runs on `hw` with the choices saved for `key`, and why: the profile if the choice is «auto» and there is
@@ -33,7 +52,7 @@ pub(crate) fn assess(paths: &Paths, file: &ModelsFile, key: &str, cfg: &ModelCfg
     let mut setup = setup_for(paths, key, cfg, hw, &scope.choices);
     let mut located = match &setup {
         Err(e) => Located { fit: None, reason: format!("{e:#}") },
-        Ok(Setup::General { build }) => general::evaluate(file, cfg, hw, *build, &scope, lent),
+        Ok(Setup::General { build, .. }) => general::evaluate(file, cfg, hw, *build, &scope, lent),
         Ok(Setup::Profile(p)) => profile_located(cfg, p, hw, &scope, lent),
     };
     if let (Ok(setup), Some(Fit { placement: Placement::Cpu, .. })) = (&mut setup, &located.fit) {
@@ -52,10 +71,14 @@ pub(crate) fn assess(paths: &Paths, file: &ModelsFile, key: &str, cfg: &ModelCfg
             located.reason
         );
     }
-    Assessed { setup, located }
+    let (located, wanted) = match &setup {
+        Ok(s) => fit_check::judged(paths, file, key, cfg, hw, &scope, lent, s, located),
+        Err(_) => (located, None),
+    };
+    Assessed { setup, located, wanted }
 }
 
-fn profile_located(cfg: &ModelCfg, p: &Profile, hw: &Hardware, scope: &choices::Scope, lent: &[u32]) -> Located {
+pub(crate) fn profile_located(cfg: &ModelCfg, p: &Profile, hw: &Hardware, scope: &choices::Scope, lent: &[u32]) -> Located {
     let unused = general::unused_indexes(hw, scope);
     let left: Vec<u32> = unused.iter().chain(lent).copied().collect();
     let fit = crate::profile_fit(cfg, p, hw, &left, scope.choices.context).and_then(|(ctx, gpus)| {
@@ -83,7 +106,7 @@ fn profile_located(cfg: &ModelCfg, p: &Profile, hw: &Hardware, scope: &choices::
 }
 
 /// A catalog model and whether it fits this hardware.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Recommendation {
     pub model: String,
     /// Where it runs; `None` if it doesn't fit.
@@ -104,6 +127,8 @@ pub struct Recommendation {
     pub on_request: bool,
     /// How fast it writes, when it runs on the processor (`speed.rs`).
     pub speed: Option<Speed>,
+    /// Its measured speed at the place it runs at today, when it was measured under today's conditions.
+    pub measured: Option<MeasuredSpeed>,
     /// Its memory is estimated (a model of the user's that the count doesn't know): the verdict may be wrong.
     pub estimated: bool,
 }
@@ -117,7 +142,7 @@ struct Ranked {
 
 /// The catalog's local models, in its order, each with the verdict for `hw` and the user's choices: with the profile
 /// if the choice is «auto» and there is one, otherwise with the general plan.
-fn rank(paths: &Paths, file: &ModelsFile, choices: &ChoicesFile, hw: &Hardware) -> Result<Vec<Ranked>> {
+fn rank(paths: &Paths, file: &ModelsFile, choices: &ChoicesFile, hw: &Hardware, measured: &measure::Summary) -> Result<Vec<Ranked>> {
     let mut assessed = Vec::new();
     let mut recommendations = Vec::new();
     // The bytes of weights read for every token, next to each recommendation: they only serve to find the fastest.
@@ -140,7 +165,8 @@ fn rank(paths: &Paths, file: &ModelsFile, choices: &ChoicesFile, hw: &Hardware) 
             fastest: false,
             fallback: cfg.fallback,
             on_request: cfg.on_request,
-            speed: (placement == Some(Placement::Cpu)).then(|| cpu_speed(read_per_token)),
+            speed: (placement == Some(Placement::Cpu)).then(|| cpu_speed_at(read_per_token, hw.cpu_bandwidth_mib_s)),
+            measured: measured.today.get(key).copied(),
             estimated: cfg.memory_estimated(),
         });
         assessed.push((cfg, a));
@@ -152,7 +178,7 @@ fn rank(paths: &Paths, file: &ModelsFile, choices: &ChoicesFile, hw: &Hardware) 
 /// The catalog's local models, in its order, each with the verdict for `hw`.
 pub fn recommended(paths: &Paths, hw: &Hardware) -> Result<Vec<Recommendation>> {
     let (file, choices) = (load_models(paths)?, choices::read(paths)?);
-    Ok(rank(paths, &file, &choices, hw)?.into_iter().map(|r| r.recommendation).collect())
+    Ok(rank(paths, &file, &choices, hw, &measure::Summary::default())?.into_iter().map(|r| r.recommendation).collect())
 }
 
 /// Among the recommended ones that fit, the probably fastest to write: on the cards beats the processor; at equal
@@ -182,7 +208,7 @@ pub struct Where {
 }
 
 /// Whether a model fits this computer with the user's choices, and where.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Verdict {
     pub fits: bool,
     /// `None` if it doesn't fit.
@@ -192,7 +218,12 @@ pub struct Verdict {
     pub reason: String,
     /// Only on the processor.
     pub speed: Option<Speed>,
+    /// What was measured at the place the model runs at, instead of the band.
+    pub measured: Option<MeasuredSpeed>,
     pub fastest: bool,
+    /// The engine has not yet answered whether the plan fits (`fit_check`): the app asks it, and announces the answer.
+    #[serde(skip)]
+    pub check: Option<FitWanted>,
     /// The memory the model asks is estimated from the size of its files (a model of the user's that Mango Code doesn't
     /// know yet): the verdict may be wrong.
     pub estimated: bool,
@@ -233,16 +264,22 @@ pub struct ModelView {
     pub placed_in: Option<String>,
     /// Weights, image encoder and engine are on disk: it can be used.
     pub present: bool,
+    /// The harness the catalog gives the model: it is that one and the user cannot choose another. `None`: the user's choice.
+    pub harness: Option<String>,
+    /// Its files are on the disk, so a download brings only its engine (`bytes` then counts the engine alone).
+    pub weights_on_disk: bool,
     /// Its files are on the disk and it waits for the new version of its engine, whose old version is on the disk: the
     /// update of the engine brings it (`engine_updates`). It stays with the models on the computer.
     pub waits_engine: bool,
     /// What a download brings here: its files for its engine that are not on the disk yet, and the engine if it is
     /// missing. For a model that is there, or that waits for its engine, what its files weigh.
     pub bytes: u64,
+    /// What its files weigh, wherever they are.
+    pub files_bytes: u64,
     /// The values a request to the model gets: the model's own, with the style and the values the user chose.
     pub sampling: Option<Sampling>,
     pub verdict: Verdict,
-    /// The one to propose to whoever has no model yet (`mark_recommended`).
+    /// «Recommended»: the best of ours for this computer, on disk or not (`mark_recommended`).
     pub recommended: bool,
     /// Only on request: never proposed.
     pub on_request: bool,
@@ -252,13 +289,42 @@ pub struct ModelView {
     pub choices: Choices,
 }
 
-/// The local models of the catalog in its order, the user's last, each with its `ModelView` on `hw`.
+impl ModelView {
+    /// The engine runs this model with `plan`: the row says what the engine does, not what the plan of the verdict would do now. It
+    /// fits where it runs, on the cards named and with the context it started with (also a start the user asked for beside other
+    /// programs, which the verdict does not foresee), and a context can be chosen up to it. When the engine's memory fit gave it less
+    /// than the plan asked, the row says what it got and the choice stays as the verdict made it: after another program is closed, a
+    /// larger context starts the model again and the fit measures again.
+    pub fn running_on(&mut self, hw: &Hardware, plan: &crate::EnginePlan) {
+        let gpus: Vec<String> = plan.gpus_used.iter().map(|g| hw.card_id(g)).collect();
+        let k = crate::split::context_label(plan.ctx);
+        self.verdict.reason = match gpus.is_empty() {
+            true => tr!("In uso: gira sul processore, con {k} di contesto.", "In use: it runs on the processor, with {k} of context."),
+            false => {
+                let cards = gpus.join(" + ");
+                tr!("In uso: gira su {cards}, con {k} di contesto.", "In use: it runs on {cards}, with {k} of context.")
+            }
+        };
+        self.verdict.fits = true;
+        self.verdict.place = Some(Where { placement: plan.placement(), gpus, context: plan.ctx });
+        if self.limits.context.is_empty() {
+            self.limits.context = offered_contexts(plan.ctx);
+        }
+    }
+}
+
+/// The local models of the catalog in its order, the user's last, each with its `ModelView` on `hw`, as if nothing was measured.
 pub fn models_view(paths: &Paths, hw: &Hardware) -> Result<Vec<ModelView>> {
+    models_view_with(paths, hw, &measure::Summary::default())
+}
+
+/// `models_view` with what the computer's measure kept (`measure.rs`): a model measured at its place shows its speed.
+pub fn models_view_with(paths: &Paths, hw: &Hardware, measured: &measure::Summary) -> Result<Vec<ModelView>> {
     let (file, choices) = (load_models(paths)?, choices::read(paths)?);
     let build = choose_build(hw);
     let mut views = Vec::new();
     let mut fallback = Vec::new();
-    for r in rank(paths, &file, &choices, hw)? {
+    for r in rank(paths, &file, &choices, hw, measured)? {
         let key = r.recommendation.model.as_str();
         let scope = choices.scope(key);
         let fit = r.assessed.located.fit.as_ref();
@@ -271,23 +337,22 @@ pub fn models_view(paths: &Paths, hw: &Hardware) -> Result<Vec<ModelView>> {
                 assess(paths, &file, key, &r.cfg, hw, &open, &[]).located.fit.map(|f| f.ctx)
             }
         };
-        let offered = if r.cfg.requires_engine.is_some() { vec![WhereChoice::Auto] } else { general::places(hw, build, &scope) };
+        let offered = if r.cfg.only_automatic(paths) { vec![WhereChoice::Auto] } else { general::places(hw, build, &scope) };
         // A choice saved before a change in Computer that no longer offers it stays shown as chosen: the verdict says why
         // it does not run, and the user picks another.
         let places: Vec<WhereChoice> = [WhereChoice::Auto, WhereChoice::One, WhereChoice::All, WhereChoice::Cpu, WhereChoice::Pick]
             .into_iter()
             .filter(|p| offered.contains(p) || *p == scope.choices.place)
             .collect();
+        let weights_on_disk = r.cfg.weights_on_disk(paths, r.cfg.engine_with(&r.assessed.setup));
         let (present, waits_engine, bytes) = match &r.assessed.setup {
             Ok(setup) => {
-                use mango_common::download::{engine_size, installed_engine};
-                let weights = r.cfg.weights_on_disk(paths, setup.engine());
                 // An engine catalog that cannot be read counts nothing here: the download itself says why it can't start.
-                let engine = engine_size(paths, setup.engine(), setup.build()).unwrap_or(0);
-                let installed = installed_engine(paths, setup.engine(), setup.build()).is_some();
-                let present = weights && installed;
-                let waits = weights && !installed && setup.arrives(paths, hw);
-                let bytes = if present || waits { r.recommendation.bytes } else { engine + if weights { 0 } else { r.recommendation.bytes } };
+                let engine = mango_common::download::engine_size(paths, setup.engine(), setup.build()).unwrap_or(0);
+                let installed = engine_on_disk(paths, &file, key, &r.cfg, hw, &choices, setup);
+                let present = weights_on_disk && installed;
+                let waits = weights_on_disk && !installed && setup.arrives(paths, hw);
+                let bytes = if present || waits { r.recommendation.bytes } else { engine + if weights_on_disk { 0 } else { r.recommendation.bytes } };
                 (present, waits, bytes)
             }
             Err(_) => (false, false, r.recommendation.bytes),
@@ -313,8 +378,11 @@ pub fn models_view(paths: &Paths, hw: &Hardware) -> Result<Vec<ModelView>> {
                 .and_then(|f| Path::new(&f.path).parent())
                 .map(|p| p.display().to_string()),
             present,
+            harness: r.cfg.harness.clone(),
+            weights_on_disk,
             waits_engine,
             bytes,
+            files_bytes: r.recommendation.bytes,
             recommended: false,
             on_request: r.recommendation.on_request,
             sampling: Some(choices::effective_sampling(r.cfg.sampling, &scope.choices)).filter(|s| *s != Sampling::default()),
@@ -323,7 +391,9 @@ pub fn models_view(paths: &Paths, hw: &Hardware) -> Result<Vec<ModelView>> {
                 place: fit.map(|f| Where { placement: f.placement, gpus: f.gpus.iter().map(|g| hw.card_id(g)).collect(), context: f.ctx }),
                 reason: r.assessed.located.reason.clone(),
                 speed: r.recommendation.speed,
+                measured: r.recommendation.measured,
                 fastest: r.recommendation.fastest,
+                check: r.assessed.wanted.clone(),
                 estimated: r.recommendation.estimated,
             },
             limits: Limits { places, context: largest.map_or_else(Vec::new, offered_contexts), reasoning: reasoning.levels(), reasoning_default: reasoning::default_of_model(paths, &r.cfg).map(String::from) },
@@ -346,20 +416,16 @@ pub struct AfterFailure {
     pub taken: Option<String>,
 }
 
-/// What a card holds beyond what Windows takes on it (`split::SYSTEM_RESERVE_MIB`) counts as another program's only from
-/// here: a large screen, or two, make the desktop take more than the reserve measured with one.
-const TAKEN_MIB: u64 = 1024;
-
 /// What to say after the start of `failed` did not work. `used` is `(card index, used MiB, total MiB)` of the cards
 /// (`gpu_memory`), read while no model of Mango Code is on them (empty otherwise): `now` is this computer without what the
 /// other programs hold. `in_use`: the model of Mango Code that runs meanwhile, if any.
 pub fn after_failure(paths: &Paths, hw: &Hardware, used: &[(u32, u64, u64)], failed: &str, default: Option<&str>, in_use: Option<&str>) -> Result<AfterFailure> {
-    let now = left_by_others(hw, used);
+    let (now, free) = (with_used(hw, used), left_free(hw, used));
     let (file, choices) = (load_models(paths)?, choices::read(paths)?);
     let fallback = |key: &str| model_cfg(&file, key).is_ok_and(|c| c.fallback);
     // A model that fits the memory the others leave only in the verdict (a setup measured with its cards free) would be
     // refused at its start: it is not proposed.
-    let beside_others = |key: &str| model_cfg(&file, key).is_ok_and(|cfg| crowded(paths, &file, &choices, key, &cfg, hw, used, &[]).is_empty());
+    let beside_others = |key: &str| model_cfg(&file, key).is_ok_and(|cfg| crowded(paths, &file, &choices, key, &cfg, hw, used, &[], &[]).is_empty());
     let views = models_view(paths, &now)?;
     let proposable = |v: &&ModelView| {
         v.key != failed && Some(v.key.as_str()) != in_use && v.present && v.verdict.fits && !v.on_request && !fallback(&v.key) && beside_others(&v.key)
@@ -369,7 +435,7 @@ pub fn after_failure(paths: &Paths, hw: &Hardware, used: &[(u32, u64, u64)], fai
     // Only a model that does not fit at all now: one that still fits, with less context or on another card, failed for
     // another reason, and the manager's sentence says which.
     let fits_now = views.iter().find(|v| v.key == failed).is_some_and(|v| v.verdict.fits);
-    let full = models_view(paths, hw)?.into_iter().find(|v| v.key == failed);
+    let full = models_view(paths, &free)?.into_iter().find(|v| v.key == failed);
     let taken = match full.as_ref().and_then(|v| v.verdict.place.as_ref().map(|p| (v, p))) {
         Some((_, before)) if !fits_now => {
             let cards: Vec<Gpu> = hw.gpus.iter().filter(|g| before.gpus.iter().any(|id| hw.names(id, g)) && held_by_others(g, used) > 0).cloned().collect();
@@ -395,6 +461,19 @@ pub struct CardsTaken {
 /// graphics that borrows the PC's memory, the RAM the other programs leave free (`free_ram_mib`) is what counts. `None`
 /// when it fits, and when nothing is known of the cards (an empty `used`, a model on the processor).
 pub fn taken_before_start(paths: &Paths, hw: &Hardware, used: &[(u32, u64, u64)], free_ram_mib: u64, key: &str, lent: &[u32]) -> Result<Option<CardsTaken>> {
+    taken(paths, hw, used, free_ram_mib, key, lent, &[])
+}
+
+/// `taken_before_start` for the start of `plan`: what other programs held when the plan was made (`plan.gpus_used` carry it) is
+/// counted in it already and does not refuse it; only memory taken since, which the plan no longer fits, does.
+pub fn taken_since_plan(paths: &Paths, hw: &Hardware, used: &[(u32, u64, u64)], free_ram_mib: u64, plan: &crate::EnginePlan, lent: &[u32]) -> Result<Option<CardsTaken>> {
+    taken(paths, hw, used, free_ram_mib, &plan.key, lent, &plan.gpus_used)
+}
+
+/// `planned`: the cards of the plan about to start as they were when it was made; none = the plan of the cards without what the
+/// programs hold.
+#[allow(clippy::too_many_arguments)]
+fn taken(paths: &Paths, hw: &Hardware, used: &[(u32, u64, u64)], free_ram_mib: u64, key: &str, lent: &[u32], planned: &[Gpu]) -> Result<Option<CardsTaken>> {
     let used: Vec<(u32, u64, u64)> = used.iter().filter(|u| !lent.contains(&u.0)).copied().collect();
     let borrows = hw.gpus.iter().any(|g| hw.borrows_ram(g));
     if !borrows && hw.gpus.iter().all(|g| held_by_others(g, &used) == 0) {
@@ -405,7 +484,7 @@ pub fn taken_before_start(paths: &Paths, hw: &Hardware, used: &[(u32, u64, u64)]
     if borrows {
         return Ok(ram_short(paths, &file, &choices, key, &cfg, hw, free_ram_mib, lent));
     }
-    let held = crowded(paths, &file, &choices, key, &cfg, hw, &used, lent);
+    let held = crowded(paths, &file, &choices, key, &cfg, hw, &used, lent, planned);
     if held.is_empty() {
         return Ok(None);
     }
@@ -446,52 +525,115 @@ fn in_use_sentence(cards: &[Gpu], used: &[(u32, u64, u64)]) -> String {
     )
 }
 
-/// What the other programs hold on `g`, in MiB, beyond what every plan leaves to Windows (`split::SYSTEM_RESERVE_MIB`):
-/// 0 under `TAKEN_MIB`, and for a card `used` does not tell.
-fn held_by_others(g: &Gpu, used: &[(u32, u64, u64)]) -> u64 {
-    let held = used.iter().find(|(i, _, _)| *i == g.index).map_or(0, |(_, u, _)| u.saturating_sub(crate::split::SYSTEM_RESERVE_MIB));
-    if held >= TAKEN_MIB { held } else { 0 }
+/// The end of a sentence that tells the user how to move a model off the cards: «…, or run it on the processor from …».
+pub fn on_the_processor() -> String {
+    tr!("fallo girare sul processore da Impostazioni › Modelli › «Dove gira»", "run it on the processor from Settings › Models › «Where it runs»")
 }
 
-/// `hw` without what the other programs hold on its cards.
-fn left_by_others(hw: &Hardware, used: &[(u32, u64, u64)]) -> Hardware {
+/// The line for the user when the engine's memory fit gave `plan` less context than it asked for: how much it starts with, why (the
+/// other programs on its cards, `used`, or the cards themselves), and what gives it more.
+pub fn less_context_sentence(plan: &crate::EnginePlan, used: &[(u32, u64, u64)]) -> String {
+    let tokens = |n: u32| {
+        let digits = n.to_string();
+        let groups: Vec<&str> = digits.as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).expect("digits")).collect();
+        groups.join(&tr!(".", ","))
+    };
+    let starts = tr!(
+        "{} parte con {} token di contesto invece di {}",
+        "{} starts with {} tokens of context instead of {}",
+        plan.label,
+        tokens(plan.ctx),
+        tokens(plan.wanted_context())
+    );
+    let held: Vec<Gpu> = plan.gpus_used.iter().filter(|g| held_by_others(g, used) > 0).cloned().collect();
+    let processor = on_the_processor();
+    if held.is_empty() {
+        return tr!(
+            "{starts}: la memoria delle schede video non ne tiene di più. Per averne di più scegli un modello più piccolo o {processor}.",
+            "{starts}: the memory of the graphics cards holds no more. For more, choose a smaller model or {processor}."
+        );
+    }
+    let in_use = |g: &Gpu| general::gb(held_by_others(g, used));
+    let more: String = held[1..].iter().map(|g| tr!(", sulla {} {} GB", ", on the {} {} GB", g.name, in_use(g))).collect();
+    tr!(
+        "{starts}: sulla {} un altro programma sta usando {} GB{more}. Per averne di più chiudi quel programma e scegli il contesto in Impostazioni › Modelli (il modello riparte e la memoria si rimisura), oppure scegli un modello più piccolo o {processor}.",
+        "{starts}: on the {} another program is using {} GB{more}. For more, close that program and choose the context in Settings › Models (the model starts again and the memory is measured again), or choose a smaller model or {processor}.",
+        held[0].name,
+        in_use(&held[0])
+    )
+}
+
+/// What the other programs hold on `g`, in MiB: what `used` says is in use, from `OTHER_PROGRAM_MIB` up; 0 below it, and for a card
+/// `used` does not tell.
+fn held_by_others(g: &Gpu, used: &[(u32, u64, u64)]) -> u64 {
+    let held = used.iter().find(|(i, _, _)| *i == g.index).map_or(0, |(_, u, _)| *u);
+    if held >= crate::hardware::OTHER_PROGRAM_MIB { held } else { 0 }
+}
+
+/// `hw` with the memory in use that `used` reads: the plans see the cards as they are.
+fn with_used(hw: &Hardware, used: &[(u32, u64, u64)]) -> Hardware {
     let mut now = hw.clone();
     for g in now.gpus.iter_mut() {
-        g.memory_mib -= held_by_others(g, used).min(g.memory_mib);
+        if let Some((_, u, _)) = used.iter().find(|(i, _, _)| *i == g.index) {
+            g.used_mib = Some(*u);
+        }
+    }
+    now
+}
+
+/// `with_used` without what the other programs hold on the cards (`held_by_others`): the cards as a plan made before they came
+/// would count on them.
+fn left_free(hw: &Hardware, used: &[(u32, u64, u64)]) -> Hardware {
+    let mut now = with_used(hw, used);
+    for g in now.gpus.iter_mut().filter(|g| held_by_others(g, used) > 0) {
+        g.used_mib = Some(0);
     }
     now
 }
 
 /// The cards of `key` where other programs hold memory its plan on `hw` counts on; empty when it fits beside them. A plan
-/// computed from the memory fits when the memory the others leave gives the same plan: the same cards, the same
-/// context. A setup measured with its cards free (a profile that names its cards, or splits the model with its own
-/// proportions) counts on all their memory: whatever another program holds there beyond `TAKEN_MIB` is too much. `lent`:
+/// computed from the memory fits when the memory the others hold gives the same plan as the plan before: the same cards, the same
+/// context. The plan before is `planned` (the cards as they were when it was made) or, without it, the cards without what the
+/// programs hold. A setup measured with its cards free (a profile that names its cards, or splits the model with its own
+/// proportions) counts on all their memory: whatever another program holds there beyond `OTHER_PROGRAM_MIB` is too much. `lent`:
 /// the cards lent to another job, which the plan leaves out.
 #[allow(clippy::too_many_arguments)]
-fn crowded(paths: &Paths, file: &ModelsFile, choices: &ChoicesFile, key: &str, cfg: &ModelCfg, hw: &Hardware, used: &[(u32, u64, u64)], lent: &[u32]) -> Vec<Gpu> {
-    let planned = assess(paths, file, key, cfg, hw, choices, lent);
+fn crowded(paths: &Paths, file: &ModelsFile, choices: &ChoicesFile, key: &str, cfg: &ModelCfg, hw: &Hardware, used: &[(u32, u64, u64)], lent: &[u32], planned: &[Gpu]) -> Vec<Gpu> {
+    let before = match planned.is_empty() {
+        true => left_free(hw, used),
+        false => {
+            let mut at_plan = hw.clone();
+            at_plan.gpus.iter_mut().for_each(|g| g.used_mib = planned.iter().find(|p| p.index == g.index).map_or(g.used_mib, |p| p.used_mib));
+            at_plan
+        }
+    };
+    let planned = assess(paths, file, key, cfg, &before, choices, lent);
     let Some(fit) = planned.located.fit else { return Vec::new() };
     let held: Vec<Gpu> = fit.gpus.iter().filter(|g| held_by_others(g, used) > 0).cloned().collect();
     if held.is_empty() {
         return held;
     }
     let measured = matches!(&planned.setup, Ok(Setup::Profile(p)) if !crate::auto_split(p));
-    let same = |f: &Fit| (f.placement, f.ctx, f.gpus.iter().map(|g| g.index).collect::<Vec<_>>()) == (fit.placement, fit.ctx, fit.gpus.iter().map(|g| g.index).collect());
-    if !measured && assess(paths, file, key, cfg, &left_by_others(hw, used), choices, lent).located.fit.as_ref().is_some_and(same) {
+    // The context of official llama.cpp on dedicated cards is the engine's memory fit at the start (`FitContext`), which takes what
+    // the other programs leave: they take the model's cards only when it no longer stays on them.
+    let fitted = matches!(&planned.setup, Ok(Setup::General { engine, .. }) if engine == crate::catalog::GENERAL_ENGINE);
+    let ctx = |f: &Fit| (!fitted).then_some(f.ctx);
+    let same = |f: &Fit| (f.placement, ctx(f), f.gpus.iter().map(|g| g.index).collect::<Vec<_>>()) == (fit.placement, ctx(&fit), fit.gpus.iter().map(|g| g.index).collect());
+    if !measured && assess(paths, file, key, cfg, &with_used(hw, used), choices, lent).located.fit.as_ref().is_some_and(same) {
         return Vec::new();
     }
     held
 }
 
-/// The model to propose to whoever has none yet: the first of Mango Code's own that fits and is not on disk yet, on
-/// the cards if one fits there, otherwise the first that writes on the processor at the speed of reading or faster
-/// (`Speed::Fair`), or the fastest if none does. Never one that is only on request; a model for small cards
-/// (`fallback`, one flag per view) only if no other fits on the cards, downloaded or not.
+/// The recommended model, on disk or not: the first of Mango Code's own that fits, on the cards if one fits there,
+/// otherwise the first that writes on the processor at the speed of reading or faster (`Speed::Fair`), or the fastest
+/// if none does. Never one that is only on request; a model for small cards (`fallback`, one flag per view) only if no
+/// other fits on the cards.
 pub(crate) fn mark_recommended(views: &mut [ModelView], fallback: &[bool]) {
     let ours = |v: &ModelView| !v.user && !v.on_request;
     let on_cards = |v: &ModelView| v.verdict.place.as_ref().is_some_and(|w| w.placement == Placement::Gpu);
     let others_on_cards = views.iter().zip(fallback).any(|(v, small)| ours(v) && !small && on_cards(v));
-    let candidates: Vec<usize> = (0..views.len()).filter(|&i| ours(&views[i]) && views[i].verdict.fits && !views[i].present && !(fallback[i] && others_on_cards)).collect();
+    let candidates: Vec<usize> = (0..views.len()).filter(|&i| ours(&views[i]) && views[i].verdict.fits && !(fallback[i] && others_on_cards)).collect();
     let speed = |i: usize| views[i].verdict.speed;
     let on_processor = || candidates.iter().copied().find(|&i| speed(i) >= Some(Speed::Fair)).or_else(|| candidates.iter().copied().reduce(|best, i| if speed(i) > speed(best) { i } else { best }));
     if let Some(i) = candidates.iter().copied().find(|&i| on_cards(&views[i])).or_else(on_processor) {
@@ -524,10 +666,12 @@ pub struct GpuView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiskView {
     pub path: PathBuf,
-    /// What the models' folder holds, partial downloads included.
+    /// What the models take, partial downloads included.
     pub used_bytes: u64,
     /// Free on the disk of the models' folder.
     pub free_bytes: u64,
+    /// The real files of the models by drive, the largest first, those behind links in the folder included.
+    pub drives: Vec<mango_common::models_dir::space::Drive>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -561,7 +705,7 @@ pub fn engine_label(engine: &str, build: Build) -> String {
 }
 
 /// The computer, for the user.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ComputerView {
     pub gpus: Vec<GpuView>,
     pub small_models: SmallModels,
@@ -575,9 +719,16 @@ pub struct ComputerView {
     /// Cards left out by their number among identical cards (`name #2`) that are not here while one card of that name
     /// is: that card has the plain name now and is in use.
     pub gone: Vec<String>,
+    /// What the measure of the computer says: the memory's bandwidth and the advice.
+    pub measure: measure::MeasureView,
 }
 
+/// The computer, as if nothing was measured.
 pub fn computer_view(paths: &Paths, hw: &Hardware) -> Result<ComputerView> {
+    computer_view_with(paths, hw, measure::MeasureView::default())
+}
+
+pub fn computer_view_with(paths: &Paths, hw: &Hardware, measure: measure::MeasureView) -> Result<ComputerView> {
     let (file, choices) = (load_models(paths)?, choices::read(paths)?);
     let build = choose_build(hw);
     let mut tailored = 0;
@@ -599,13 +750,14 @@ pub fn computer_view(paths: &Paths, hw: &Hardware) -> Result<ComputerView> {
         cpu: hw.cpu.name.clone(),
         cores: hw.cpu.cores,
         ram_mib: hw.ram_mib,
-        disk: disk_view(&paths.models)?,
+        disk: disk_view(paths)?,
         engine: EngineView {
             label: update.as_ref().map_or_else(|| engine_label(crate::catalog::GENERAL_ENGINE, build), |u| u.label.clone()),
             installed: mango_common::download::installed_engine(paths, crate::catalog::GENERAL_ENGINE, build).is_some(),
             update: update.is_some(),
         },
         tailored: (tailored > 0).then_some(TailoredView { models: tailored }),
+        measure,
     })
 }
 
@@ -696,56 +848,8 @@ fn gpu_view(g: &crate::hardware::Gpu, hw: &Hardware, build: Build, choices: &Cho
     GpuView { name: name.clone(), memory_mib, shared, used: !left_out(g), note }
 }
 
-fn disk_view(models: &Path) -> Result<DiskView> {
-    let used_bytes = folder_size(models).map_err(|e| {
-        mango_common::user_error(&tr!("Non riesco a leggere la cartella dei modelli.", "I can't read the models folder."), format!("{}: {e}", models.display()))
-    })?;
-    Ok(DiskView { path: models.to_path_buf(), used_bytes, free_bytes: free_space(models)? })
-}
-
-/// Bytes of the files under `dir`, links (junctions, symbolic links) not followed; a folder that isn't there holds nothing.
-fn folder_size(dir: &Path) -> std::io::Result<u64> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let mut total = 0;
-    for entry in entries {
-        let entry = entry?;
-        total += match entry.metadata() {
-            Ok(m) if mango_common::models_dir::is_link(&m) => 0,
-            Ok(m) if m.is_dir() => folder_size(&entry.path())?,
-            Ok(m) => m.len(),
-            // A file that goes away while we count (a download that ends) is not there.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e),
-        };
-    }
-    Ok(total)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::windows::process::CommandExt;
-
-    /// A junction in the models folder (a model kept on another disk, or the folder of another program) is not counted:
-    /// its target is not the models folder's, and a link back into the folder would never end.
-    #[test]
-    fn the_size_of_the_models_folder_does_not_follow_junctions() {
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("elsewhere.gguf"), vec![0u8; 5000]).unwrap();
-        let models = tempfile::tempdir().unwrap();
-        std::fs::create_dir(models.path().join("owner")).unwrap();
-        std::fs::write(models.path().join("owner").join("a.gguf"), vec![0u8; 300]).unwrap();
-        std::fs::write(models.path().join("b.gguf"), vec![0u8; 20]).unwrap();
-        for (link, target) in [(models.path().join("linked"), outside.path()), (models.path().join("owner").join("back"), models.path())] {
-            let made = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target).creation_flags(mango_common::CREATE_NO_WINDOW).output().unwrap();
-            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-        }
-
-        assert_eq!(folder_size(models.path()).unwrap(), 320);
-        assert_eq!(folder_size(&models.path().join("missing")).unwrap(), 0);
-    }
+fn disk_view(paths: &Paths) -> Result<DiskView> {
+    // What the models really take, by drive: the files behind links and the models moved elsewhere count where they are.
+    let drives = mango_common::models_dir::space::used(paths)?;
+    Ok(DiskView { path: paths.models.clone(), used_bytes: drives.iter().map(|d| d.bytes).sum(), free_bytes: free_space(&paths.models)?, drives })
 }

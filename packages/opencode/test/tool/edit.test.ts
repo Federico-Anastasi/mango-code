@@ -5,9 +5,9 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
 import { EditTool, keepLineEndings } from "../../src/tool/edit"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
-import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Format } from "../../src/format"
+import { FileBackup } from "../../src/file-backup"
 import { Agent } from "../../src/agent/agent"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { Truncate } from "@/tool/truncate"
@@ -15,6 +15,7 @@ import { SessionID, MessageID } from "../../src/session/schema"
 import * as Tool from "../../src/tool/tool"
 import { testEffect } from "../lib/effect"
 import { Watcher } from "@opencode-ai/core/filesystem/watcher"
+import { Hash } from "@opencode-ai/core/util/hash"
 
 const ctx = {
   sessionID: SessionID.make("ses_test-edit-session"),
@@ -32,7 +33,7 @@ afterEach(async () => {
 })
 
 const layer = LayerNode.compile(
-  LayerNode.group([LSP.node, FSUtil.node, Format.node, EventV2Bridge.node, Truncate.node, Agent.node]),
+  LayerNode.group([FSUtil.node, Format.node, EventV2Bridge.node, Truncate.node, Agent.node, FileBackup.node]),
 )
 
 const it = testEffect(layer)
@@ -90,6 +91,61 @@ const onceBus = Effect.fn("EditToolTest.onceBus")(function* (def: typeof Watcher
 })
 
 describe("tool.edit", () => {
+  describe("the copies for the undo", () => {
+    const sha = (text: string) => Hash.sha256(new TextEncoder().encode(text))
+
+    it.instance("a file the edit creates has no before, and its after is what it holds", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const backups = yield* FileBackup.Service
+        const filepath = path.join(test.directory, "made.txt")
+        const result = yield* run({ filePath: filepath, oldString: "", newString: "new content" })
+
+        expect(result.metadata.backup).toEqual({ file: filepath, before: null, after: sha("new content") })
+        expect(new TextDecoder().decode(yield* backups.read(sha("new content")))).toBe("new content")
+      }),
+    )
+
+    it.instance(
+      "an edited file keeps the bytes it had, and the entry reaches the part as soon as the file is written",
+      () =>
+        Effect.gen(function* () {
+          const test = yield* TestInstance
+          const backups = yield* FileBackup.Service
+          const filepath = path.join(test.directory, "edited.txt")
+          yield* put(filepath, "one two three")
+          const told: unknown[] = []
+
+          const result = yield* run(
+            { filePath: filepath, oldString: "two", newString: "2" },
+            { ...ctx, metadata: (input) => Effect.sync(() => void told.push(input.metadata?.backup)) },
+          )
+
+          const entry = { file: filepath, before: sha("one two three"), after: sha("one 2 three") }
+          expect(result.metadata.backup).toEqual(entry)
+          expect(told[0]).toEqual(entry)
+          expect(new TextDecoder().decode(yield* backups.read(entry.before))).toBe("one two three")
+          expect(yield* load(filepath)).toBe("one 2 three")
+        }),
+    )
+
+    it.instance("a refused edit keeps nothing and writes nothing", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "same.txt")
+        yield* put(filepath, "abc")
+        const told: unknown[] = []
+
+        yield* run(
+          { filePath: filepath, oldString: "zzz", newString: "y" },
+          { ...ctx, metadata: (input) => Effect.sync(() => void told.push(input.metadata?.backup)) },
+        ).pipe(Effect.exit)
+
+        expect(told).toEqual([])
+      }),
+    )
+  })
+
   describe("creating new files", () => {
     it.instance("creates new file when oldString is empty", () =>
       Effect.gen(function* () {

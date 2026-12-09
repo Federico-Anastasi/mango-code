@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "mango": {
+      "command": "${LOCALAPPDATA}\\Mango Code\\resources\\mango-mcp.exe"
+    }
+  }
+}

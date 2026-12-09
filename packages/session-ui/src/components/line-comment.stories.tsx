@@ -19,9 +19,6 @@ Pair with \`Diff\` or \`Code\` to align comments to lines.
 - Anchor positions relative to a containing element.
 - Editor submits on Enter (Shift+Enter for newline).
 
-### Accessibility
-- TODO: confirm ARIA labeling for comment button and editor textarea.
-
 ### Theming/tokens
 - Uses \`data-component="line-comment"\` and related slots.
 

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, Show, type Ref } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import { createMutation } from "@tanstack/solid-query"
@@ -15,7 +15,7 @@ import { SessionTabAvatar } from "@/pages/layout/session-tab-avatar"
 import type { Session } from "@opencode-ai/sdk/v2"
 import { sessionTitle } from "@/utils/session-title"
 import { projectLabel } from "@/utils/default-project"
-import { canOpenTabRename, forwardTabRef } from "./titlebar-tab-gesture"
+import { canOpenTabRename } from "./titlebar-tab-gesture"
 import { TabHint } from "./titlebar-tab-hint"
 import "./titlebar-tab-nav.css"
 
@@ -23,7 +23,6 @@ import "./titlebar-tab-nav.css"
 const MIDDLE_MOUSE_BUTTON = 1
 
 export function TabNavItem(props: {
-  ref?: Ref<HTMLDivElement>
   href: string
   server: ServerConnection.Key
   session: () => Session | undefined
@@ -137,10 +136,7 @@ export function TabNavItem(props: {
 
   const tab = () => (
     <div
-      ref={(el) => {
-        tabRoot = el
-        forwardTabRef(props.ref, el)
-      }}
+      ref={tabRoot}
       data-titlebar-tab
       data-slot="titlebar-tab-item"
       data-editing={editing()}
@@ -292,7 +288,6 @@ export function TabNavItem(props: {
 }
 
 export function DraftTabItem(props: {
-  ref?: Ref<HTMLDivElement>
   href: string
   title: string
   /** The settings tab has the gear; a new conversation the pen. */
@@ -313,7 +308,6 @@ export function DraftTabItem(props: {
   }
   return (
     <div
-      ref={(el) => forwardTabRef(props.ref, el)}
       data-titlebar-tab
       data-slot="titlebar-tab-item"
       data-active={props.active}

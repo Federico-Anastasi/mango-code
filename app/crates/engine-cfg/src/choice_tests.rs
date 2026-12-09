@@ -3,6 +3,7 @@
 //! GTX 1080, GTX 1660 SUPER), Vulkan cards, and the PC of issue 2.
 
 use super::*;
+use crate::fit_check::{record as record_fit_check, FitCheck, Table as FitTable};
 use crate::choices::{Choices, SmallModels, Style, WhereChoice};
 use crate::hardware::fixture::*;
 use crate::view::{models_view, GpuView};
@@ -21,9 +22,9 @@ fn real_dist() -> PathBuf {
 
 /// The real catalog on a temporary disk, with the files of every model and the engines (all empty), so a plan can be
 /// built for any of them. With the real profiles, or without any.
-struct World {
+pub(crate) struct World {
     _dir: tempfile::TempDir,
-    paths: Paths,
+    pub(crate) paths: Paths,
 }
 
 fn touch(file: &Path) {
@@ -31,7 +32,7 @@ fn touch(file: &Path) {
     std::fs::write(file, b"").unwrap();
 }
 
-fn world(with_profiles: bool) -> World {
+pub(crate) fn world(with_profiles: bool) -> World {
     let dir = tempfile::tempdir().unwrap();
     let r = dir.path();
     let paths = Paths {
@@ -59,11 +60,14 @@ fn world(with_profiles: bool) -> World {
         }
     }
     // The engines in the flat layout, which serves the CUDA 12 build; official llama.cpp has a folder for each of the others.
-    for engine in ["llamacpp", "prism", "toq"] {
+    for engine in ["llamacpp", "prism", "prism2", "toq"] {
         touch(&paths.engines.join(engine).join("llama-server.exe"));
     }
     for build in ["cpu", "vulkan", "cuda-13"] {
-        touch(&paths.engines.join("llamacpp").join(format!("b12110-{build}")).join("llama-server.exe"));
+        touch(&paths.engines.join("llamacpp").join(format!("b12986-{build}")).join("llama-server.exe"));
+    }
+    for build in ["cpu", "cuda-12"] {
+        touch(&paths.engines.join("fusion").join(format!("b12110-b41a82a-{build}")).join("llama-server.exe"));
     }
     World { _dir: dir, paths }
 }
@@ -306,6 +310,37 @@ fn an_explicit_choice_does_not_fall_back_on_the_processor() {
     assert!(is_on_cpu(&plan(&w, "bonsai2", &small).unwrap()));
 }
 
+/// Cards picked by hand that cannot hold the model even at the smallest context: no context is offered and the verdict
+/// names the cards, so the row of the context has a reason to point to.
+#[test]
+fn cards_picked_by_hand_that_cannot_hold_the_model_offer_no_context_and_say_why() {
+    let w = world(false);
+    choices::set_model(&w.paths, "bonsai2", Choices { place: WhereChoice::Pick, gpus: vec![GTX_1660_SUPER.into()], ..Choices::default() }).unwrap();
+    let v = view_of(&w, "bonsai2", &three_gpus());
+    assert!(!v.verdict.fits && v.limits.context.is_empty(), "{:?}", v.limits);
+    assert!(v.verdict.reason.contains(GTX_1660_SUPER) && v.verdict.reason.contains(&tr!("non ci sta nelle schede indicate", "doesn't fit in the cards indicated")), "{}", v.verdict.reason);
+    assert_eq!(v.choices.place, WhereChoice::Pick);
+}
+
+/// Cards chosen by hand that are too few for the model: the reason says that «Automatic» would take more cards and what
+/// context it would give, so the user knows what to change. When «Automatic» does not fit on the cards either, nothing
+/// is promised.
+#[test]
+fn cards_picked_by_hand_that_are_too_few_say_what_automatic_would_do() {
+    let w = world(false);
+    let auto = view_of(&w, "bonsai2", &three_gpus()).verdict.place.unwrap();
+    assert_eq!(auto.gpus.len(), 2, "Automatic takes two cards for this model");
+    choices::set_model(&w.paths, "bonsai2", Choices { place: WhereChoice::Pick, gpus: vec![RTX_3060_TI.into()], ..Choices::default() }).unwrap();
+    let v = view_of(&w, "bonsai2", &three_gpus());
+    let hint = tr!("Con «Automatico» ci sta.", "With «Automatic» it fits.");
+    assert!(!v.verdict.fits && v.verdict.reason.contains(&hint), "{}", v.verdict.reason);
+
+    let small = pc(vec![nvidia(0, "NVIDIA GeForce GTX 1650", 4096, (7, 5), (12, 6))], 32_768);
+    choices::set_model(&w.paths, "bonsai2", Choices { place: WhereChoice::Pick, gpus: vec!["NVIDIA GeForce GTX 1650".into()], ..Choices::default() }).unwrap();
+    let reason = view_of(&w, "bonsai2", &small).verdict.reason;
+    assert!(!reason.contains(&tr!("Con «Automatico»", "With «Automatic»")), "{reason}");
+}
+
 // --- cards left out -------------------------------------------------------------------------------------------
 
 /// A card left out is gone from the plan, from the verdict and from the context shown: what is shown is what the plan
@@ -376,17 +411,17 @@ fn the_chosen_context_is_used_if_it_fits_and_never_goes_over_what_fits() {
     let w = world(false);
     let hw = three_gpus();
     let largest = plan(&w, "3.5-4b", &hw).unwrap().ctx;
-    assert_eq!(largest, 126_976, "the 4B on the 3060 Ti with the image encoder");
+    assert_eq!(largest, 253_952, "the 4B on the 3060 Ti with the image encoder");
     let with_context = |context| choices::set_model(&w.paths, "3.5-4b", Choices { context, ..Choices::default() }).unwrap();
 
     with_context(Some(65_536));
     assert_eq!(plan(&w, "3.5-4b", &hw).unwrap().ctx, 65_536);
     let v = view_of(&w, "3.5-4b", &hw);
     assert_eq!(v.verdict.place.unwrap().context, 65_536);
-    assert_eq!(v.limits.context, [32_768, 65_536, largest], "the choices offered don't shrink with the choice made");
+    assert_eq!(v.limits.context, [32_768, 65_536, 131_072, largest], "the choices offered don't shrink with the choice made");
 
     // More than fits: the most that fits.
-    for asked in [200_000, 262_144] {
+    for asked in [260_000, 262_144] {
         with_context(Some(asked));
         assert_eq!(plan(&w, "3.5-4b", &hw).unwrap().ctx, largest, "{asked}");
     }
@@ -394,9 +429,9 @@ fn the_chosen_context_is_used_if_it_fits_and_never_goes_over_what_fits() {
     assert_eq!(plan(&w, "3.5-4b", &hw).unwrap().ctx, largest);
 
     // On a single chosen card the context goes down to what it holds, down to the minimum.
-    choices::set_model(&w.paths, "3.5-4b", Choices { place: WhereChoice::One, context: Some(131_072), ..Choices::default() }).unwrap();
+    choices::set_model(&w.paths, "3.5-4b", Choices { place: WhereChoice::One, context: Some(262_144), ..Choices::default() }).unwrap();
     assert_eq!(plan(&w, "3.5-4b", &hw).unwrap().ctx, largest);
-    let p = plan(&w, "3.5-4b", &pc(vec![nvidia(0, "NVIDIA GeForce RTX 3050", 7000, (8, 6), (12, 6))], 16_384)).unwrap();
+    let p = plan(&w, "3.5-4b", &pc(vec![nvidia(0, "NVIDIA GeForce RTX 3050", 5500, (8, 6), (12, 6))], 16_384)).unwrap();
     assert!((32_768..131_072).contains(&p.ctx), "{}", p.ctx);
 }
 
@@ -407,7 +442,7 @@ fn the_contexts_offered_end_with_the_largest_that_fits() {
     let v = view_of(&w, "ling", &three_gpus());
     assert_eq!(v.limits.context, [32_768, 65_536, 131_072]);
     let v = view_of(&w, "3.5-4b", &three_gpus());
-    assert_eq!(v.limits.context, [32_768, 65_536, 126_976]);
+    assert_eq!(v.limits.context, [32_768, 65_536, 131_072, 253_952]);
     // A model with a tailored setup: the profile's context.
     let w = world(true);
     assert_eq!(view_of(&w, "3.8", &three_gpus()).limits.context, [32_768, 65_536, 92_160]);
@@ -438,7 +473,7 @@ fn a_personal_context_is_the_one_of_the_plan() {
     assert!(has(&p.spec.args, ["-c", "100000"]), "{:?}", p.spec.args);
     let v = view_of(&w, "3.5-4b", &hw);
     assert_eq!(v.verdict.place.unwrap().context, 100_000);
-    assert_eq!(v.limits.context, [32_768, 65_536, 126_976], "the steps offered don't follow the choice");
+    assert_eq!(v.limits.context, [32_768, 65_536, 131_072, 253_952], "the steps offered don't follow the choice");
     assert_eq!(v.choices.context, Some(100_000));
 }
 
@@ -464,7 +499,7 @@ fn a_context_under_the_minimum_or_over_the_models_maximum_is_refused() {
 fn a_saved_context_larger_than_the_new_hardware_holds_is_kept_and_the_effective_one_is_shown() {
     let w = world(false);
     write_choices(&w, r#"{ "models": { "3.5-4b": { "context": 262144 } } }"#);
-    let small = pc(vec![nvidia(0, "NVIDIA GeForce RTX 3050", 7000, (8, 6), (12, 6))], 16_384);
+    let small = pc(vec![nvidia(0, "NVIDIA GeForce RTX 3050", 5500, (8, 6), (12, 6))], 16_384);
     let p = plan(&w, "3.5-4b", &small).unwrap();
     assert!((32_768..262_144).contains(&p.ctx), "{}", p.ctx);
     let v = view_of(&w, "3.5-4b", &small);
@@ -489,7 +524,7 @@ fn with_one_card_a_model_does_not_offer_all_the_cards() {
 #[test]
 fn the_pc_of_issue_2_runs_its_models_on_the_processor() {
     let mut hw = pc(vec![other(0, "NVIDIA GeForce GT 710", Vendor::Nvidia, 2048)], 16_384);
-    hw.cpu = Cpu { name: "Intel(R) Core(TM) Ultra 5 245K".into(), cores: 14, avx2: true, avx512: false };
+    hw.cpu = Cpu { name: "Intel(R) Core(TM) Ultra 5 245K".into(), cores: 14, performance_cores: 8, avx2: true, avx512: false };
     let w = world(false);
     let views = models_view(&w.paths, &hw).unwrap();
     assert!(views.iter().all(|v| v.verdict.place.as_ref().is_none_or(|p| p.placement == Placement::Cpu && p.gpus.is_empty())), "{views:#?}");
@@ -533,11 +568,12 @@ fn a_tailored_setup_applies_only_with_auto() {
     assert!(!v.verdict.reason.contains("3060ti-1080-1660s") && v.verdict.place.as_ref().is_some_and(|p| p.placement == Placement::Cpu), "{:?}", v.verdict);
     assert!(profile_for(&w.paths, "3.6", &hw).unwrap().is_none(), "who asks for the profile gets the choice's answer");
 
-    // All the cards, with the general plan: Qwen3.6 doesn't hold in them and says so, no processor in its place.
+    // All the cards, with the general plan: official llama.cpp on the three, without the profile's arguments.
     choose(&w, "3.6", WhereChoice::All);
-    let e = plan(&w, "3.6", &hw).unwrap_err().to_string();
-    assert!(e.contains(&tr!("non ci sta nelle schede indicate", "doesn't fit in the cards indicated")), "{e}");
-    assert!(!view_of(&w, "3.6", &hw).verdict.fits);
+    let p = plan(&w, "3.6", &hw).unwrap();
+    assert!(p.spec.exe.starts_with(w.paths.engines.join("llamacpp")) && visible_cards(&p) == "0,1,2" && !p.spec.args.iter().any(|a| a == "--spec-type"), "{:?}", p.spec);
+    engine_projects(&view_of(&w, "3.6", &hw).verdict.check.expect("asked"), &[(1_000, 500), (1_000, 500), (1_000, 500)]);
+    assert!(view_of(&w, "3.6", &hw).verdict.fits);
 
     // Back to automatic.
     choose(&w, "3.6", WhereChoice::Auto);
@@ -575,6 +611,25 @@ fn a_model_with_its_own_engine_only_has_auto() {
     assert!(!v.verdict.reason.contains(&technical), "one sentence for the user: {}", v.verdict.reason);
     let e = plan(&w, "toq", &hw).unwrap_err().to_string();
     assert!(e.contains(&tr!("solo Automatico", "can only be Automatic")) && !e.contains(&technical), "{e}");
+}
+
+/// A model whose engine takes the options of official llama.cpp has every choice of where it runs, like the others, and
+/// runs the general plan with that engine, on the cards and on the processor.
+#[test]
+fn a_model_whose_engine_takes_the_general_options_has_every_place() {
+    let w = world(true);
+    let hw = three_gpus();
+    assert_eq!(view_of(&w, "fusion", &hw).limits.places, view_of(&w, "ling", &hw).limits.places);
+    let engine = |p: &EnginePlan| p.spec.exe.parent().unwrap().to_path_buf();
+    let on_cards = plan(&w, "fusion", &hw).unwrap();
+    assert_eq!(engine(&on_cards), w.paths.engines.join("fusion").join("b12110-b41a82a-cuda-12"));
+    assert!(!on_cards.gpus_used.is_empty());
+    choose(&w, "fusion", WhereChoice::Cpu);
+    let on_processor = plan(&w, "fusion", &hw).unwrap();
+    assert!(is_on_cpu(&on_processor), "{:?}", on_processor.spec.args);
+    assert_eq!(engine(&on_processor), w.paths.engines.join("fusion").join("b12110-b41a82a-cpu"));
+    choose(&w, "fusion", WhereChoice::All);
+    assert!(cards(&plan(&w, "fusion", &hw).unwrap()).len() > 1);
 }
 
 // --- the order of the cards on real plans -----------------------------------------------------------------------
@@ -866,6 +921,34 @@ fn a_model_takes_a_harness_that_is_there() {
     assert!(!std::fs::read_to_string(w.paths.data.join(choices::FILE)).unwrap().contains("harness"));
 }
 
+/// A model whose catalog entry names its harness (Mango Fusion is trained on Mango Harness 2) has that one: the view says
+/// so, a choice of another harness is refused, the same one is not written, and one saved before is dropped at the next save.
+/// Every harness the catalog names is one built into the agent.
+#[test]
+fn a_model_with_the_catalogs_harness_cannot_take_another() {
+    let w = world(false);
+    let file = load_models(&w.paths).unwrap();
+    for key in file.local() {
+        let named = model_cfg(&file, key).unwrap().harness;
+        assert!(named.as_deref().is_none_or(|h| choices::FIXED_HARNESSES.contains(&h)), "{key}: {named:?}");
+    }
+    let hw = three_gpus();
+    assert_eq!(view_of(&w, "fusion", &hw).harness.as_deref(), Some("mango-harness-2"));
+    assert_eq!(view_of(&w, "ling", &hw).harness, None);
+
+    let err = choices::set_model(&w.paths, "fusion", Choices { harness: Some("mango-harness-1".into()), ..Choices::default() }).unwrap_err();
+    assert!(err.to_string().contains("Mango Fusion"), "{err}");
+    assert!(choices::read(&w.paths).unwrap().models.get("fusion").is_none(), "a refused choice changes nothing");
+
+    choices::set_model(&w.paths, "fusion", Choices { harness: Some("mango-harness-2".into()), context: Some(65_536), ..Choices::default() }).unwrap();
+    let saved = choices::read(&w.paths).unwrap().models.remove("fusion").unwrap();
+    assert_eq!((saved.harness, saved.context), (None, Some(65_536)), "the catalog's harness is not written; the rest is");
+
+    write_choices(&w, r#"{ "models": { "fusion": { "harness": "mango-harness-1" } } }"#);
+    choices::set_model(&w.paths, "fusion", Choices { harness: Some("mango-harness-1".into()), context: Some(65_536), ..Choices::default() }).unwrap();
+    assert_eq!(choices::read(&w.paths).unwrap().models["fusion"].harness, None, "one saved before is dropped");
+}
+
 /// What is written is read back, and only the models whose choices differ from the standard ones are in the file.
 #[test]
 fn what_is_written_is_read_back_and_only_the_differences_are_kept() {
@@ -1018,11 +1101,12 @@ fn the_computer_lists_the_cards_the_disk_and_the_tailored_models() {
     assert_eq!(c.gpus.iter().map(|g| (g.name.as_str(), g.memory_mib, g.used, g.note.is_empty())).collect::<Vec<_>>(), [(RTX_3060_TI, 8192, true, true), (GTX_1080, 8192, true, true), (GTX_1660_SUPER, 6144, false, true)]);
     assert_eq!(c.small_models, SmallModels::All);
     assert_eq!((c.disk.path.as_path(), c.disk.used_bytes), (w.paths.models.as_path(), 1234));
+    assert_eq!(c.disk.drives.iter().map(|d| d.bytes).sum::<u64>(), 1234, "by drive, from the same single walk");
     assert!(c.disk.free_bytes > 0, "free space of the disk read from Windows");
     assert_eq!(c.tailored, None, "no setup tailored to these cards applies while one of them is left out");
     choices::set_gpu_used(&w.paths, &hw, GTX_1660_SUPER, true).unwrap();
     let c = computer_view(&w.paths, &hw).unwrap();
-    assert_eq!(c.tailored.map(|t| t.models), Some(5), "3.6, 3.8, Bonsai 2, LFM and TOQ have a profile for these cards");
+    assert_eq!(c.tailored.map(|t| t.models), Some(7), "3.6, Qwen4, Inkling, 3.8, Bonsai 2, LFM and TOQ have a profile for these cards");
     // A folder that isn't there yet holds nothing and the disk is the one it will be on.
     let (_d, paths) = data_only();
     let c = computer_view(&paths, &hw).unwrap();
@@ -1082,9 +1166,12 @@ fn the_catalog_lines_and_sampling_are_the_ones_approved() {
     let about = |k: &str| views.iter().find(|v| v.key == k).unwrap().about.clone();
     let line = |it: &str, en: &str| (if lang() == Lang::It { it } else { en }).to_string();
     assert_eq!(about("3.6"), line("Il più capace. Legge anche le immagini.", "The most capable. Also reads images."));
+    assert_eq!(about("qwen4"), line("Il Qwen più recente. Legge anche le immagini.", "The newest Qwen. Also reads images."));
+    assert_eq!(about("inkling"), line("Ripassa tre volte i suoi strati centrali. Legge anche le immagini.", "Goes through its middle layers three times. Also reads images."));
     assert_eq!(about("3.8"), line("Denso, forte sul codice. Legge anche le immagini.", "Dense, strong at coding. Also reads images."));
     assert_eq!(about("bonsai2"), line("Pesi a tre valori: poca memoria, tanto contesto.", "Three-value weights: little memory, lots of context."));
     assert_eq!(about("ling"), line("Piccolo e veloce. Regge bene gli strumenti.", "Small and fast. Handles tools well."));
+    assert_eq!(about("fusion"), line("Ling-3.0-tiny con la vista e addestrato su Mango Harness 2.", "Ling-3.0-tiny with vision, trained on Mango Harness 2."));
     assert_eq!(about("3.5-4b"), line("Leggero. Per domande semplici.", "Light. For simple questions."));
     assert_eq!(about("lfm"), line("Grande ma svelto.", "Large but quick."));
     assert_eq!(about("toq"), line("Sperimentale, solo su richiesta.", "Experimental, only on request."));
@@ -1094,11 +1181,14 @@ fn the_catalog_lines_and_sampling_are_the_ones_approved() {
     };
     let expected = [
         ("3.6", sampling(Some(1.0), Some(0.95), Some(20), Some(0.0), Some(1.5), Some(1.0))),
+        ("qwen4", sampling(Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0), Some(1.0))),
+        ("inkling", sampling(Some(1.0), Some(1.0), Some(0), Some(0.0), Some(0.0), Some(1.0))),
         ("3.8", sampling(Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0), Some(1.0))),
         ("bonsai2", sampling(Some(1.0), Some(0.95), Some(20), Some(0.05), Some(0.0), Some(1.0))),
         ("toq", sampling(Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0), Some(1.0))),
         ("lfm", sampling(Some(0.1), None, Some(50), None, None, Some(1.05))),
         ("ling", sampling(Some(1.0), Some(0.95), Some(20), None, None, None)),
+        ("fusion", sampling(Some(1.0), Some(0.95), Some(20), None, None, None)),
         ("3.5-4b", sampling(Some(0.7), Some(0.8), Some(20), Some(0.0), Some(1.5), Some(1.0))),
         ("3.5-2b", sampling(Some(1.0), Some(1.0), Some(20), Some(0.0), Some(2.0), Some(1.0))),
     ];
@@ -1328,12 +1418,16 @@ fn the_size_of_a_model_not_there_is_what_its_download_brings() {
     let engine = mango_common::download::engine_size(&w.paths, "llamacpp", mango_common::Build::Cuda12).unwrap();
     assert!(engine > 0);
     let v = view_of(&w, "3.5-4b", &hw);
-    assert_eq!((v.present, v.bytes), (false, engine), "the weights are there: only the engine arrives");
+    assert_eq!((v.present, v.weights_on_disk, v.bytes), (false, true, engine), "the weights are there: only the engine arrives");
+    assert!(v.files_bytes > 1_000_000_000, "its files weigh what they weigh, whatever arrives: {}", v.files_bytes);
 
     let file = load_models(&w.paths).unwrap();
     std::fs::remove_file(w.paths.models.join(model_cfg(&file, "3.5-4b").unwrap().gguf.unwrap())).unwrap();
-    let weights = view_of(&w, "3.5-4b", &hw).bytes - engine;
+    let v = view_of(&w, "3.5-4b", &hw);
+    assert!(!v.weights_on_disk);
+    let weights = v.bytes - engine;
     assert!(weights > 1_000_000_000, "{weights}");
+    assert_eq!(v.files_bytes, weights);
 }
 
 fn listed(key: &str, placement: Option<Placement>, present: bool) -> view::ModelView {
@@ -1346,10 +1440,13 @@ fn listed(key: &str, placement: Option<Placement>, present: bool) -> view::Model
         own_files: vec![],
         placed_in: None,
         present,
+        harness: None,
+        weights_on_disk: present,
         waits_engine: false,
         bytes: 1,
+        files_bytes: 1,
         sampling: None,
-        verdict: Verdict { fits: placement.is_some(), place: placement.map(|placement| Where { placement, gpus: vec![], context: 4096 }), reason: String::new(), speed: None, fastest: false, estimated: false },
+        verdict: Verdict { fits: placement.is_some(), place: placement.map(|placement| Where { placement, gpus: vec![], context: 4096 }), reason: String::new(), speed: None, measured: None, fastest: false, check: None, estimated: false },
         recommended: false,
         on_request: false,
         limits: Limits { places: vec![], context: vec![], reasoning: vec![], reasoning_default: None },
@@ -1363,15 +1460,14 @@ fn proposed(mut views: Vec<view::ModelView>, fallback: &[bool]) -> Vec<String> {
     views.into_iter().filter(|v| v.recommended).map(|v| v.key).collect()
 }
 
-/// The model to propose to whoever has none: the first of ours that fits and is not on disk yet, on the cards if one
-/// fits there; never a model of the user's or one on request; the one for small cards only when nothing else fits on
-/// the cards.
+/// The recommended model: the first of ours that fits, on the cards if one fits there, whether it is on disk or not;
+/// never a model of the user's or one on request; the one for small cards only when nothing else fits on the cards.
 #[test]
-fn the_model_to_propose_is_the_first_that_fits_and_is_not_on_disk_on_the_cards_if_it_can() {
+fn the_recommended_model_is_the_first_that_fits_on_the_cards_if_it_can_and_stays_once_downloaded() {
     use Placement::{Cpu, Gpu};
     let none = [false; 4];
     assert_eq!(proposed(vec![listed("huge", None, false), listed("a", Some(Gpu), false), listed("b", Some(Gpu), false)], &none), ["a"]);
-    assert_eq!(proposed(vec![listed("a", Some(Gpu), true), listed("b", Some(Gpu), false)], &none), ["b"], "the one on disk is not proposed again");
+    assert_eq!(proposed(vec![listed("a", Some(Gpu), true), listed("b", Some(Gpu), false)], &none), ["a"], "the mark stays on the model once downloaded");
     assert_eq!(proposed(vec![listed("slow", Some(Cpu), false), listed("b", Some(Gpu), false)], &none), ["b"], "on the cards before the processor");
     assert_eq!(proposed(vec![listed("slow", Some(Cpu), false), listed("huge", None, false)], &none), ["slow"]);
 
@@ -1384,7 +1480,8 @@ fn the_model_to_propose_is_the_first_that_fits_and_is_not_on_disk_on_the_cards_i
     use crate::Speed::{Fair, Quick, Slow, VerySlow};
     assert_eq!(proposed(vec![at("dense", Slow), at("moe", Fair), at("small", Quick)], &none), ["moe"]);
     assert_eq!(proposed(vec![at("dense", VerySlow), at("big", Slow), at("huge", VerySlow)], &none), ["big"], "none is fair: the fastest");
-    assert!(proposed(vec![listed("a", Some(Gpu), true), listed("huge", None, false)], &none).is_empty());
+    assert_eq!(proposed(vec![listed("a", Some(Gpu), true), listed("huge", None, false)], &none), ["a"]);
+    assert!(proposed(vec![listed("huge", None, true)], &none).is_empty(), "one that does not fit is never recommended");
 
     let mut user = listed("mine", Some(Gpu), false);
     user.user = true;
@@ -1392,9 +1489,9 @@ fn the_model_to_propose_is_the_first_that_fits_and_is_not_on_disk_on_the_cards_i
     asked.on_request = true;
     assert_eq!(proposed(vec![user, asked, listed("b", Some(Gpu), false)], &none), ["b"]);
 
-    // The model for small cards: not while another fits on the cards (even one already on disk), yes when none does.
+    // The model for small cards: not while another fits on the cards, yes when none does.
     let small = [true, false, false, false];
-    assert_eq!(proposed(vec![listed("tiny", Some(Gpu), false), listed("big", Some(Gpu), true), listed("slow", Some(Cpu), false)], &small), ["slow"]);
+    assert_eq!(proposed(vec![listed("tiny", Some(Gpu), false), listed("big", Some(Gpu), true), listed("slow", Some(Cpu), false)], &small), ["big"]);
     assert_eq!(proposed(vec![listed("tiny", Some(Gpu), false), listed("big", None, false), listed("slow", Some(Cpu), false)], &small), ["tiny"]);
 }
 
@@ -1408,18 +1505,18 @@ fn after_a_failed_start_a_model_that_fits_now_is_proposed() {
         view::after_failure(&w.paths, &hw, &[], failed, Some(default), in_use).unwrap().proposal.map(|p| p.key)
     };
     assert_eq!(proposed("3.5-4b", "3.6", None).as_deref(), Some("3.6"), "the default fits");
-    assert_eq!(proposed("3.6", "3.6", None).as_deref(), Some("3.8"), "never the model that failed: the first in the catalog");
-    assert_eq!(proposed("ling", "3.6", Some("3.6")).as_deref(), Some("3.8"), "never the model already in use");
+    assert_eq!(proposed("3.6", "3.6", None).as_deref(), Some("qwen4"), "never the model that failed: the first in the catalog");
+    assert_eq!(proposed("ling", "3.6", Some("3.6")).as_deref(), Some("qwen4"), "never the model already in use");
     assert_eq!(proposed("3.5-4b", "toq", None).as_deref(), Some("3.6"), "never one only on request, also as the default");
     assert_eq!(proposed("3.5-4b", "3.5-2b", None).as_deref(), Some("3.6"), "never the one for small cards");
 
     // Only a model on the disk is proposed.
     let file = load_models(&w.paths).unwrap();
     std::fs::remove_file(w.paths.models.join(model_cfg(&file, "3.6").unwrap().gguf.unwrap())).unwrap();
-    assert_eq!(proposed("3.5-4b", "3.6", None).as_deref(), Some("3.8"));
+    assert_eq!(proposed("3.5-4b", "3.6", None).as_deref(), Some("qwen4"));
 }
 
-/// Another program holds 7000 MiB of the 3060 Ti, the card of the 4B (what Windows takes, 1100, is not counted). If the 4B
+/// Another program holds 7000 MiB of the 3060 Ti, the card of the 4B. If the 4B
 /// still fits, on another card or with less context, the failure has another cause: nothing is said. If it does not fit
 /// at all (it may run only on that card), the sentence says which card is taken, and how much is in use there.
 #[test]
@@ -1440,7 +1537,7 @@ fn after_a_failed_start_the_card_another_program_holds_is_named_only_if_the_mode
             "On the NVIDIA GeForce RTX 3060 Ti another program is using {six_eight} GB: there is not enough memory left for this model."
         ))
     );
-    // What a large desktop may take (under 1 GiB more than the reserve) is not another program.
+    // 2 GB on the card: the 4B still fits it, with less context, so the failure has another cause and nothing is said.
     assert_eq!(view::after_failure(&w.paths, &hw, &[(0, 2000, 8192)], "3.5-4b", Some("3.6"), None).unwrap().taken, None);
 }
 
@@ -1461,8 +1558,8 @@ fn gb(text: &str) -> String {
 
 /// Qwen3.6 on the three cards has a setup measured with them free (`-ts`, the margin is small): another program that holds
 /// 4.8 GB of the GTX 1080 leaves no room for it, and the sentence says which card and how much is in use there. The desktop
-/// on the main card, a large desktop under 1 GiB over the reserve, a measure that is missing and a card lent to another job
-/// do not keep it from starting.
+/// on the main card, a large desktop (under 1 GiB), a measure that is missing and a card lent to another job do not keep
+/// it from starting.
 #[test]
 fn a_measured_setup_does_not_start_where_another_program_holds_one_of_its_cards() {
     let w = world(true);
@@ -1484,7 +1581,8 @@ fn a_measured_setup_does_not_start_where_another_program_holds_one_of_its_cards(
     assert!(two.sentence.contains(&tr!(", sulla NVIDIA GeForce GTX 1660 SUPER {}", ", on the NVIDIA GeForce GTX 1660 SUPER {}", gb("2.9 GB"))), "{}", two.sentence);
 
     assert_eq!(taken(&desktop_only(), &[]), None, "the desktop");
-    assert_eq!(taken(&with_used(0, 2000), &[]), None, "a large desktop: 900 MiB over the reserve");
+    assert_eq!(taken(&with_used(0, 900), &[]), None, "a large desktop: under 1 GiB");
+    assert_eq!(taken(&with_used(0, 2000), &[]).map(|t| t.cards), Some(vec![0]), "2 GB is a program, not a desktop: the measured setup counts on the whole card");
     assert_eq!(taken(&[], &[]), None, "nothing read: it starts as before");
     assert_eq!(taken(&with_used(1, 4915), &[1]), None, "a card lent to another job is held by that job");
 }
@@ -1531,7 +1629,7 @@ fn a_radeon_held_by_another_program_does_not_start_a_model_that_fits_with_it_fre
         )
     );
     assert_eq!(taken(500), None, "the desktop");
-    assert_eq!(taken(2_000), None, "a large desktop: 900 MiB over the reserve");
+    assert_eq!(taken(2_000), None, "2 GB of the 16: the plan does not change");
 
     // Chosen to run on the card, the model that failed does not fit beside the other program, and the sentence is the same.
     choose(&w, "3.5-4b", WhereChoice::All);
@@ -1539,12 +1637,12 @@ fn a_radeon_held_by_another_program_does_not_start_a_model_that_fits_with_it_fre
     assert_eq!(after.taken, Some(held.sentence));
 }
 
-/// A plan computed from the memory (official llama.cpp, on one card here) starts as long as what the other programs leave
-/// gives the same plan: the same card, the same context. Qwen3.5-2B has its whole context with room to spare and starts
-/// beside 1.1 GB over the reserve; Qwen3.5-4B fills the card, would get less context, and does not start. Neither starts
-/// when it would need another card, and a card they do not use is not looked at.
+/// A plan computed from the memory (official llama.cpp, on one card here) starts as long as the model stays on its card beside what
+/// the other programs hold: its context is the engine's memory fit at the start, which takes what they leave and says so. Qwen3.5-2B
+/// has its whole context with room to spare, Qwen3.5-4B fills the card and gets less: both start beside 2.2 GB in use. Neither
+/// starts when it would need another card, and a card they do not use is not looked at.
 #[test]
-fn a_computed_plan_starts_while_the_memory_left_gives_the_same_plan() {
+fn a_computed_plan_starts_while_the_model_stays_on_its_card() {
     let w = world(false);
     let hw = three_gpus();
     let taken = |key: &str, used: &[(u32, u64, u64)]| taken_before_start(&w.paths, &hw, used, FREE_RAM_MIB, key, &[]).unwrap();
@@ -1556,7 +1654,7 @@ fn a_computed_plan_starts_while_the_memory_left_gives_the_same_plan() {
         assert!(full.sentence.contains("NVIDIA GeForce RTX 3060 Ti") && full.sentence.contains(&gb("6.8 GB")), "{}", full.sentence);
     }
     assert_eq!(taken("3.5-2b", &with_used(0, 2200)), None, "the 2B keeps its context");
-    assert_eq!(taken("3.5-4b", &with_used(0, 2200)).map(|t| t.cards), Some(vec![0]), "the 4B would get less context");
+    assert_eq!(taken("3.5-4b", &with_used(0, 2200)), None, "the 4B gets less context, and the fit says so");
 }
 
 /// After a start that failed while another program holds the GTX 1080, the model proposed fits beside it: not a setup
@@ -1574,15 +1672,15 @@ fn after_a_failed_start_the_model_proposed_fits_beside_the_other_programs() {
 }
 
 /// With the GTX 1080 lent to another job, the plan of Bonsai-2 (computed from the memory, on two cards) moves to the 3060 Ti
-/// and the 1660 SUPER: another program on the 1660 SUPER takes memory it counts on, although with every card free the plan
-/// would not use it.
+/// and the 1660 SUPER: another program that fills the 1660 SUPER leaves the model no room on its cards, although with every
+/// card free the plan would not use it.
 #[test]
 fn a_card_lent_to_another_job_is_out_of_the_plan_that_is_looked_at() {
     let w = world(false);
     let hw = three_gpus();
     assert_eq!(cards(&plan_for(&w.paths, Some("bonsai2"), 8080, &hw, &[1]).unwrap()), [RTX_3060_TI, GTX_1660_SUPER]);
     assert_eq!(cards(&plan(&w, "bonsai2", &hw).unwrap()), [RTX_3060_TI, GTX_1080]);
-    let used = with_used(2, 3500);
+    let used = with_used(2, 5800);
     assert_eq!(taken_before_start(&w.paths, &hw, &used, FREE_RAM_MIB, "bonsai2", &[1]).unwrap().map(|t| t.cards), Some(vec![2]));
     assert_eq!(taken_before_start(&w.paths, &hw, &used, FREE_RAM_MIB, "bonsai2", &[]).unwrap(), None, "with the 1080 back the 1660 SUPER is not used");
 }
@@ -1595,13 +1693,13 @@ fn a_model_on_the_processor_of_a_pc_with_cards_uses_the_processor_build() {
     let w = world(false);
     let hw = three_gpus();
     let on_cards = plan(&w, "3.5-4b", &hw).unwrap();
-    assert!(on_cards.spec.exe.starts_with(w.paths.engines.join("llamacpp")) && !on_cards.spec.exe.starts_with(w.paths.engines.join("llamacpp").join("b12110-cpu")), "{:?}", on_cards.spec.exe);
+    assert!(on_cards.spec.exe.starts_with(w.paths.engines.join("llamacpp")) && !on_cards.spec.exe.starts_with(w.paths.engines.join("llamacpp").join("b12986-cpu")), "{:?}", on_cards.spec.exe);
     assert_eq!(download_of(&w.paths, "3.5-4b", &hw).unwrap().build, Build::Cuda12);
 
     choose(&w, "3.5-4b", WhereChoice::Cpu);
     let p = plan(&w, "3.5-4b", &hw).unwrap();
     assert!(is_on_cpu(&p), "{:?}", p.spec.args);
-    assert_eq!(p.spec.exe, w.paths.engines.join("llamacpp").join("b12110-cpu").join("llama-server.exe"));
+    assert_eq!(p.spec.exe, w.paths.engines.join("llamacpp").join("b12986-cpu").join("llama-server.exe"));
     assert_eq!(download_of(&w.paths, "3.5-4b", &hw).unwrap().build, Build::Cpu);
     let entry = catalog_for(&w.paths, &hw).unwrap().0.into_iter().find(|e| e.key == "3.5-4b").unwrap();
     assert_eq!(entry.engine, Some(("llamacpp".to_string(), Build::Cpu)));
@@ -1619,7 +1717,7 @@ fn the_processor_build_missing_arrives_by_itself_on_a_pc_that_has_the_cards_engi
     let w = world(false);
     let hw = three_gpus();
     choose(&w, "3.5-4b", WhereChoice::Cpu);
-    std::fs::remove_dir_all(w.paths.engines.join("llamacpp").join("b12110-cpu")).unwrap();
+    std::fs::remove_dir_all(w.paths.engines.join("llamacpp").join("b12986-cpu")).unwrap();
     let v = view_of(&w, "3.5-4b", &hw);
     assert!(!v.present && v.waits_engine, "present {} waits {}", v.present, v.waits_engine);
     assert!(plan(&w, "3.5-4b", &hw).is_err(), "it does not start until the build is there");
@@ -1700,4 +1798,128 @@ fn a_stale_field_does_not_block_the_other_choices_of_the_model() {
     assert_eq!(choices::read(&w.paths).unwrap().models["3.5-4b"].harness.as_deref(), Some("gone"), "kept, as the user chose it");
     let e = choices::set_model(&w.paths, "3.5-4b", Choices { harness: Some("other-gone".into()), ..saved }).unwrap_err().to_string();
     assert!(e.contains("other-gone"), "{e}");
+}
+
+
+// --- the engine's own answer on several cards ----------------------------------------------------------------
+
+/// The engine's projection of a plan, as `engine::check_fit` makes it and the app records it: for each card the memory at the smallest and at the largest
+/// context (32,768 and 262,144 tokens), of the cache the plan has and of q8_0 too, with the margin of the plan on every card.
+fn engine_projects(wanted: &crate::fit_check::FitWanted, cards: &[(u64, u64)]) {
+    let (at_small, at_large) = (cards.iter().map(|c| c.0).collect::<Vec<_>>(), cards.iter().map(|c| c.1).collect::<Vec<_>>());
+    let table = |q8| FitTable { q8, small: wanted.small, large: wanted.large, at_small: at_small.clone(), at_large: at_large.clone() };
+    record_fit_check(&wanted.fingerprint, FitCheck::Projected { margins_mib: vec![256; cards.len()], tables: vec![table(false), table(true)] });
+}
+
+/// The projection the real engine printed for Inkling 2 Mini at 32K on the three cards of the test PC: 50,826, 11,134 and 3,756 MiB
+/// (the first card's compute buffer alone is 39,887).
+const INKLING_ON_THREE: [(u64, u64); 3] = [(50_826, 50_826), (11_134, 11_134), (3_756, 3_756)];
+
+/// A model that repeats layers, on several cards, is not said to fit before the engine has said it: the row waits, says so, offers no
+/// context, and the app is told what to ask. When the engine says no, the row says why in plain words and what can run the model;
+/// when it says yes, the contexts it holds are the ones offered.
+#[test]
+fn a_looped_model_on_several_cards_waits_for_the_engine_and_follows_its_answer() {
+    let w = world(false);
+    let hw = three_gpus();
+    let waiting = view_of(&w, "inkling", &hw);
+    assert!(!waiting.verdict.fits && waiting.limits.context.is_empty() && waiting.verdict.place.is_none(), "{:?}", waiting.verdict);
+    assert!(waiting.verdict.reason.contains(&tr!("Chiedo al motore", "Asking the engine")), "{}", waiting.verdict.reason);
+    let wanted = waiting.verdict.check.clone().expect("asked");
+    assert_eq!((wanted.small, wanted.large), (32_768, 262_144));
+
+    engine_projects(&wanted, &INKLING_ON_THREE);
+    let refused = view_of(&w, "inkling", &hw);
+    assert!(!refused.verdict.fits && refused.verdict.check.is_none() && refused.limits.context.is_empty(), "{:?}", refused.verdict);
+    let said = &refused.verdict.reason;
+    assert!(said.contains("«Inkling 2 Mini»") && said.contains(&tr!("non fa girare", "does not run")) && said.contains(RTX_3060_TI), "{said}");
+    assert!(said.contains(&tr!("49,6 GB", "49.6 GB")), "the first card needs 50,826 MiB: {said}");
+    assert!(said.contains(&tr!("il processore", "the processor")), "what can run it: {said}");
+    assert!(!said.contains(&tr!("Ci sta nella memoria", "It fits in the graphics cards")), "{said}");
+
+    // What the engine projects fits: the model fits, with the contexts the estimate offers.
+    engine_projects(&wanted, &[(5_000, 6_000), (3_000, 4_000), (1_000, 2_000)]);
+    let fits = view_of(&w, "inkling", &hw);
+    assert!(fits.verdict.fits && fits.verdict.check.is_none() && !fits.limits.context.is_empty(), "{:?}", fits.verdict);
+}
+
+/// The same three cards picked by hand run the general engine, which the setup tailored to this PC does not: when the engine
+/// refuses them, the row says that «Automatic» runs the model on these cards with that setup, so the two answers do not look
+/// like a contradiction.
+#[test]
+fn a_refusal_by_hand_says_why_automatic_runs_the_model_on_the_same_cards() {
+    let w = world(true);
+    let hw = three_gpus();
+    choices::set_model(&w.paths, "inkling", Choices { place: WhereChoice::Pick, gpus: vec![RTX_3060_TI.into(), GTX_1080.into(), GTX_1660_SUPER.into()], ..Choices::default() }).unwrap();
+    let wanted = view_of(&w, "inkling", &hw).verdict.check.expect("asked");
+    engine_projects(&wanted, &INKLING_ON_THREE);
+    let said = view_of(&w, "inkling", &hw).verdict.reason;
+    assert!(said.contains(&tr!("non fa girare", "does not run")), "{said}");
+    assert!(said.contains(&tr!("«Automatico» lo fa girare con l'assetto su misura di questo PC", "«Automatic» runs it with the setup tailored to this PC")), "{said}");
+}
+
+/// A projection that does not name each card of the plan once (a tool that printed fewer or more devices) is not read against the
+/// cards: the estimate stands, and the row neither breaks nor waits again.
+#[test]
+fn a_projection_of_other_cards_leaves_the_estimate() {
+    let w = world(false);
+    let hw = three_gpus();
+    let wanted = view_of(&w, "inkling", &hw).verdict.check.expect("asked");
+    engine_projects(&wanted, &[(50_826, 50_826), (11_134, 11_134)]);
+    let two = view_of(&w, "inkling", &hw);
+    assert!(two.verdict.fits && two.verdict.check.is_none(), "{:?}", two.verdict);
+    engine_projects(&wanted, &[(1_000, 1_000), (1_000, 1_000), (1_000, 1_000), (90_000, 90_000)]);
+    let four = view_of(&w, "inkling", &hw);
+    assert!(four.verdict.fits && four.verdict.check.is_none(), "{:?}", four.verdict);
+}
+
+/// Where the engine holds less context than the estimate counted, the row says that context and offers up to it.
+#[test]
+fn the_context_the_engine_holds_is_the_one_offered() {
+    let w = world(false);
+    let hw = three_gpus();
+    let wanted = view_of(&w, "inkling", &hw).verdict.check.expect("asked");
+    engine_projects(&wanted, &[(1_000, 1_000), (1_000, 1_000), (1_000, 1_000)]);
+    let estimate = view_of(&w, "inkling", &hw).limits.context.last().copied().unwrap();
+    // the first card has 8192 - 180 (the driver) - 256 (the margin) = 7,756 MiB, which 1,000 MiB of model and 20,000 MiB more over
+    // the 229,376 tokens between the two probes fill at about 110K tokens
+    engine_projects(&wanted, &[(1_000, 21_000), (1_000, 1_000), (1_000, 1_000)]);
+    let held = view_of(&w, "inkling", &hw);
+    let largest = *held.limits.context.last().unwrap();
+    assert!(largest < estimate && largest >= 32_768, "{largest} against the estimate {estimate}");
+    assert_eq!(held.verdict.place.unwrap().context, largest);
+}
+
+/// The engine is asked only where the estimate is blind: a model that does not repeat layers on «Automatic», one card, and a model
+/// that is not on the disk keep the estimate and wait for nothing; the user pinning several cards asks the engine for any model.
+#[test]
+fn the_engine_is_asked_only_where_the_estimate_is_blind() {
+    let w = world(false);
+    let hw = three_gpus();
+    assert!(view_of(&w, "bonsai2", &hw).verdict.check.is_none(), "an ordinary model on Automatic");
+    choose(&w, "inkling", WhereChoice::One);
+    assert!(view_of(&w, "inkling", &hw).verdict.check.is_none(), "one card");
+    choose(&w, "inkling", WhereChoice::Cpu);
+    assert!(view_of(&w, "inkling", &hw).verdict.check.is_none(), "the processor");
+    choose(&w, "bonsai2", WhereChoice::All);
+    let all = view_of(&w, "bonsai2", &hw);
+    assert!(all.verdict.check.is_some() && !all.verdict.fits, "several cards pinned: {:?}", all.verdict);
+    choices::set_model(&w.paths, "bonsai2", Choices { place: WhereChoice::Pick, gpus: vec![RTX_3060_TI.into(), GTX_1080.into()], ..Choices::default() }).unwrap();
+    assert!(view_of(&w, "bonsai2", &hw).verdict.check.is_some());
+    choices::set_model(&w.paths, "bonsai2", Choices { place: WhereChoice::Pick, gpus: vec![RTX_3060_TI.into()], ..Choices::default() }).unwrap();
+    assert!(view_of(&w, "bonsai2", &hw).verdict.check.is_none(), "a pick of one card");
+    std::fs::remove_file(w.paths.models.join("Inkling-2-Mini-GGUF").join("Inkling-2-Mini-UD-IQ4_XS.gguf")).unwrap();
+    choose(&w, "inkling", WhereChoice::Auto);
+    assert!(view_of(&w, "inkling", &hw).verdict.check.is_none(), "a model not on the disk cannot be asked");
+}
+
+/// An engine that could not answer says why in the row, and the model does not fit meanwhile.
+#[test]
+fn a_projection_that_cannot_be_had_is_said_in_the_row() {
+    let w = world(false);
+    let hw = three_gpus();
+    let wanted = view_of(&w, "inkling", &hw).verdict.check.unwrap();
+    record_fit_check(&wanted.fingerprint, FitCheck::Unreadable("The model file «x.gguf» is damaged or incomplete.".into()));
+    let v = view_of(&w, "inkling", &hw);
+    assert!(!v.verdict.fits && v.verdict.check.is_none() && v.verdict.reason == "The model file «x.gguf» is damaged or incomplete.", "{:?}", v.verdict);
 }

@@ -163,9 +163,16 @@ fn read_with(paths: &Paths, placed: bool) -> Result<ModelCatalog> {
             return Err(user_error(&key_taken(&key), format!("{}: key «{key}» already in the catalog", fu.display())));
         }
         let free = ours.iter().filter(|k| !same.values().any(|taken| taken == *k));
-        match own_copy(models, free, &entry) {
+        // A download from Hugging Face of a Mango Code model's files is that model only while it is not on the disk: one that is
+        // there stays the user's own row, which runs it and can remove it. Its files never become the model's.
+        let downloaded = entry.get("origin").and_then(Value::as_str) == Some("hugging-face");
+        let on_disk = || entry.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(|f| f.get("path")?.as_str()).any(|p| paths.models.join(p).is_file());
+        let copy = if downloaded && on_disk() { None } else { own_copy(models, free, &entry) };
+        match copy {
             Some((model, files)) => {
-                run_from(&mut models[&model], &files);
+                if !downloaded {
+                    run_from(&mut models[&model], &files);
+                }
                 same.insert(key, model);
             }
             None => {
@@ -182,14 +189,16 @@ fn file_name(path: &str) -> &str {
 }
 
 /// The Mango Code model, among `ours`, that `entry` of the user's is a copy of, with where each of its files is on the
-/// user's disk: an entry made from a file chosen on the computer whose files have the names and the sizes of all the
-/// model's. Not a model that draws or runs in the cloud, nor one with files for an engine of its own.
+/// user's disk: an entry made from a file chosen on the computer, or downloaded from Hugging Face, whose files have the
+/// names and the sizes of all the model's (and the same hash, where both know it). Not a model that draws or runs in the
+/// cloud, nor one with files for an engine of its own.
 fn own_copy<'a>(models: &Map<String, Value>, ours: impl Iterator<Item = &'a String>, entry: &Value) -> Option<(String, Vec<(String, String)>)> {
-    if entry.get("origin").and_then(Value::as_str) != Some("local") || entry.get("distinct").and_then(Value::as_bool) == Some(true) {
+    if !matches!(entry.get("origin").and_then(Value::as_str), Some("local" | "hugging-face")) || entry.get("distinct").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let file = |f: &Value| Some((f.get("path")?.as_str()?.to_string(), f.get("size")?.as_u64()?));
-    let mine: Vec<(String, u64)> = entry.get("files")?.as_array()?.iter().filter_map(file).collect();
+    let sha = |f: &Value| f.get("sha256").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_string);
+    let file = |f: &Value| Some((f.get("path")?.as_str()?.to_string(), f.get("size")?.as_u64()?, sha(f)));
+    let mine: Vec<(String, u64, Option<String>)> = entry.get("files")?.as_array()?.iter().filter_map(file).collect();
     for key in ours {
         let model = &models[key];
         if ["image", "cloud", "requires_engine"].iter().any(|field| model.get(field).is_some()) {
@@ -199,8 +208,13 @@ fn own_copy<'a>(models: &Map<String, Value>, ours: impl Iterator<Item = &'a Stri
         let found: Option<Vec<(String, String)>> = files
             .iter()
             .map(|f| {
-                let (path, size) = file(f).filter(|_| f.get("engine").is_none())?;
-                let (own, _) = mine.iter().find(|(own, weighs)| file_name(own) == file_name(&path) && *weighs == size)?;
+                let (path, size, hash) = file(f).filter(|_| f.get("engine").is_none())?;
+                let (own, _, _) = mine.iter().find(|(own, weighs, mine)| {
+                    file_name(own) == file_name(&path) && *weighs == size && match (mine, &hash) {
+                        (Some(mine), Some(hash)) => mine.eq_ignore_ascii_case(hash),
+                        _ => true,
+                    }
+                })?;
                 Some((path, own.clone()))
             })
             .collect();
@@ -235,6 +249,9 @@ pub enum Recognition {
 /// size and another content is not. A model that is not there (a catalog model without files, an image model, a cloud
 /// one) is not recognized.
 pub fn recognize_local(paths: &Paths, entry: &Value) -> Result<Recognition> {
+    if entry.get("origin").and_then(Value::as_str) != Some("local") {
+        return Ok(Recognition::No);
+    }
     let catalog = read_unplaced(paths)?;
     let Some(models) = catalog.root.get("models").and_then(Value::as_object) else { return Ok(Recognition::No) };
     let ours = models.keys().filter(|k| !catalog.user.contains(k));
@@ -403,6 +420,47 @@ mod tests {
         assert_eq!(c.root["models"].as_object().unwrap().keys().collect::<Vec<_>>(), ["a"]);
     }
 
+    /// An entry downloaded from Hugging Face that has the very file of a Mango Code model is that model while its file is not on
+    /// the disk: listed once, downloaded from the catalog's place. Once its own file is there it stays the user's row, whose file
+    /// is never the model's.
+    #[test]
+    fn an_entry_downloaded_from_hugging_face_with_a_models_own_file_is_that_model_until_it_is_on_the_disk() {
+        let dist = r#"{ "default": "ling", "models": {
+            "ling": { "label": "Ling", "gguf": "L/ling-q4.gguf", "files": [ { "path": "L/ling-q4.gguf", "size": 10, "sha256": "aa" } ] }
+        } }"#;
+        let entry = |hash: &str| serde_json::json!({ "label": "x", "gguf": "X/repo/ling-q4.gguf", "origin": "hugging-face",
+            "files": [ { "path": "X/repo/ling-q4.gguf", "size": 10, "sha256": hash } ] });
+        let user = |entry: serde_json::Value| serde_json::json!({ "models": { "hf-ling": entry } }).to_string();
+
+        // Neither file is on the disk: the entry is the model, which is downloaded from the catalog's place.
+        let (_d, p) = paths(dist, Some(&user(entry("AA"))));
+        let c = read(&p).unwrap();
+        assert_eq!(c.same, BTreeMap::from([("hf-ling".to_string(), "ling".to_string())]));
+        assert!(c.user.is_empty());
+        assert_eq!(c.root["models"]["ling"]["files"][0]["path"], "L/ling-q4.gguf");
+
+        // The model's file is there: it stays where it is, and the entry is still the model.
+        std::fs::create_dir_all(p.models.join("L")).unwrap();
+        std::fs::write(p.models.join("L").join("ling-q4.gguf"), [0u8; 10]).unwrap();
+        let c = read(&p).unwrap();
+        assert_eq!((c.root["models"]["ling"]["files"][0]["path"].as_str(), c.same.len()), (Some("L/ling-q4.gguf"), 1));
+
+        // The entry's own file is there: it is the user's row again, and the model keeps its own file and place.
+        std::fs::create_dir_all(p.models.join("X").join("repo")).unwrap();
+        std::fs::write(p.models.join("X").join("repo").join("ling-q4.gguf"), [0u8; 10]).unwrap();
+        let c = read(&p).unwrap();
+        assert!(c.same.is_empty());
+        assert_eq!(c.user, ["hf-ling"]);
+        let file = &c.root["models"]["ling"]["files"][0];
+        assert_eq!((file["path"].as_str(), file["relocated"].as_bool()), (Some("L/ling-q4.gguf"), None));
+
+        // Another hash: another model.
+        let (_d, p) = paths(dist, Some(&user(entry("bb"))));
+        let c = read(&p).unwrap();
+        assert!(c.same.is_empty());
+        assert_eq!(c.user, ["hf-ling"]);
+    }
+
     #[test]
     fn a_file_of_the_users_that_is_a_models_own_file_is_that_model() {
         let dist = r#"{ "default": "ling", "models": {
@@ -415,13 +473,13 @@ mod tests {
             "local-ling-again": own("D:/copies/ling-q4.gguf", 10, "local"),
             "local-other-size": own("C:\\mine\\x\\ling-q4.gguf", 11, "local"),
             "local-t": own("C:\\mine\\t.gguf", 10, "local"),
-            "hf-ling": own("X/ling-q4.gguf", 10, "hugging-face"),
+            "hf-other-size": own("X/ling-q4.gguf", 12, "hugging-face"),
         } });
         let (_d, p) = paths(dist, Some(&user.to_string()));
         let c = read(&p).unwrap();
 
         assert_eq!(c.same, BTreeMap::from([("local-ling".to_string(), "ling".to_string())]));
-        assert_eq!(c.user, ["hf-ling", "local-ling-again", "local-other-size", "local-t"], "a second copy, another size, a model with an engine of its own, a download: each stays the user's");
+        assert_eq!(c.user, ["hf-other-size", "local-ling-again", "local-other-size", "local-t"], "a second copy, another size, a model with an engine of its own: each stays the user's");
         let ling = &c.root["models"]["ling"];
         assert_eq!((ling["label"].as_str(), ling["sampling"]["top_k"].as_u64()), (Some("Ling"), Some(20)), "what the catalog knows about it");
         assert_eq!(ling["gguf"], "C:\\mine\\ling-q4.gguf");

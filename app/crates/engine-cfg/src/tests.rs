@@ -1,6 +1,7 @@
 use super::*;
 use crate::hardware::fixture::*;
 use crate::fixtures::Fake;
+use crate::general::CHECKPOINTS_PER_SLOT;
 use crate::split::fixture::*;
 use crate::choices::{Choices, Scope};
 use mango_common::Build;
@@ -62,6 +63,21 @@ fn paths_with_accents_go_to_the_engine_as_ascii() {
     assert_eq!(model, std::fs::canonicalize(&plan.gguf).unwrap());
 }
 
+/// A start that is not a conversation (the computer's measure, the bench) keeps nothing of the user's conversations: no
+/// on-disk memory, no restore, no save; the rest of the arguments stays as the plan made it.
+#[test]
+fn a_start_that_is_not_a_conversation_leaves_the_users_memory_alone() {
+    let mut plan = make_plan(&Fake::new(), &three_gpus()).unwrap();
+    let before = plan.spec.args.clone();
+    plan.not_a_conversation();
+    let a = &plan.spec.args;
+    assert!(!a.iter().any(|x| x.starts_with("--cache-disk") || x == "--slot-save-path"), "{a:?}");
+    assert!(plan.spec.startup_post.is_none() && plan.spec.shutdown_post.is_none() && plan.slots.is_none());
+    let kept: Vec<&String> = before.iter().filter(|x| a.contains(x)).collect();
+    assert_eq!(kept.len(), a.len(), "nothing else changed: {a:?}");
+    assert!(a.windows(2).any(|w| w[0] == "-m"), "{a:?}");
+}
+
 /// Every profile engine has on-disk memory, in its own folder, and saves the conversation before stopping: with the
 /// automatic split (TOQ), with the measured `-ts` (the prism models) and with MTP.
 #[test]
@@ -86,6 +102,23 @@ fn disk_memory_for_every_model() {
         assert_eq!(plan.spec.startup_post, None, "the on-disk memory restores itself");
         assert!(t.paths.data.join("memory").join("toq").is_dir());
     }
+}
+
+/// A profile on official llama.cpp, which has no on-disk memory: the manager keeps the slot files, as for the general
+/// plan, and the engine gets no option it doesn't know.
+#[test]
+fn profile_on_official_engine_has_no_disk_memory() {
+    let mut t = Fake::new().without_gpu_env();
+    t.llamacpp_installed();
+    t.profile["engine"] = "llamacpp".into();
+    t.profile.as_object_mut().unwrap().remove("split");
+    t.profile["ts"] = "16,16,10".into();
+    let plan = make_plan(&t, &three_gpus()).unwrap();
+    let a = &plan.spec.args;
+    assert!(!a.iter().any(|x| x.starts_with("--cache-disk")), "{a:?}");
+    assert!(plan.spec.exe.starts_with(t.paths.engines.join("llamacpp")), "{:?}", plan.spec.exe);
+    assert_eq!(plan.spec.shutdown_post, None);
+    assert!(plan.slots.is_some());
 }
 
 /// End to end: without the GPUs' env in the profile the automatic plan rebuilds the
@@ -133,6 +166,15 @@ fn plan_with_a_24gb_card_without_a_map() {
     assert_eq!(p.spec.args[3], "131072");
 }
 
+/// A profile's engine has the fork's on-disk memory, made for one conversation at a time: it keeps its one slot.
+#[test]
+fn a_profile_engine_takes_one_conversation_at_a_time() {
+    let t = Fake::new();
+    let p = make_plan(&t, &three_gpus()).unwrap();
+    assert!(has(&p.spec.args, ["-np", "1"]) && !p.spec.args.iter().any(|a| a == "--kv-unified" || a == "--no-cache-idle-slots"), "{:?}", p.spec.args);
+    assert!(p.slots.is_none());
+}
+
 #[test]
 fn readable_error_if_the_cards_are_not_enough() {
     let mut t = Fake::new().without_gpu_env();
@@ -153,7 +195,9 @@ fn errors_for_missing_files() {
         let p = t._dir.path().join(rel);
         let bytes = std::fs::read(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
-        let e = make_plan(&t, &three_gpus()).unwrap_err().to_string();
+        let e = make_plan(&t, &three_gpus()).unwrap_err();
+        assert_eq!(e.is::<NotHere>(), rel.starts_with("models/"), "a file of the model is a model that is not here, a file of Mango Code's is not: {rel}");
+        let e = e.to_string();
         let name = std::path::Path::new(rel).file_name().unwrap().to_str().unwrap();
         // The missing engine says it with the name of the folder where it looks for it.
         let name = if name == "llama-server.exe" { "toq" } else { name };
@@ -166,7 +210,9 @@ fn errors_for_missing_files() {
 fn unknown_model() {
     let t = Fake::new();
     let f = t.save();
-    let e = build_plan(&t.paths, &f, Some("xyz"), 8080, &three_gpus(), &[], |_, _, _| unreachable!()).unwrap_err().to_string();
+    let e = build_plan(&t.paths, &f, Some("xyz"), 8080, &three_gpus(), &[], |_, _, _| unreachable!()).unwrap_err();
+    assert!(e.is::<NotHere>(), "{e}");
+    let e = e.to_string();
     assert!(e.contains("xyz") && e.contains("toq"), "{e}");
 }
 
@@ -255,6 +301,25 @@ fn the_model_loaded_at_startup_is_the_users_default_or_the_first_on_disk() {
     assert_eq!(startup().as_deref(), Some("b"), "a default that is no longer on disk gives way to the first that is");
 }
 
+/// The interface calls «default» the model the user chose, wherever it can run now; the model the app loads when that one
+/// cannot start is not the user's default, and it changes as engines arrive.
+#[test]
+fn the_default_the_interface_shows_is_the_users_choice_not_the_model_that_stands_in() {
+    let t = with_user_models(serde_json::json!({}));
+    t.save();
+    let shown = || {
+        let entries = catalog_on_three_gpus(&t).0;
+        catalog::shown_default(&t.paths, &entries, catalog::startup_model(&t.paths, &entries).unwrap()).unwrap()
+    };
+    assert_eq!(shown(), None, "nothing on disk, nothing chosen");
+    std::fs::write(t.paths.models.join("b.gguf"), b"").unwrap();
+    assert_eq!(shown().as_deref(), Some("b"), "no choice: the model the app loads");
+    choices::set_default(&t.paths, Some("a")).unwrap();
+    assert_eq!(shown().as_deref(), Some("a"), "the choice stays shown while its files are not there, and the app loads another");
+    std::fs::write(t.paths.models.join("a.gguf"), b"").unwrap();
+    assert_eq!(shown().as_deref(), Some("a"));
+}
+
 /// What a download needs to know about a model: its engine here, its files for that engine, whether they are on disk
 /// and whether it fits.
 #[test]
@@ -291,7 +356,7 @@ fn a_model_that_makes_images_is_downloaded_and_never_listed() {
     assert_eq!(d.fits, Ok(()));
     assert_eq!(engine_label(&d.engine, d.build), tr!("stable-diffusion.cpp per le schede video", "stable-diffusion.cpp for the graphics cards"));
     // the image engine has no CUDA 13 build: a PC that would get it for llama.cpp gets CUDA 12
-    let new_driver = pc(vec![nvidia(0, "NVIDIA GeForce RTX 5060", 8192, (12, 0), (13, 4))], 16_384);
+    let new_driver = pc(vec![nvidia(0, "NVIDIA GeForce RTX 5060", 8192, (12, 0), (13, 5))], 16_384);
     assert_eq!(choose_build(&new_driver), mango_common::Build::Cuda13);
     assert_eq!(catalog::download_of(&t.paths, "img", &new_driver).unwrap().build, mango_common::Build::Cuda12);
     assert_eq!(catalog::download_of(&t.paths, "img", &pc(vec![], 16_384)).unwrap().build, mango_common::Build::Cpu);
@@ -330,7 +395,7 @@ fn the_plan_of_a_model_that_makes_images() {
 
     let e = format!("{:#}", plan(&three_gpus()).unwrap_err());
     assert!(e.contains(&tr!("Il motore delle immagini non è ancora su questo computer.", "The image engine is not on this computer yet.")) && e.contains("cuda-12"), "{e}");
-    std::fs::write(t.paths.dist.join("mango-engines.json"), r#"{ "llamacpp": { "version": "b12110", "build": {} }, "sd": { "version": "v1", "exe": "sd-server.exe", "build": {} } }"#).unwrap();
+    std::fs::write(t.paths.dist.join("mango-engines.json"), r#"{ "llamacpp": { "version": "b12986", "build": {} }, "sd": { "version": "v1", "exe": "sd-server.exe", "build": {} } }"#).unwrap();
     for build in ["cpu", "cuda-12"] {
         let d = t.paths.engines.join("sd").join(format!("v1-{build}"));
         std::fs::create_dir_all(&d).unwrap();
@@ -410,7 +475,7 @@ fn the_settings_list_the_models_that_make_images() {
     t.catalog["models"]["other"] = serde_json::json!({ "label": "Other", "image": image, "files": files });
     t.catalog["image_default"] = "img".into();
     t.save();
-    std::fs::write(t.paths.dist.join("mango-engines.json"), r#"{ "llamacpp": { "version": "b12110", "build": {} }, "sd": { "version": "v1", "exe": "sd-server.exe", "build": {} } }"#).unwrap();
+    std::fs::write(t.paths.dist.join("mango-engines.json"), r#"{ "llamacpp": { "version": "b12986", "build": {} }, "sd": { "version": "v1", "exe": "sd-server.exe", "build": {} } }"#).unwrap();
     let listed = |hw: &Hardware| image::image_views(&t.paths, hw).unwrap();
 
     let views = listed(&three_gpus());
@@ -474,7 +539,7 @@ fn the_default_image_model_is_one_that_is_on_the_computer() {
     }
     t.catalog["image_default"] = "img".into();
     t.save();
-    std::fs::write(t.paths.dist.join("mango-engines.json"), r#"{ "llamacpp": { "version": "b12110", "build": {} }, "sd": { "version": "v1", "exe": "sd-server.exe", "build": {} } }"#).unwrap();
+    std::fs::write(t.paths.dist.join("mango-engines.json"), r#"{ "llamacpp": { "version": "b12986", "build": {} }, "sd": { "version": "v1", "exe": "sd-server.exe", "build": {} } }"#).unwrap();
     let engine = t.paths.engines.join("sd").join("v1-cuda-12");
     std::fs::create_dir_all(&engine).unwrap();
     std::fs::write(engine.join("sd-server.exe"), b"").unwrap();
@@ -574,7 +639,7 @@ fn a_model_waits_for_the_new_version_of_its_engine_only_when_its_files_and_the_o
     let waits = || catalog_on_three_gpus(&t).0.iter().map(|e| (e.key.clone(), e.waits_engine)).collect::<Vec<_>>();
     assert_eq!(waits(), [("b".to_string(), false), ("a".to_string(), false)], "the engine is there");
     for build in std::fs::read_dir(t.paths.engines.join("llamacpp")).unwrap().flatten() {
-        let old = build.file_name().to_string_lossy().replace("b12110", "b0-old");
+        let old = build.file_name().to_string_lossy().replace("b12986", "b0-old");
         std::fs::rename(build.path(), build.path().with_file_name(old)).unwrap();
     }
     assert_eq!(waits(), [("b".to_string(), false), ("a".to_string(), true)], "b has no files on the disk: it waits for nothing");
@@ -729,7 +794,7 @@ fn the_default_to_save_is_a_model_that_fits() {
     assert_eq!(save(&entries, None), None, "the user has one");
 }
 
-const LOCAL_ORDER: [&str; 8] = ["3.6", "3.8", "bonsai2", "toq", "lfm", "ling", "3.5-4b", "3.5-2b"];
+const LOCAL_ORDER: [&str; 11] = ["3.6", "qwen4", "inkling", "3.8", "bonsai2", "toq", "lfm", "ling", "fusion", "3.5-4b", "3.5-2b"];
 
 fn real_paths() -> Paths {
     Paths {
@@ -819,7 +884,7 @@ fn an_engine_built_for_avx2_is_not_planned_on_a_processor_without_it() {
     t.save();
     std::fs::write(
         t.paths.dist.join("mango-engines.json"),
-        r#"{ "llamacpp": { "version": "b12110", "build": {} }, "toq": { "version": "1", "avx2": true, "build": {} } }"#,
+        r#"{ "llamacpp": { "version": "b12986", "build": {} }, "toq": { "version": "1", "avx2": true, "build": {} } }"#,
     )
     .unwrap();
     let mut old = three_gpus();
@@ -846,7 +911,7 @@ fn a_profile_that_does_not_apply_without_avx2_is_not_called_tailored() {
     t.save();
     std::fs::write(
         t.paths.dist.join("mango-engines.json"),
-        r#"{ "llamacpp": { "version": "b12110", "build": {} }, "toq": { "version": "1", "avx2": true, "build": {} } }"#,
+        r#"{ "llamacpp": { "version": "b12986", "build": {} }, "toq": { "version": "1", "avx2": true, "build": {} } }"#,
     )
     .unwrap();
     let mut old = three_gpus();
@@ -943,25 +1008,198 @@ fn all_on_cpu(p: &EnginePlan) {
     assert!(!a.iter().any(|x| x == "-ngl") && p.gpus_used.is_empty() && !env_of(p).contains_key("CUDA_VISIBLE_DEVICES"), "{a:?} {:?}", p.spec.env);
 }
 
+/// A model of two files whose second, the engine keeps on the processor (llama.cpp's per-layer embedding table, which it reads
+/// from the disk row by row): 9 GiB for the cards and 12 GiB more that the cards never see.
+fn with_table(on_cpu: bool) -> Fake {
+    let mut t = Fake::small();
+    t.catalog = serde_json::json!({ "ctx": 131072, "default": "big", "order": ["big"], "models": { "big": {
+        "label": "Big", "gguf": "big-00001-of-00002.gguf", "ctx": 32768,
+        "files": [
+            { "path": "big-00001-of-00002.gguf", "size": 9u64 << 30 },
+            { "path": "big-00002-of-00002.gguf", "size": 12u64 << 30, "on_cpu": on_cpu } ],
+        "memory": { "kv_kib_token": 16, "state_mib": 50 } } } });
+    t.save();
+    t
+}
+
+/// The file the engine keeps on the processor takes no memory of the cards, nor RAM: the engine reads its rows from the disk.
+#[test]
+fn a_file_the_engine_keeps_on_the_processor_takes_no_card_memory() {
+    let placement = |t: &Fake, hw: &Hardware| recommended(&t.paths, hw).unwrap().remove(0).placement;
+    let card = pc(vec![nvidia(0, "NVIDIA GeForce RTX 3060", 12_288, (8, 6), (12, 6))], 32_768);
+    assert_eq!(placement(&with_table(true), &card), Some(Placement::Gpu));
+    assert_eq!(placement(&with_table(false), &card), Some(Placement::Cpu), "counted with the weights, the 21 GiB do not fit the card");
+    // on the processor the RAM holds the 9 GiB and the cache, not the table
+    assert_eq!(placement(&with_table(true), &pc(vec![], 20_480)), Some(Placement::Cpu));
+    assert_eq!(placement(&with_table(false), &pc(vec![], 20_480)), None, "counted with the weights, the 21 GiB do not fit 20 GB");
+    assert_eq!(placement(&with_table(true), &pc(vec![], 8_192)), None);
+    // what each token reads is the weights of the cards: the table gives one row
+    let file = load_models(&with_table(true).paths).unwrap();
+    let cfg = model_cfg(&file, "big").unwrap();
+    assert_eq!((cfg.read_per_token(catalog::GENERAL_ENGINE), cfg.weights_bytes(catalog::GENERAL_ENGINE)), (9 << 30, 21 << 30));
+}
+
+/// A part of the model that is not on the disk is missing like the model itself: the list says so, the download brings it, and the
+/// start says it in the same words.
+#[test]
+fn a_missing_part_of_the_model_is_missing_like_the_model() {
+    let t = with_table(true);
+    std::fs::write(t.paths.models.join("big-00001-of-00002.gguf"), b"").unwrap();
+    let hw = three_gpus();
+    let entry = || catalog::catalog_for(&t.paths, &hw).unwrap().0.remove(0);
+    let e = entry();
+    assert!(!e.weights && e.missing.as_deref().is_some_and(|m| m.contains("big-00002-of-00002.gguf")), "{e:?}");
+    assert!(!catalog::download_of(&t.paths, "big", &hw).unwrap().weights);
+    let e = plan_for(&t.paths, Some("big"), 8080, &hw, &[]).unwrap_err().to_string();
+    assert!(e.contains(&tr!("Il modello «Big» non è sul disco.", "The model «Big» is not on disk.")), "{e}");
+
+    std::fs::write(t.paths.models.join("big-00002-of-00002.gguf"), b"").unwrap();
+    let e = entry();
+    assert!(e.weights && e.missing.is_none(), "{e:?}");
+    assert!(catalog::download_of(&t.paths, "big", &hw).unwrap().weights);
+    plan_for(&t.paths, Some("big"), 8080, &hw, &[]).unwrap();
+}
+
 /// On the integrated graphics that borrows the PC's memory the model sits whole on it, with the Vulkan build, and the plan
-/// carries the same model on the processor with the same program: the processor's own build may not be on the disk. No
-/// other plan carries one.
+/// carries the same model on the processor with the same program: the processor's own build may not be on the disk. No other
+/// plan carries one: on dedicated cards the user chooses the processor (`a_plan_on_dedicated_cards_carries_the_memory_fit`).
 #[test]
 fn a_plan_on_the_integrated_graphics_carries_the_plan_on_the_processor() {
     let t = Fake::small();
-    std::fs::remove_dir_all(t.paths.engines.join("llamacpp").join("b12110-cpu")).unwrap();
+    std::fs::remove_dir_all(t.paths.engines.join("llamacpp").join("b12986-cpu")).unwrap();
     let f = t.save();
     let mut hw = pc(vec![integrated(0, "AMD Radeon(TM) Graphics", 512, 7_700)], 15_700);
     hw.integrated = true;
     let p = build_plan(&t.paths, &f, None, 8080, &hw, &[], |_, _, _| panic!("GGUF read")).unwrap();
     all_on_gpus(&p.spec.args);
-    assert!(p.spec.exe.ends_with(std::path::Path::new("b12110-vulkan").join("llama-server.exe")), "{:?}", p.spec.exe);
+    assert!(p.spec.exe.ends_with(std::path::Path::new("b12986-vulkan").join("llama-server.exe")), "{:?}", p.spec.exe);
     assert_eq!(p.gpus_used.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["AMD Radeon(TM) Graphics"]);
     let processor = p.fallback.as_deref().expect("the plan on the processor");
     all_on_cpu(processor);
     assert_eq!((&processor.spec.exe, processor.fallback.is_none()), (&p.spec.exe, true));
-    assert!(general_plan(&three_gpus(), &[]).unwrap().fallback.is_none());
+    assert!(p.fit.is_none(), "the integrated graphics borrows the RAM: there is no card memory to look at");
     assert!(general_plan(&pc(vec![], 16_384), &[]).unwrap().fallback.is_none());
+}
+
+/// A model whole on dedicated cards with official llama.cpp carries the engine's own memory fit: the tool next to the server and
+/// the context the plan asked for; the start keeps `-fit off`, the plan has decided the context. It carries no plan on the
+/// processor: when the cards cannot hold it the user is told and chooses. A plan on the processor has no fit.
+#[test]
+fn a_plan_on_dedicated_cards_carries_the_memory_fit() {
+    let p = general_plan(&three_gpus(), &[]).unwrap();
+    let fit = p.fit.as_ref().expect("the memory fit");
+    assert_eq!(fit.exe, p.spec.exe.with_file_name("llama-fit-params.exe"));
+    assert_eq!((fit.target, fit.min, fit.step), (p.ctx, 32_768, 4096));
+    assert_eq!(p.wanted_context(), p.ctx);
+    all_on_gpus(&p.spec.args);
+    assert!(p.fallback.is_none());
+
+    let cpu = general_plan(&pc(vec![], 16_384), &[]).unwrap();
+    assert!(cpu.fit.is_none() && cpu.fallback.is_none());
+
+    let t = Fake::small();
+    let f = t.save();
+    let plan = |hw: &Hardware| build_plan(&t.paths, &f, None, 8080, hw, &[], |_, _, _| panic!("GGUF read")).unwrap();
+    for place in [crate::choices::WhereChoice::Auto, crate::choices::WhereChoice::One, crate::choices::WhereChoice::All, crate::choices::WhereChoice::Cpu] {
+        choices::set_model(&t.paths, "4b", Choices { place, ..Choices::default() }).unwrap();
+        let p = plan(&three_gpus());
+        assert_eq!((p.fit.is_some(), p.fallback.is_some()), (place != crate::choices::WhereChoice::Cpu, false), "{place:?}");
+    }
+
+    choices::set_model(&t.paths, "4b", Choices::default()).unwrap();
+    let measured = plan_at(&t.paths, "4b", 8080, &three_gpus(), &Place { cards: vec!["NVIDIA GeForce RTX 3060 Ti".into()], threads: None }).unwrap();
+    assert!(measured.fit.is_some() && measured.fallback.is_none());
+}
+
+/// The fit names the cards to the tool as the CUDA build numbers them (`CUDA_VISIBLE_DEVICES` holds the plan's cards in its order), and
+/// leaves `fit::MARGIN_MIB` free on each; a model that reads images leaves on the first card, where the encoder goes, its projector
+/// (the file's own size) and its compute besides.
+#[test]
+fn the_fit_names_the_cards_and_keeps_room_for_the_encoder() {
+    let p = general_plan(&three_gpus(), &[]).unwrap();
+    let fit = p.fit.as_ref().unwrap();
+    assert_eq!(fit.devices, (0..p.gpus_used.len()).map(|i| format!("CUDA{i}")).collect::<Vec<_>>());
+    assert_eq!(fit.margins_mib, vec![fit::MARGIN_MIB; p.gpus_used.len()]);
+
+    let mut t = Fake::small();
+    std::fs::write(t.paths.models.join("mm.gguf"), vec![0u8; 3 << 20]).unwrap();
+    t.catalog["models"]["4b"]["mmproj"] = "mm.gguf".into();
+    let f = t.save();
+    let p = build_plan(&t.paths, &f, None, 8080, &three_gpus(), &[], |_, _, _| panic!("GGUF read")).unwrap();
+    let margins = &p.fit.as_ref().unwrap().margins_mib;
+    assert_eq!(margins[0], fit::MARGIN_MIB + 3 + 150, "{margins:?}");
+    assert!(margins[1..].iter().all(|m| *m == fit::MARGIN_MIB), "{margins:?}");
+}
+
+/// The plan with the q8_0 cache: the start and the start with more slots take it, and the saved conversations of the f16 cache are
+/// no longer its own.
+#[test]
+fn a_plan_takes_the_q8_cache_everywhere_it_is_written() {
+    let mut p = general_plan(&three_gpus(), &[]).unwrap();
+    assert!(!p.q8_cache(), "{:?}", p.spec.args);
+    p.slots.as_mut().unwrap().growth = Some(Growth { parallel: 2, args: p.spec.args.clone() });
+    let before = p.slots.as_ref().unwrap().signature.clone();
+    p.with_q8_cache();
+    assert!(p.q8_cache());
+    assert!(has(&p.spec.args, ["-ctk", "q8_0"]) && has(&p.spec.args, ["-ctv", "q8_0"]) && has(&p.spec.args, ["-fa", "on"]), "{:?}", p.spec.args);
+    let cache = p.slots.as_ref().unwrap();
+    assert!(has(&cache.growth.as_ref().unwrap().args, ["-ctk", "q8_0"]));
+    assert_ne!(cache.signature, before);
+}
+
+/// A fork of llama.cpp that takes its options runs the general plan with its own program: it is not asked for the tool of the fit.
+#[test]
+fn a_fork_that_takes_the_general_plan_has_no_memory_fit() {
+    let mut t = Fake::small();
+    t.catalog["models"]["4b"]["requires_engine"] = "fusion".into();
+    let f = t.save();
+    std::fs::write(
+        t.paths.dist.join("mango-engines.json"),
+        r#"{ "llamacpp": { "version": "b12986", "build": {} }, "fusion": { "version": "1", "general": true, "build": { "cuda-12": { "url": "u", "size": 1, "sha256": "x" } } } }"#,
+    )
+    .unwrap();
+    let dir = t.paths.engines.join("fusion").join("1-cuda-12");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("llama-server.exe"), b"").unwrap();
+    let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 3060 Ti", 8192, (8, 6), (12, 6))], 32_768);
+    let p = build_plan(&t.paths, &f, None, 8080, &hw, &[], |_, _, _| panic!("GGUF read")).unwrap();
+    assert!(p.spec.exe.starts_with(t.paths.engines.join("fusion")), "{:?}", p.spec.exe);
+    all_on_gpus(&p.spec.args);
+    assert!(p.fit.is_none() && p.fallback.is_none());
+}
+
+/// The plan with the context the fit gave: the start's arguments, the slots' pool and the start with more slots say it, the
+/// context the plan asked for stays.
+#[test]
+fn a_plan_takes_the_context_of_the_fit_everywhere_it_is_written() {
+    let mut p = general_plan(&three_gpus(), &[]).unwrap();
+    let asked = p.ctx;
+    p.slots.as_mut().unwrap().growth = Some(Growth { parallel: 2, args: p.spec.args.clone() });
+    p.with_context(176_128);
+    let context = |args: &[String]| args.windows(2).find(|w| w[0] == "-c").map(|w| w[1].clone());
+    assert_eq!((p.ctx, p.wanted_context()), (176_128, asked));
+    assert_eq!(context(&p.spec.args).as_deref(), Some("176128"));
+    let cache = p.slots.as_ref().unwrap();
+    assert_eq!(cache.pool, 176_128);
+    assert_eq!(context(&cache.growth.as_ref().unwrap().args).as_deref(), Some("176128"));
+    assert_eq!(context(&p.with_more_slots().unwrap().spec.args).as_deref(), Some("176128"));
+}
+
+/// Every weight on dedicated cards: the engine reads the model instead of mapping it, with its own option (`no_mmap` in
+/// `mango-engines.json`). Mapped, the file stays in the RAM as large as the model after the copy to the cards (measured on
+/// Windows: 17 GB of working set for Qwen3.6, 1.4 GB read). On the processor, and on the integrated graphics that borrows
+/// the RAM, the weights live in the RAM: the mapping stays.
+#[test]
+fn a_model_whole_on_the_cards_is_read_not_mapped() {
+    let t = Fake::small();
+    std::fs::write(t.paths.dist.join("mango-engines.json"), r#"{ "llamacpp": { "version": "b12986", "no_mmap": ["-lm", "none"], "build": {} } }"#).unwrap();
+    let f = t.save();
+    let args = |hw: &Hardware| build_plan(&t.paths, &f, None, 8080, hw, &[], |_, _, _| panic!("GGUF read")).unwrap().spec.args;
+    assert!(has(&args(&three_gpus()), ["-lm", "none"]), "{:?}", args(&three_gpus()));
+    assert!(!args(&pc(vec![], 16_384)).iter().any(|x| x == "-lm"));
+    let mut igpu = pc(vec![integrated(0, "AMD Radeon(TM) Graphics", 512, 7_700)], 15_700);
+    igpu.integrated = true;
+    assert!(!args(&igpu).iter().any(|x| x == "-lm"), "{:?}", args(&igpu));
 }
 
 /// A PC that has only the processor's engine when the user turns the integrated graphics on: the model stays on the
@@ -970,13 +1208,13 @@ fn a_plan_on_the_integrated_graphics_carries_the_plan_on_the_processor() {
 #[test]
 fn until_the_engine_for_the_integrated_graphics_arrives_the_model_runs_on_the_processor() {
     let t = Fake::small();
-    std::fs::remove_dir_all(t.paths.engines.join("llamacpp").join("b12110-vulkan")).unwrap();
+    std::fs::remove_dir_all(t.paths.engines.join("llamacpp").join("b12986-vulkan")).unwrap();
     let f = t.save();
     let mut hw = pc(vec![integrated(0, "AMD Radeon(TM) Graphics", 512, 7_700)], 15_700);
     hw.integrated = true;
     let p = build_plan(&t.paths, &f, None, 8080, &hw, &[], |_, _, _| panic!("GGUF read")).unwrap();
     all_on_cpu(&p);
-    assert!(p.spec.exe.ends_with(std::path::Path::new("b12110-cpu").join("llama-server.exe")), "{:?}", p.spec.exe);
+    assert!(p.spec.exe.ends_with(std::path::Path::new("b12986-cpu").join("llama-server.exe")), "{:?}", p.spec.exe);
     assert!(p.fallback.is_none());
 
     let view = models_view(&t.paths, &hw).unwrap().into_iter().find(|v| v.key == f.default).unwrap();
@@ -999,14 +1237,14 @@ fn until_the_engine_for_the_integrated_graphics_arrives_the_model_runs_on_the_pr
 fn without_cards_the_general_plan_runs_on_the_cpu() {
     let p = general_plan(&pc(vec![], 16_384), &[]).unwrap();
     let a = &p.spec.args;
-    assert!(p.spec.exe.ends_with(std::path::Path::new("engines").join("llamacpp").join("b12110-cpu").join("llama-server.exe")), "{:?}", p.spec.exe);
+    assert!(p.spec.exe.ends_with(std::path::Path::new("engines").join("llamacpp").join("b12986-cpu").join("llama-server.exe")), "{:?}", p.spec.exe);
     assert!(has(a, ["-t", "8"]) && has(a, ["-c", "131072"]) && has(a, ["-fit", "off"]) && has(a, ["-dev", "none"]), "{a:?}");
     assert!(!a.iter().any(|x| x == "--cache-disk" || x == "-ngl"), "{a:?}");
     assert!(p.spec.env.is_empty() && p.gpus_used.is_empty());
     assert_eq!(p.ctx, 131_072);
 }
 
-/// Official llama.cpp has no on-disk memory: the manager keeps its slot files (the last conversation, the system prompt of the
+/// Official llama.cpp has no on-disk memory: the manager keeps its slot files (the conversations that leave a slot, the system prompt of the
 /// new ones), so the plan carries where, for which model and for which engine, and asks the engine for nothing at start or stop.
 #[test]
 fn the_general_plan_hands_the_slot_files_to_the_manager() {
@@ -1067,10 +1305,10 @@ fn an_nvidia_card_runs_on_cuda_entirely_on_the_card() {
     assert_eq!(p.gpus_used.len(), 1);
 }
 
-/// 8 GB: with the f16 cache the target context doesn't fit, with q8_0 it does.
+/// 6 GB: with the f16 cache the target context doesn't fit, with q8_0 it does.
 #[test]
 fn with_little_memory_the_cache_goes_down_to_q8() {
-    let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 3060", 8192, (8, 6), (12, 6))], 32_768);
+    let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 3060", 6144, (8, 6), (12, 6))], 32_768);
     let p = general_plan(&hw, &[]).unwrap();
     let a = &p.spec.args;
     assert!(has(a, ["-ctk", "q8_0"]) && has(a, ["-ctv", "q8_0"]) && has(a, ["-fa", "on"]), "{a:?}");
@@ -1086,16 +1324,123 @@ fn general_plan_with_cache(hw: &Hardware, excluded: &[u32], kv_kib_token: u64, w
     build_plan(&t.paths, &f, None, 8080, hw, excluded, |_, _, _| panic!("GGUF read"))
 }
 
+/// The model on one 8 GB card, with a recurrent state of `state_mib` for each conversation and weights that leave `spare_mib`
+/// beyond one conversation's state and the q8_0 cache of the whole target context (131,072 tokens, 17 KiB each), on a PC
+/// with `ram_mib` of RAM.
+fn plan_leaving(state_mib: u64, spare_mib: u64, ram_mib: u64) -> EnginePlan {
+    let mut t = Fake::small();
+    t.catalog["models"]["4b"]["memory"]["state_mib"] = state_mib.into();
+    t.catalog["models"]["4b"]["files"][0]["size"] = ((8192 - crate::hardware::GPU_RESERVE_MIB - state_mib - 2176 - spare_mib) << 20).into();
+    let f = t.save();
+    let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 3060", 8192, (8, 6), (12, 6))], ram_mib);
+    build_plan(&t.paths, &f, None, 8080, &hw, &[], |_, _, _| panic!("GGUF read")).unwrap()
+}
+
+/// The model on the processor of a PC with `ram_mib` of RAM: `weights_mib` of weights, a state of `state_mib` for each
+/// conversation and the q8_0 cache of the whole target context (2,176 MiB).
+fn plan_on_the_processor(weights_mib: u64, state_mib: u64, ram_mib: u64) -> EnginePlan {
+    let mut t = Fake::small();
+    t.catalog["models"]["4b"]["memory"]["state_mib"] = state_mib.into();
+    t.catalog["models"]["4b"]["files"][0]["size"] = (weights_mib << 20).into();
+    let f = t.save();
+    build_plan(&t.paths, &f, None, 8080, &pc(vec![], ram_mib), &[], |_, _, _| panic!("GGUF read")).unwrap()
+}
+
+/// What the official engine is told. It starts with one slot, as for a conversation alone (no flag of the slots), and the plan
+/// carries how it is started when several conversations must work at once (`SlotCache::growth`): `-np` slots over one shared
+/// pool of context, so that a conversation alone can still use all of it. The manager keeps the idle conversations on disk and in
+/// the slots, so the engine's RAM cache of prompts is off (and the clearing of idle slots into it, which needs it), and the
+/// contexts it keeps in RAM to roll a slot back (the checkpoints) are as many as the plan counts. The pool is the manager's
+/// budget. What the function says is the slots the plan can grow to (1 when it cannot).
+fn parallel_of(p: &EnginePlan) -> u32 {
+    let cache = p.slots.as_ref().expect("slot files");
+    let one = &p.spec.args;
+    assert!(has(one, ["-np", "1"]) && !has(one, ["--cache-ram", "0"]) && !one.iter().any(|x| x == "--kv-unified" || x == "--no-cache-idle-slots"), "{one:?}");
+    assert_eq!((cache.parallel, cache.pool), (1, p.ctx), "{one:?}");
+    let Some(grown) = p.with_more_slots() else {
+        assert!(cache.growth.is_none());
+        return 1;
+    };
+    let (a, g) = (&grown.spec.args, grown.slots.as_ref().expect("slot files"));
+    let np: u32 = a.windows(2).find(|w| w[0] == "-np").map(|w| w[1].parse().unwrap()).unwrap();
+    assert!(np > 1, "{a:?}");
+    assert_eq!((g.parallel, g.pool, g.signature.as_str()), (np, p.ctx, cache.signature.as_str()), "{a:?}: the files of one are the other's");
+    assert!(g.growth.is_none() && grown.with_more_slots().is_none(), "it does not grow again");
+    assert!(a.iter().any(|x| x == "--kv-unified") && a.iter().any(|x| x == "--no-cache-idle-slots"), "{a:?}");
+    assert!(has(a, ["--cache-ram", "0"]) && has(a, ["--ctx-checkpoints", &CHECKPOINTS_PER_SLOT.to_string()]), "{a:?}");
+    let without = |args: &[String]| -> Vec<String> {
+        let mut v = args.to_vec();
+        for flag in ["--kv-unified", "--no-cache-idle-slots"] {
+            v.retain(|x| x != flag);
+        }
+        for pair in [["-np", ""], ["--cache-ram", "0"], ["--ctx-checkpoints", ""]] {
+            while let Some(i) = v.iter().position(|x| x == pair[0]) {
+                v.drain(i..i + 2);
+            }
+        }
+        v
+    };
+    assert_eq!(without(one), without(a), "the two ways to start differ in the slots only");
+    assert_eq!((grown.url.as_str(), grown.ctx, &grown.gguf), (p.url.as_str(), p.ctx, &p.gguf));
+    np
+}
+
+#[test]
+fn the_general_plan_takes_four_conversations_at_once() {
+    let p = general_plan(&three_gpus(), &[]).unwrap();
+    assert_eq!(parallel_of(&p), 4);
+    assert_eq!(parallel_of(&general_plan(&pc(vec![], 16_384), &[]).unwrap()), 4, "on the processor too");
+}
+
+/// A slot costs the state of its recurrent layers, and the context of a conversation alone is the same as with one slot:
+/// the slots that would take it away are not made.
+#[test]
+fn a_slot_is_added_only_while_the_context_stays_the_same() {
+    for (state, spare, parallel) in [(100, 1000, 4), (100, 250, 3), (100, 100, 2), (100, 99, 1), (100, 0, 1)] {
+        let p = plan_leaving(state, spare, 65_536);
+        assert_eq!(p.ctx, 131_072, "state {state}, spare {spare}");
+        assert_eq!(parallel_of(&p), parallel, "state {state}, spare {spare}");
+    }
+}
+
+/// The contexts the engine keeps in RAM for each slot are in the host's memory, not the card's: a PC with a card that holds the
+/// slots but not enough RAM beyond the plan's reserve for their checkpoints gets fewer slots.
+#[test]
+fn the_checkpoints_of_the_slots_must_fit_the_ram() {
+    let reserve = crate::hardware::RAM_RESERVE_MIB;
+    let per_slot = 100 * CHECKPOINTS_PER_SLOT;
+    for (spare_ram, parallel) in [(per_slot * 4, 4), (per_slot * 3 + 1, 3), (per_slot * 2, 2), (per_slot - 1, 1), (0, 1)] {
+        let p = plan_leaving(100, 1000, reserve + spare_ram);
+        assert_eq!(p.ctx, 131_072, "spare RAM {spare_ram}");
+        assert_eq!(parallel_of(&p), parallel, "spare RAM {spare_ram}");
+    }
+}
+
+/// On the processor the weights, the cache, the states and the checkpoints are all in the one RAM the plan keeps a reserve of.
+#[test]
+fn on_the_processor_the_checkpoints_take_the_memory_of_the_context() {
+    let reserve = crate::hardware::RAM_RESERVE_MIB;
+    let (weights, state) = (1000, 20);
+    let one_slot = weights + state + 2176;
+    // With several slots every one of them has its state and its checkpoints; with one the engine is told nothing of them.
+    let more = |slots: u64| slots * state * (1 + CHECKPOINTS_PER_SLOT) - state;
+    for (parallel, extra) in [(4, more(4)), (3, more(4) - 1), (3, more(3)), (2, more(3) - 1), (2, more(2)), (1, more(2) - 1)] {
+        let p = plan_on_the_processor(weights, state, reserve + one_slot + extra);
+        assert_eq!(p.ctx, 131_072, "extra {extra}");
+        assert_eq!(parallel_of(&p), parallel, "extra {extra}");
+    }
+}
+
 fn visible(p: &EnginePlan) -> &str {
     env_of(p)["CUDA_VISIBLE_DEVICES"]
 }
 
-/// A card is added only to reach 64,000 tokens of context: the f16 cache (128k tokens) doesn't fit one 8 GB card next
+/// A card is added only to reach 64,000 tokens of context: the f16 cache (128k tokens) doesn't fit one 6 GB card next
 /// to the weights, but the q8_0 one does, and that is enough: the second card is not taken for the f16 cache.
 #[test]
 fn a_card_is_added_only_if_the_context_needs_it() {
     let hw = pc(
-        vec![nvidia(0, "NVIDIA GeForce RTX 3060", 8192, (8, 6), (12, 6)), nvidia(1, "NVIDIA GeForce RTX 3060", 8192, (8, 6), (12, 6))],
+        vec![nvidia(0, "NVIDIA GeForce RTX 3060", 6144, (8, 6), (12, 6)), nvidia(1, "NVIDIA GeForce RTX 3060", 6144, (8, 6), (12, 6))],
         32_768,
     );
     let p = general_plan(&hw, &[]).unwrap();
@@ -1175,15 +1520,15 @@ fn a_model_that_does_not_fit_one_card_takes_the_fewest() {
     assert_eq!(p.ctx, 131_072);
     // A cache that doesn't hold 128k tokens in the two cards but holds 64,000 or more: the two are enough, with the
     // context they give.
-    let p = general_plan_with_cache(&three_gpus(), &[], 32, 10 << 30).unwrap();
+    let p = general_plan_with_cache(&three_gpus(), &[], 32, 13 << 30).unwrap();
     assert_eq!(visible(&p), "0,1");
     assert!((65_536..131_072).contains(&p.ctx), "{}", p.ctx);
     // Weights that leave the two cards room for less than 64,000 tokens: the third joins in.
-    let p = general_plan_with_cache(&three_gpus(), &[], 32, 11 << 30).unwrap();
+    let p = general_plan_with_cache(&three_gpus(), &[], 32, 14 << 30).unwrap();
     assert_eq!(visible(&p), "0,1,2");
     assert_eq!(p.ctx, 131_072);
     // Not even the three reach 64,000: all of them, with the largest context there is.
-    let p = general_plan_with_cache(&three_gpus(), &[], 32, 15 << 30).unwrap();
+    let p = general_plan_with_cache(&three_gpus(), &[], 32, 19_968 << 20).unwrap();
     assert_eq!(visible(&p), "0,1,2");
     assert!((32_768..65_536).contains(&p.ctx), "{}", p.ctx);
 }
@@ -1199,7 +1544,7 @@ fn the_small_catalog_models_on_the_three_cards() {
         (p.ctx, p.gpus.iter().map(|g| g.index).collect::<Vec<_>>())
     };
     assert_eq!(on("3.5-2b"), (262_144, vec![0]));
-    assert_eq!(on("3.5-4b"), (126_976, vec![0]));
+    assert_eq!(on("3.5-4b"), (253_952, vec![0]));
 }
 
 /// The card lent to another job stays out; the model goes to the fastest of the others (the 1080, not the 1660 SUPER),
@@ -1233,7 +1578,7 @@ fn the_reason_counts_the_memory_of_the_cards_the_plan_uses() {
     let located = general::evaluate(&f, &cfg, &three_gpus(), mango_common::Build::Cuda12, &Scope::default(), &[]);
     let reason = located.reason;
     assert_eq!(located.fit.map(|f| f.ctx), Some(131_072));
-    assert!(reason.contains(&tr!("su 5,9 GB disponibili", "out of 5.9 GB available")), "{reason}");
+    assert!(reason.contains(&tr!("su 7,5 GB disponibili", "out of 7.5 GB available")), "{reason}");
     // the context is written as the settings write it, not as a raw number
     assert!(reason.contains(&tr!("per 128K token", "for 128K tokens")) && !reason.contains("131072"), "{reason}");
 }
@@ -1271,9 +1616,10 @@ fn if_it_does_not_fit_the_error_says_how_much_is_missing_and_what_to_do() {
             "The model «Qwen3.5-4B» doesn't fit on this computer: at least 3.1 GB are needed (weights and cache for 32K tokens) and the RAM has 2.0. Choose a smaller model."
         )
     );
-    // a 2 GiB card doesn't count (nothing is left on it after the reserve); a 3 GiB one does, with what is left
+    // a 2 GiB card doesn't count; a 3 GiB one does, with the most it can give: 3072 less what the driver keeps (180) and what the
+    // engine needs before a request (200)
     let e = general_plan(&pc(vec![nvidia(0, "NVIDIA GeForce GTX 1050", 3072, (6, 1), (12, 6))], 6144), &[]).unwrap_err().to_string();
-    assert!(e.contains(&tr!("le schede video ne hanno 0,9 e la RAM 2,0", "the graphics cards have 0.9 and the RAM 2.0")), "{e}");
+    assert!(e.contains(&tr!("le schede video ne hanno 2,6 e la RAM 2,0", "the graphics cards have 2.6 and the RAM 2.0")), "{e}");
 }
 
 /// A 4 GB card (GTX 1650): the 2B, without the image encoder, is the one that fits on it, with a large context; the 4B
@@ -1300,10 +1646,10 @@ fn toq_is_never_proposed_as_the_fastest() {
 /// empty. Never a part here and a part there.
 #[test]
 fn when_the_card_is_not_enough_it_runs_entirely_on_the_processor() {
-    let hw = pc(vec![nvidia(0, "NVIDIA GeForce GTX 1650", 4096, (7, 5), (12, 6))], 16_384);
+    let hw = pc(vec![nvidia(0, "NVIDIA GeForce GTX 1050", 3072, (6, 1), (12, 6))], 16_384);
     let p = general_plan(&hw, &[]).unwrap();
     all_on_cpu(&p);
-    assert!(p.spec.exe.parent().unwrap().ends_with("b12110-cpu"), "{:?}", p.spec.exe);
+    assert!(p.spec.exe.parent().unwrap().ends_with("b12986-cpu"), "{:?}", p.spec.exe);
     assert_eq!(p.ctx, 131_072);
     // Cards lent to another job don't touch a model that runs on the processor.
     let p = general_plan(&hw, &[0]).unwrap();
@@ -1341,9 +1687,9 @@ fn the_general_engine_missing_gives_a_clear_error() {
 #[test]
 fn the_downloaded_engine_is_found_by_build() {
     let t = Fake::small();
-    std::fs::remove_dir_all(t.paths.engines.join("llamacpp").join("b12110-cuda-12")).unwrap();
+    std::fs::remove_dir_all(t.paths.engines.join("llamacpp").join("b12986-cuda-12")).unwrap();
     let d = installed_engine(&t.paths, "llamacpp", mango_common::Build::Vulkan).unwrap();
-    assert!(d.ends_with("b12110-vulkan"), "{d:?}");
+    assert!(d.ends_with("b12986-vulkan"), "{d:?}");
     assert!(installed_engine(&t.paths, "llamacpp", mango_common::Build::Cuda12).is_none());
 }
 
@@ -1404,7 +1750,7 @@ fn with_a_24gb_card_all_the_models_fit() {
 }
 
 /// An 8 GB card and 32 GB of RAM: Bonsai 2 (7.6 GB) and Qwen3.6 (17 GB) don't fit on the card and run on the
-/// processor; the 4B fits on the card with the image encoder, which takes some context from it; Ling fits too and is
+/// processor; the 4B fits on the card with the image encoder and a large context; Ling fits too and is
 /// the fastest (a MoE that reads fewer weights per token than the 4B; the 2B is for smaller cards); TOQ, which only has
 /// the cards' engine, doesn't fit.
 #[test]
@@ -1413,7 +1759,7 @@ fn an_8gb_card_and_32gb_of_ram() {
     for k in ["bonsai2", "3.6", "3.8", "lfm"] {
         assert!(c[k].placement == Some(Placement::Cpu) && c[k].reason.contains(&tr!("gira sul processore", "runs on the processor")), "{k}: {:?}", c[k]);
     }
-    assert_eq!((c["3.5-4b"].placement, c["3.5-4b"].context), (Some(Placement::Gpu), 126_976), "{:?}", c["3.5-4b"]);
+    assert_eq!((c["3.5-4b"].placement, c["3.5-4b"].context), (Some(Placement::Gpu), 253_952), "{:?}", c["3.5-4b"]);
     assert!(c["toq"].placement.is_none(), "{:?}", c["toq"]);
     assert_eq!((c["ling"].placement, c["ling"].context), (Some(Placement::Gpu), 131_072), "{:?}", c["ling"]);
     assert_eq!(c.values().filter(|c| c.fastest).map(|c| c.model.as_str()).collect::<Vec<_>>(), ["ling"]);
@@ -1425,17 +1771,13 @@ fn an_8gb_card_and_32gb_of_ram() {
     all_on_gpus(&real_plan("3.5-4b", &hw).0.spec.args);
 }
 
-/// Three cards (22 GB in all) without a profile: those that fit go on the cards, Qwen3.6 and Qwen3.8 on
-/// the processor. The fastest is Ling, on the cards and with the fewest weights read per token (a MoE with 1.3 billion
-/// active parameters); the 2B is for smaller cards.
+/// Three cards (22 GB in all) without a profile: every model goes on the cards, Qwen3.6 and Qwen3.8 too. The fastest is Ling,
+/// on the cards and with the fewest weights read per token (a MoE with 1.3 billion active parameters); the 2B is for smaller cards.
 #[test]
 fn three_cards_without_a_profile() {
     let hw = pc(vec![nvidia(0, "A", 8192, (8, 6), (12, 6)), nvidia(1, "B", 8192, (6, 1), (12, 6)), nvidia(2, "C", 6144, (7, 5), (12, 6))], 65_536);
     let c = recommendations(&hw);
-    for k in ["3.6", "3.8"] {
-        assert_eq!(c[k].placement, Some(Placement::Cpu), "{k}: {:?}", c[k]);
-    }
-    for k in ["bonsai2", "toq", "lfm", "ling", "3.5-4b", "3.5-2b"] {
+    for k in ["3.6", "3.8", "bonsai2", "toq", "lfm", "ling", "3.5-4b", "3.5-2b"] {
         assert_eq!(c[k].placement, Some(Placement::Gpu), "{k}: {:?}", c[k]);
     }
     assert_eq!(c.values().filter(|c| c.fastest).map(|c| c.model.as_str()).collect::<Vec<_>>(), ["ling"]);
@@ -1519,11 +1861,40 @@ fn on_three_gpus_every_local_model_has_its_profile() {
     let c = recommendations(&three_gpus());
     assert_eq!(c["toq"].context, 122_880);
     assert_eq!(c["3.8"].context, 92_160);
-    for k in ["toq", "3.6", "3.8", "lfm", "bonsai2"] {
+    assert_eq!(c["qwen4"].context, 131_072);
+    for k in ["toq", "3.6", "qwen4", "3.8", "lfm", "bonsai2"] {
         assert!(c[k].placement == Some(Placement::Gpu) && c[k].profile && !c[k].reason.contains("3060ti-1080-1660s"), "{k}: {:?}", c[k]);
     }
     // The small model has no profile: on the three GPUs the general plan applies.
     assert!(c["3.5-4b"].placement == Some(Placement::Gpu) && c["3.5-4b"].reason.starts_with(&tr!("Ci sta", "It fits")), "{:?}", c["3.5-4b"]);
+}
+
+/// Qwen4 on the three cards runs with prism2, on the build of that engine for the GTX 16 family (the 1660 SUPER is the only
+/// Turing card), which the profile reaches by saying `cuda-12`.
+#[test]
+fn qwen4_on_the_three_cards_runs_on_the_gtx_16_build_of_prism2() {
+    let paths = real_paths();
+    let file = load_models(&paths).unwrap();
+    let cfg = model_cfg(&file, "qwen4").unwrap();
+    let setup = setup_for(&paths, "qwen4", &cfg, &three_gpus(), &Choices::default()).unwrap();
+    assert_eq!((setup.engine(), setup.build()), ("prism2", Build::Cuda12Gtx16));
+}
+
+/// Qwen4's second file is a table the engine keeps on the processor and reads from the disk row by row: the cards hold the
+/// first file and the cache, so a 24 GB card takes the model with its whole context (counted with the table, 27 GiB, it
+/// would not), and on a PC without cards it does not take RAM either: 32 GB run it.
+#[test]
+fn qwen4_without_a_profile_counts_the_cards_without_its_table() {
+    let c = recommendations(&pc(vec![nvidia(0, "NVIDIA GeForce RTX 4090", 24_564, (8, 9), (12, 6))], 65_536));
+    assert_eq!((c["qwen4"].placement, c["qwen4"].context), (Some(Placement::Gpu), 131_072), "{:?}", c["qwen4"]);
+    assert_eq!(c["qwen4"].bytes, 17_214_963_808 + 11_520_258_240 + 899_283_200, "the download is every file");
+    let c = recommendations(&pc(vec![nvidia(0, "NVIDIA GeForce RTX 4080", 16_376, (8, 9), (12, 6))], 65_536));
+    assert_eq!(c["qwen4"].placement, Some(Placement::Cpu), "16 GiB of weights and the cache do not fit 16 GB");
+    let c = recommendations(&pc(vec![], 65_536));
+    assert_eq!(c["qwen4"].placement, Some(Placement::Cpu), "{:?}", c["qwen4"]);
+    assert!(c["qwen4"].speed.is_some());
+    let c = recommendations(&pc(vec![], 32_768));
+    assert_eq!(c["qwen4"].placement, Some(Placement::Cpu), "the table is not RAM: {:?}", c["qwen4"]);
 }
 
 /// The behavior on the RTX 3060 Ti + GTX 1080 + GTX 1660 SUPER doesn't change: for every local model of the real catalog and profiles (`launcher/`),
@@ -1546,7 +1917,7 @@ fn three_gpus_have_the_recorded_plan() {
         }
         // Only the models that have a three-GPU profile: the others have the general plan, tested separately.
         let Setup::Profile(a) = setup_for(&paths, key, &cfg, &hw, &Choices::default()).unwrap() else { continue };
-        for f in [cfg.gguf.as_deref(), cfg.mmproj.as_deref()].into_iter().flatten() {
+        for f in cfg.files_needed(&a.engine) {
             let p = paths.models.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, b"").unwrap();
@@ -1592,12 +1963,12 @@ fn real_plan(key: &str, hw: &Hardware) -> (EnginePlan, Paths, tempfile::TempDir)
     let file = load_models(&paths).unwrap();
     let cfg = model_cfg(&file, key).unwrap();
     let a = setup_for(&paths, key, &cfg, hw, &Choices::default()).unwrap();
-    for f in [cfg.gguf_for(a.engine()), cfg.mmproj.as_deref()].into_iter().flatten() {
+    for f in cfg.files_needed(a.engine()) {
         let p = paths.models.join(f);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"").unwrap();
     }
-    let version = if a.engine() == "toq" { "35e7256" } else { "b12110" };
+    let version = if a.engine() == "toq" { "35e7256" } else { "b12986" };
     // The processor build too: a model that ends up on the processor of a PC with cards runs with it.
     for build in [a.build().as_str(), "cpu"] {
         let exe = paths.engines.join(a.engine()).join(format!("{version}-{build}"));
@@ -1617,7 +1988,7 @@ fn bonsai_without_a_profile_uses_q2_0_with_the_official_engine() {
     for (hw, build) in [(cpu, "cpu"), (cuda, "cuda-12"), (vulkan, "vulkan")] {
         let (p, paths, _d) = real_plan("bonsai2", &hw);
         assert_eq!(p.gguf, paths.models.join("Ternary-Bonsai-2-27B-gguf/Ternary-Bonsai-2-27B-Q2_0.gguf"), "{build}");
-        assert!(p.spec.exe.parent().unwrap().ends_with(std::path::Path::new("llamacpp").join(format!("b12110-{build}"))), "{:?}", p.spec.exe);
+        assert!(p.spec.exe.parent().unwrap().ends_with(std::path::Path::new("llamacpp").join(format!("b12986-{build}"))), "{:?}", p.spec.exe);
         assert!(p.images && p.ctx >= 32_768, "{build}: ctx {}", p.ctx);
     }
     // On the three GPUs the profile stays, with the prism engine's `PQ2_0` weights (`three_gpus_have_the_same_plan_as_before`).
@@ -1626,7 +1997,7 @@ fn bonsai_without_a_profile_uses_q2_0_with_the_official_engine() {
 /// TOQ without a profile on a single card: `toq` engine, layers and context from memory, encoder on the same card.
 #[test]
 fn toq_on_a_single_card() {
-    let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 4090", 24_564, (8, 9), (13, 4))], 65_536);
+    let hw = pc(vec![nvidia(0, "NVIDIA GeForce RTX 4090", 24_564, (8, 9), (13, 5))], 65_536);
     let (p, paths, _d) = real_plan("toq", &hw);
     let e = env_of(&p);
     assert!(p.spec.exe.starts_with(paths.engines.join("toq").join("35e7256-cuda-12")), "{:?}", p.spec.exe);
@@ -1709,8 +2080,10 @@ fn every_engine_downloads_the_files_it_opens() {
             .filter(|p| p["model"] == key)
             .map(|p| p["engine"].as_str().unwrap().to_string())
             .collect();
-        if cfg.requires_engine.is_none() {
-            engines.push(catalog::GENERAL_ENGINE.into());
+        match cfg.requires_engine.as_deref() {
+            None => engines.push(catalog::GENERAL_ENGINE.into()),
+            Some(m) if mango_common::download::takes_general_plan(&paths, m) => engines.push(m.into()),
+            Some(_) => {}
         }
         assert!(!engines.is_empty(), "«{key}» has no engine");
         for m in &engines {
@@ -1768,7 +2141,7 @@ mod real {
     /// A model of the real catalog started without a profile, with the plan the app would make on any PC:
     /// starts the real engine and answers, and if there is an
     /// image it reads it.
-    /// - `MANGO_TEST_ENGINES`: engines folder (`llamacpp/b12110-<build>/`, `toq/`...);
+    /// - `MANGO_TEST_ENGINES`: engines folder (`llamacpp/b12986-<build>/`, `toq/`...);
     /// - `MANGO_TEST_MODELS`: models folder;
     /// - `MANGO_TEST_MODEL`: the model key (`3.5-4b` if missing);
     /// - `MANGO_TEST_GPUS`: `no` = the PC without cards (CPU build); otherwise the real cards, with a name no
@@ -1878,7 +2251,7 @@ mod real {
 fn a_pc_with_only_an_old_small_card_gets_a_quick_model_on_the_processor() {
     for memory_mib in [1024, 2048] {
         let mut hw = pc(vec![other(0, "NVIDIA GeForce GT 710", Vendor::Nvidia, memory_mib)], 16_384);
-        hw.cpu = Cpu { name: "Intel(R) Core(TM) Ultra 5 245K".into(), cores: 14, avx2: true, avx512: false };
+        hw.cpu = Cpu { name: "Intel(R) Core(TM) Ultra 5 245K".into(), cores: 14, performance_cores: 8, avx2: true, avx512: false };
         assert_eq!(choose_build(&hw), mango_common::Build::Cpu, "{memory_mib} MiB");
         let all = recommended(&real_paths(), &hw).unwrap();
         assert!(all.iter().all(|r| r.placement != Some(Placement::Gpu)), "{memory_mib} MiB: nothing fits on the card");

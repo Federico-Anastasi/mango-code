@@ -20,12 +20,12 @@ $target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath([IO.Path]::Combine
 $nsis = "$target\release\bundle\nsis"
 
 if ($Phase -ne "Sign") {
-    # mango-tune.exe goes in the installer next to the optimize skill, mango-launch.exe at the top of the resources
-    # (prepare-installer.mjs copies them).
+    # mango-tune.exe goes in the installer next to the optimize skill, mango-launch.exe and mango-mcp.exe at the top of the
+    # resources (prepare-installer.mjs copies them).
     Push-Location $app
     try {
-        cargo build --release --locked -p engine --bin mango-tune --bin mango-launch
-        if ($LASTEXITCODE) { throw "mango-tune and mango-launch build failed" }
+        cargo build --release --locked -p engine -p mango-mcp --bin mango-tune --bin mango-launch --bin mango-mcp
+        if ($LASTEXITCODE) { throw "mango-tune, mango-launch and mango-mcp build failed" }
     } finally { Pop-Location }
 
     $nodeArgs = @("$PSScriptRoot\prepare-installer.mjs")

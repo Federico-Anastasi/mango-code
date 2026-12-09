@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import { MangoCode, find } from "../client/mango-code";
-import { start, type Environment } from "./environment";
+import { type Environment, start, waitUntil } from "./environment";
 
 const LONG = Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ");
 let env: Environment;
@@ -18,10 +18,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-  } catch {}
 });
 
 const interruptions = () =>
@@ -35,7 +31,7 @@ test("\"Stop\" closes the request to the model", async () => {
   const turn = (async () => {
     for await (const p of mc.turn(id, env.project, "Write a lot", { model: "fake" })) if (p.type === "text") pieces++;
   })();
-  for (let i = 0; i < 100 && pieces < 10; i++) await Bun.sleep(100);
+  await waitUntil(() => pieces >= 10, "ten pieces of the answer", 10_000);
   expect(pieces).toBeGreaterThanOrEqual(10);
   const t0 = Date.now();
   await mc.abort(id, env.project);

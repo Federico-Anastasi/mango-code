@@ -1,0 +1,22 @@
+{
+  "id": "3060ti-1080-1660s/inkling",
+  "model": "inkling",
+  "engine": "prism2",
+  "build": "cuda-12",
+  "hardware": {
+    "gpus": ["NVIDIA GeForce RTX 3060 Ti", "NVIDIA GeForce GTX 1080", "NVIDIA GeForce GTX 1660 SUPER"]
+  },
+  "env": {
+    "GGML_CUDA_CLOCK_KEEPER": "1",
+    "LLAMA_LAYER_DEVICES": "2,2,2,2,2,2,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,2"
+  },
+  "args": ["-ngl", "999", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "--fit", "off", "--no-mmproj-offload"],
+  "ctx": 131072,
+  "ub": 256,
+  "measurements": {
+    "date": "2026-12-06",
+    "decode_tok_s": 34.4,
+    "prefill_tok_s": 365,
+    "note": "[measurements] mango-tune on the three cards, temperature 0, 128 tokens, two repeats, nothing else running: decode 34.4 / 29.4 tok/s and prefill 365 / 329 tok/s at 1K / 32K tokens of context.\n[engine] prism2: looped models split across the cards by physical layer, so the cache of each pass sits on the card that holds its weights, and LLAMA_LAYER_DEVICES; CUDA graphs on Pascal and the clock keeper; the mat-vec parameters for Pascal and Turing.\n[map] LLAMA_LAYER_DEVICES, one entry per physical layer and one for the output: blocks 0-5 and the output on the 1660 SUPER, blocks 6-14 of the looped core on the 3060 Ti, 15-23 on the 1080. More of the core on the 3060 Ti is faster but leaves room only for 64K.\n[ctx] 128K fits: VRAM 7132 / 7482 / 4946 MiB.\n[ub] 256: 512 does not fit next to 128K of context.\n[spec] No draft model: a 3-token check costs about 1.9 times a token, because each token picks its own experts, and the draft loses.\n[fit] --fit plans in cache slots, not in physical layers: here an OOM must stay an OOM."
+  }
+}

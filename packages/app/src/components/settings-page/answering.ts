@@ -24,6 +24,7 @@ export function answeringTab(
 export function loadsDefaultNow(state: MangoState | undefined, key: string, answering: boolean) {
   const model = state?.model
   if (!model || answering || model.phase === "remote" || model.phase === "lent") return false
+  if (model.phase === "switching") return model.next !== key
   return !((model.phase === "ready" || model.phase === "loading") && model.model === key)
 }
 

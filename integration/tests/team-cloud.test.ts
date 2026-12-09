@@ -16,7 +16,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { CLOUD_MODEL, completions, KEY, startWorld, stopWorld, toolNames, until, type World } from "./team-world";
+import { CLOUD_MODEL, completions, KEY, startWorld, stopWorld, toolNames, type World } from "./team-world";
+import { waitUntil } from "./environment";
 
 const HELLO = "write hello.txt please";
 const DEV_ANSWER = "hello.txt written by the dev";
@@ -79,7 +80,7 @@ describe("the key is saved: the cloud model exists, the cloud stays quiet", () =
 
   test("a conversation with the local model sends nothing to the cloud", async () => {
     await send(session, { parts: [{ type: "text", text: "Say something, local model." }], model: { providerID: "mango", modelID: "fake" } });
-    const answer = await until("the local answer", async () => (await messages(session)).find((m) => m.info.role === "assistant" && m.info.time?.completed));
+    const answer = await waitUntil(async () => (await messages(session)).find((m) => m.info.role === "assistant" && m.info.time?.completed), "the local answer");
     expect(answer.info.providerID).toBe("mango");
     await Bun.sleep(1500); // a title or a summary would be asked for by now
     expect(completions(world.cloudLog)).toHaveLength(0);
@@ -96,10 +97,10 @@ describe("the manager (cloud) and the dev (local)", () => {
   test("the manager starts the hidden dev with its instruction", async () => {
     managerSession = await newSession();
     await send(managerSession, { agent: "team", parts: [{ type: "text", text: "Ask the dev to write hello.txt." }] });
-    const done = await until("the manager's tool call", async () => {
+    const done = await waitUntil(async () => {
       const list = await messages(managerSession);
       return list.flatMap((m) => m.parts).find((x: any) => x.type === "tool" && x.tool === "ask_dev" && x.state?.status === "completed");
-    });
+    }, "the manager's tool call");
     expect(done.state.output).toContain("Instruction sent to the dev");
 
     // The manager spoke to the cloud with its model, its instructions and its tools; the cloud saw the key.
@@ -113,9 +114,8 @@ describe("the manager (cloud) and the dev (local)", () => {
   }, 120_000);
 
   test("the dev works on the local engine and its answer comes back to the manager as [DEV]", async () => {
-    const final = await until("the manager's last word", async () =>
-      (await messages(managerSession)).filter((m) => m.info.role === "assistant").map(text).find((t) => t.includes(FINAL)),
-    );
+    const final = await waitUntil(async () =>
+      (await messages(managerSession)).filter((m) => m.info.role === "assistant").map(text).find((t) => t.includes(FINAL)), "the manager's last word");
     expect(final).toContain(FINAL);
 
     const requests = completions(world.cloudLog);

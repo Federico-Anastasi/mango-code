@@ -1,0 +1,6 @@
+{
+  "name": "mango-companions",
+  "description": "Opens companions of Mango Code in folders, gives them tasks, hears from them while they work, and answers the permissions they ask.",
+  "license": "AGPL-3.0-or-later",
+  "channels": [{ "server": "mango" }]
+}

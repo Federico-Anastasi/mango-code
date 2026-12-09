@@ -21,9 +21,6 @@ Compose \`Tabs.List\` + \`Tabs.Trigger\` + \`Tabs.Content\`.
 ### Behavior
 - Uses Kobalte Tabs for roving focus and selection management.
 
-### Accessibility
-- TODO: confirm keyboard interactions from Kobalte Tabs.
-
 ### Theming/tokens
 - Uses \`data-component="tabs"\` with variant/orientation data attributes.
 

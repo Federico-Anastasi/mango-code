@@ -32,6 +32,8 @@ const put = (body: unknown) =>
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   })
+const putRaw = (body: string) =>
+  Server.Default().app.request(LANGUAGE_PATH, { method: "PUT", headers: { "content-type": "application/json" }, body })
 const saved = () => JSON.parse(fs.readFileSync(file, "utf8"))
 
 describe("language", () => {
@@ -72,9 +74,14 @@ describe("language", () => {
 
   test("PUT with another value is refused and changes nothing", async () => {
     fs.writeFileSync(file, JSON.stringify({ language: "en" }))
-    for (const body of [{ language: "fr" }, { language: 1 }, {}, "it"]) {
+    for (const body of [{ language: "fr" }, { language: "IT" }, { language: 1 }, { language: "" }, {}, [], "it"]) {
       const response = await put(body)
-      expect(response.status).toBe(400)
+      expect(response.status, JSON.stringify(body)).toBe(400)
+      expect(typeof (await response.json()).error).toBe("string")
+    }
+    for (const body of ["not json", "null"]) {
+      const response = await putRaw(body)
+      expect(response.status, body).toBe(400)
       expect(typeof (await response.json()).error).toBe("string")
     }
     expect(saved()).toEqual({ language: "en" })

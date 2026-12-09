@@ -13,13 +13,13 @@ import { Provider } from "@/provider/provider"
 import { type ModelMessage, type Tool as AITool, tool, jsonSchema, asSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import { SessionCompaction } from "./compaction"
+import { windowOf } from "./overflow"
 import { isSummary } from "./compacted"
 import { SystemPrompt } from "./system"
 import { Instruction } from "./instruction"
 import { Plugin, pluginNameOf } from "../plugin"
 import { ToolRegistry } from "@/tool/registry"
 import { MCP } from "../mcp"
-import { LSP } from "@/lsp/lsp"
 import { ulid } from "ulid"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -50,7 +50,7 @@ import { decodeDataUrl, decodeDataUrlBytes } from "@/util/data-url"
 import { documentKind, documentToText, MAX_DOCUMENT_CHARS } from "@/util/document-text"
 import { MAX_ATTACHMENT_CONVERT_BYTES, saveAttachment } from "./attachment"
 import { Process } from "@/util/process"
-import { Cause, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
+import { Cause, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Semaphore, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
@@ -67,6 +67,7 @@ import { Skill } from "@/skill"
 import { PromptSettings } from "./settings"
 import { Harness } from "./harness"
 import { CommandsHarness } from "./commands-harness"
+import { FileBackup } from "@/file-backup"
 import { versionOf } from "@/mango-harness/version"
 import { openHarness } from "@/mango-harness/harness"
 import { EffectBridge } from "@/effect/bridge"
@@ -137,6 +138,9 @@ function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
 
 export interface Interface {
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
+  /** Stops the turn, then takes out of the conversation the messages the user sent that no step of the model has been
+   *  given, and returns them with their parts: nothing is answered that the user did not leave there. */
+  readonly takeBack: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts[]>
   readonly prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
   readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts>
   readonly shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
@@ -174,7 +178,6 @@ const layer = Layer.effect(
     const permission = yield* Permission.Service
     const fsys = yield* FSUtil.Service
     const mcp = yield* MCP.Service
-    const lsp = yield* LSP.Service
     const registry = yield* ToolRegistry.Service
     const truncate = yield* Truncate.Service
     const image = yield* Image.Service
@@ -188,6 +191,7 @@ const layer = Layer.effect(
     const skill = yield* Skill.Service
     const llm = yield* LLM.Service
     const question = yield* Question.Service
+    const backups = yield* FileBackup.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
@@ -203,6 +207,28 @@ const layer = Layer.effect(
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       yield* state.cancel(sessionID)
+    })
+
+    // A message being stored and a take-back of the same conversation go one at a time: a message still being stored
+    // when Stop comes is stored first, and then taken back with the others; two Stops give back each message once.
+    const storing = new Map<SessionID, Semaphore.Semaphore>()
+    const storingOf = (sessionID: SessionID) => {
+      const hit = storing.get(sessionID)
+      if (hit) return hit
+      const next = Semaphore.makeUnsafe(1)
+      storing.set(sessionID, next)
+      return next
+    }
+
+    const takeBack = Effect.fn("SessionPrompt.takeBack")(function* (sessionID: SessionID) {
+      return yield* storingOf(sessionID).withPermits(1)(
+        Effect.gen(function* () {
+          yield* cancel(sessionID)
+          const unread = MessageV2.unread(yield* sessions.messages({ sessionID }).pipe(Effect.orDie))
+          yield* Effect.forEach(unread, (message) => sessions.removeMessage({ sessionID, messageID: message.info.id }))
+          return unread
+        }),
+      )
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -900,12 +926,36 @@ const layer = Layer.effect(
           )
         })
 
+      // mango-code: a `commands` harness shows a picture to its model as the answer of `read`, the form such a model is
+      // trained on: the person's message names the file instead of carrying it (the chat still shows it).
+      const commands = Harness.forModel(info.model.modelID, info.model.providerID).kind === "commands"
+      const project = (yield* InstanceState.context).directory
+      const named = (file: string) => {
+        const inside = path.relative(project, file)
+        return inside.startsWith("..") || path.isAbsolute(inside) ? file : inside.replaceAll("\\", "/")
+      }
+      const answering = yield* provider.getModel(info.model.providerID, info.model.modelID).pipe(Effect.option)
+      const sees = Option.isSome(answering) && answering.value.capabilities.input.image
+      // `read` knows a picture by its extension
+      const opens = (file: string) => commands && sees && /\.(png|jpe?g|gif|webp)$/i.test(file)
+      const pictureNote = (file: string): Draft<SessionV1.Part> => ({
+        messageID: info.id,
+        sessionID: input.sessionID,
+        type: "text",
+        synthetic: true,
+        text: `Attached picture: ${named(file)}. Look at it with \`read\` before you answer.`,
+        metadata: { picture: true },
+      })
+
+      // the `read` of a `commands` harness takes `from` and `lines`, and opens no Office file
+      const rest = (saved: string | undefined) => {
+        if (!saved || (commands && /\.(docx|xlsx|pptx)$/i.test(saved))) return "The rest is not available."
+        return commands
+          ? `For the rest, read the file ${named(saved)} with \`read\`, in blocks (from and lines).`
+          : `For the rest, read the file ${saved} with read, in blocks (offset and limit).`
+      }
       const truncateDocument = (text: string, saved: string | undefined) =>
-        `${text.slice(0, MAX_DOCUMENT_CHARS)}\n\n[... text cut: ${MAX_DOCUMENT_CHARS} characters out of ${text.length}. ${
-          saved
-            ? `For the rest, read the file ${saved} with read, in blocks (offset and limit).`
-            : "The rest is not available."
-        }]`
+        `${text.slice(0, MAX_DOCUMENT_CHARS)}\n\n[... text cut: ${MAX_DOCUMENT_CHARS} characters out of ${text.length}. ${rest(saved)}]`
 
       // Binary attachments (documents, images, other): saved in the project and, if it is a document,
       // converted to text for a model that cannot read files.
@@ -915,12 +965,10 @@ const layer = Layer.effect(
           const saved = yield* saveUploaded(part, bytes)
           const name = part.filename ?? "file"
           const where = saved ? `saved in ${saved}` : "not saved in the project"
-          const mdl = yield* provider.getModel(info.model.providerID, info.model.modelID).pipe(Effect.option)
-          const sees = Option.isSome(mdl) && mdl.value.capabilities.input.image
           const kind = documentKind(part.filename, part.mime)
           const keep = { ...part, messageID: info.id, sessionID: input.sessionID } satisfies Draft<SessionV1.Part>
 
-          if (kind === "pdf" && Option.isSome(mdl) && mdl.value.capabilities.input.pdf) {
+          if (kind === "pdf" && Option.isSome(answering) && answering.value.capabilities.input.pdf) {
             return [note(`Attachment «${name}» (${where}).`), keep]
           }
           if (kind) {
@@ -949,6 +997,7 @@ const layer = Layer.effect(
               keep,
             ]
           }
+          if (part.mime.startsWith("image/") && saved && opens(saved)) return [pictureNote(saved), keep]
           if (part.mime.startsWith("image/") || part.mime === "application/pdf")
             return [note(`Attachment «${name}» (${where}).`), keep]
           return [note(`Attachment «${name}» (${where}). Format not directly readable.`), keep]
@@ -1047,7 +1096,7 @@ const layer = Layer.effect(
                 const text = decodeDataUrl(part.url)
                 const long = text.length > MAX_DOCUMENT_CHARS
                 const saved = long ? yield* saveUploaded(part, Buffer.from(text)) : undefined
-                return [
+                const pieces: Draft<SessionV1.Part>[] = [
                   {
                     messageID: info.id,
                     sessionID: input.sessionID,
@@ -1064,6 +1113,7 @@ const layer = Layer.effect(
                   },
                   { ...part, messageID: info.id, sessionID: input.sessionID },
                 ]
+                return pieces
               }
               return yield* importAttachment(part)
             case "file:": {
@@ -1093,22 +1143,8 @@ const layer = Layer.effect(
                 let limit: number | undefined
                 const range = { start: url.searchParams.get("start"), end: url.searchParams.get("end") }
                 if (range.start != null) {
-                  const filePathURI = part.url.split("?")[0]
-                  let start = parseInt(range.start)
-                  let end = range.end ? parseInt(range.end) : undefined
-                  if (start === end) {
-                    const symbols = yield* lsp.documentSymbol(filePathURI).pipe(Effect.catch(() => Effect.succeed([])))
-                    for (const symbol of symbols) {
-                      let r: LSP.Range | undefined
-                      if ("range" in symbol) r = symbol.range
-                      else if ("location" in symbol) r = symbol.location.range
-                      if (r?.start?.line && r?.start?.line === start) {
-                        start = r.start.line
-                        end = r?.end?.line ?? start
-                        break
-                      }
-                    }
-                  }
+                  const start = parseInt(range.start)
+                  const end = range.end ? parseInt(range.end) : undefined
                   offset = Math.max(start, 1)
                   if (end) limit = end - (offset - 1)
                 }
@@ -1135,6 +1171,18 @@ const layer = Layer.effect(
                     synthetic: true,
                     text: result.output,
                   })
+                  if (opens(filepath) && result.attachments?.some((a) => a.mime.startsWith("image/"))) {
+                    return [
+                      pictureNote(filepath),
+                      ...result.attachments.map((a) => ({
+                        ...a,
+                        synthetic: true,
+                        filename: a.filename ?? part.filename,
+                        messageID: info.id,
+                        sessionID: input.sessionID,
+                      })),
+                    ]
+                  }
                   if (result.attachments?.length) {
                     pieces.push(
                       ...result.attachments.map((a) => ({
@@ -1208,13 +1256,15 @@ const layer = Layer.effect(
               }
 
               return [
-                {
-                  messageID: info.id,
-                  sessionID: input.sessionID,
-                  type: "text",
-                  synthetic: true,
-                  text: `Called the Read tool with the following input: {"filePath":"${filepath}"}`,
-                },
+                mime.startsWith("image/") && opens(filepath)
+                  ? pictureNote(filepath)
+                  : {
+                      messageID: info.id,
+                      sessionID: input.sessionID,
+                      type: "text",
+                      synthetic: true,
+                      text: `Called the Read tool with the following input: {"filePath":"${filepath}"}`,
+                    },
                 {
                   id: part.id,
                   messageID: info.id,
@@ -1253,9 +1303,26 @@ const layer = Layer.effect(
         return [{ ...part, messageID: info.id, sessionID: input.sessionID }]
       })
 
-      const resolvedParts = yield* Effect.forEach(input.parts, resolvePart, { concurrency: "unbounded" }).pipe(
-        Effect.map((x) => x.flat().map(assign)),
-      )
+      // mango-code: the lines that come from what the person attached or pointed at are marked, so that a `commands`
+      // harness, which writes the message itself, takes them along
+      const fromPerson = (part: PromptInput["parts"][number], pieces: Draft<SessionV1.Part>[]) => {
+        if (part.type !== "file" && !(part.type === "text" && part.metadata?.opencodeComment)) return pieces
+        return pieces.map((piece): Draft<SessionV1.Part> => {
+          if (piece.type !== "text" || !piece.synthetic) return piece
+          // such a harness has no tool of that name: the line gives the attachment's name instead
+          const text =
+            commands && part.type === "file" && piece.text.startsWith("Called the Read tool")
+              ? `Attachment «${part.filename ?? "file"}»:`
+              : piece.text
+          return { ...piece, text, metadata: { ...piece.metadata, attachment: true } }
+        })
+      }
+
+      const resolvedParts = yield* Effect.forEach(
+        input.parts,
+        (part) => resolvePart(part).pipe(Effect.map((pieces) => fromPerson(part, pieces))),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.map((x) => x.flat().map(assign)))
 
       yield* plugin.trigger(
         "chat.message",
@@ -1313,10 +1380,15 @@ const layer = Layer.effect(
     const prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
       "SessionPrompt.prompt",
     )(function* (input: PromptInput) {
-      const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-      yield* revert.cleanup(session)
-      const message = yield* createUserMessage(input)
-      yield* sessions.touch(input.sessionID)
+      const { session, message } = yield* storingOf(input.sessionID).withPermits(1)(
+        Effect.gen(function* () {
+          const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+          yield* revert.cleanup(session)
+          const message = yield* createUserMessage(input)
+          yield* sessions.touch(input.sessionID)
+          return { session, message }
+        }),
+      )
 
       const permissions: PermissionV1.Rule[] = []
       for (const [t, enabled] of Object.entries(input.tools ?? {})) {
@@ -1406,6 +1478,12 @@ const layer = Layer.effect(
         CommandsHarness.entryFor(input.sessionID, switched, async (running) => ({
           project: directory,
           tools: own,
+          // `write` runs outside the effect so that its own rejection (no room, no right) reaches the harness as it is.
+          backup: async (whole, write) => {
+            const kept = await run.promise(backups.keep(whole))
+            await write()
+            running.backup = await run.promise(backups.record(whole, kept))
+          },
           callTool: (name, args) =>
             run.promise(
               Effect.gen(function* () {
@@ -1467,7 +1545,6 @@ const layer = Layer.effect(
       processor: SessionProcessor.Handle
       resolved: Record<string, AITool>
     }) {
-      const run = yield* EffectBridge.make()
       // a tool switched off on the settings page is not sent, from the next request
       const settings = PromptSettings.load(yield* InstanceState.directory, input.entry.id)
       return CommandsHarness.tools(input.entry, {
@@ -1475,8 +1552,6 @@ const layer = Layer.effect(
         sessionID: input.processor.message.sessionID,
         messageID: input.processor.message.id,
         own: yield* mcpToolsOf(input.resolved),
-        settle: (callID, name, output) =>
-          run.promise(input.processor.completeToolCall(callID, { title: name, metadata: {}, output })),
       })
     })
 
@@ -1596,7 +1671,7 @@ const layer = Layer.effect(
         })
 
         // The answers of the model since the latest summary, none without one. When the first request after a summary
-        // fills the context again, another summary would not make room: the conversation would go from summary to summary.
+        // does not fit, another summary would not make room: the conversation would go from summary to summary.
         const stepsSinceSummary = (messages: SessionV1.WithParts[]) => {
           const at = messages.findLastIndex(isSummary)
           return at < 0 ? undefined : messages.slice(at + 1).filter((item) => item.info.role === "assistant").length
@@ -1605,6 +1680,51 @@ const layer = Layer.effect(
           message.error = new SessionV1.ContextOverflowError({
             message: "The context is too small for this conversation: even after a summary the next step fills it",
           }).toObject()
+          yield* sessions.updateMessage(message)
+          yield* events.publish(Session.Event.Error, { sessionID, error: message.error })
+        })
+
+        const answerOf = Effect.fn("SessionPrompt.answerOf")(function* (
+          lastUser: SessionV1.User,
+          model: Provider.Model,
+          agent: string,
+          mode: string,
+          summary: boolean,
+        ) {
+          const window = windowOf(model)
+          const message: SessionV1.Assistant = {
+            id: MessageID.ascending(),
+            parentID: lastUser.id,
+            role: "assistant",
+            mode,
+            agent,
+            variant: lastUser.model.variant,
+            ...(summary ? { summary: true } : {}),
+            path: { cwd: ctx.directory, root: ctx.worktree },
+            cost: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            modelID: model.id,
+            providerID: model.providerID,
+            ...(window ? { context: window } : {}),
+            time: { created: Date.now() },
+            sessionID,
+          }
+          yield* sessions.updateMessage(message)
+          return message
+        })
+
+        // The last message of the user does not fit the context of the model, whatever a summary removes: the turn ends
+        // with the sizes, as it is, and the user is told it is this message that is too long (no summary is made of nothing).
+        const tooLong = Effect.fn("SessionPrompt.tooLong")(function* (
+          message: SessionV1.Assistant,
+          size: { tokens: number; context: number },
+        ) {
+          message.error = new SessionV1.ContextOverflowError({
+            message: `The message is too long for the context of the model: ${size.tokens} tokens against ${size.context}`,
+            ...size,
+          }).toObject()
+          message.finish = "error"
+          message.time.completed ??= Date.now()
           yield* sessions.updateMessage(message)
           yield* events.publish(Session.Event.Error, { sessionID, error: message.error })
         })
@@ -1683,8 +1803,24 @@ const layer = Layer.effect(
           // made in the turn below, with the same system prompt, tools and messages, so the engine reads only that message.
           const compacting = task?.type === "compaction"
 
-          // Results of one step larger than what is left of the context: no summary makes room for them, so they are
-          // cut to fit first (and the step is read again from the database).
+          // The first request after a summary is the one that has just been measured: another summary would not make room
+          // for it, unless the context of the model was lowered since (the summary before was made for a larger one).
+          const window = windowOf(model)
+          const lowered = !!lastFinished?.context && window > 0 && window < lastFinished.context
+          const canSummarize = !((stepsSinceSummary(msgs) ?? Infinity) <= 1 && !lowered)
+
+          // The message of the user alone, with nothing of the conversation before it, does not fit: no summary can help.
+          if (!compacting) {
+            const alone = yield* compaction.tooLong({ messages: msgs, model })
+            if (alone) {
+              yield* tooLong(yield* answerOf(lastUser, model, lastUser.agent, lastUser.agent, false), alone)
+              break
+            }
+          }
+
+          // Results of one step larger than what is left of the context: a summary makes room for them when it can be
+          // made, otherwise (and when it is not enough) they are cut to fit first (and the step is read again from the
+          // database).
           if (
             !compacting &&
             lastFinished &&
@@ -1695,12 +1831,13 @@ const layer = Layer.effect(
               model,
               instruction: summaryInstruction,
               texts: harness.compaction,
+              canSummarize,
             }))
           )
             continue
 
-          // The request of the last step filled the context, or the results that came after it leave no room: a summary.
-          // When the first request after a summary is full already, another one would not make room.
+          // The request of the last step filled the context, or the results that came after it leave no room: a summary,
+          // unless the first request after a summary is the one that does not fit.
           const full =
             !compacting && lastFinished && lastFinished.summary !== true
               ? yield* compaction.isOverflow({ tokens: lastFinished.tokens, model })
@@ -1717,11 +1854,17 @@ const layer = Layer.effect(
                 instruction: summaryInstruction,
               })))
           ) {
-            if (full && (stepsSinceSummary(msgs) ?? Infinity) <= 1) {
+            if (!canSummarize) {
               yield* tooSmall(lastFinished)
               break
             }
-            yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
+            yield* compaction.create({
+              sessionID,
+              agent: lastUser.agent,
+              model: lastUser.model,
+              auto: true,
+              ...(lowered ? { loweredTo: window } : {}),
+            })
             continue
           }
 
@@ -1765,23 +1908,7 @@ const layer = Layer.effect(
               Effect.provideService(Session.Service, sessions),
             )
 
-          const msg: SessionV1.Assistant = {
-            id: MessageID.ascending(),
-            parentID: lastUser.id,
-            role: "assistant",
-            mode: compacting ? "compaction" : agent.name,
-            agent: agent.name,
-            variant: lastUser.model.variant,
-            ...(compacting ? { summary: true } : {}),
-            path: { cwd: ctx.directory, root: ctx.worktree },
-            cost: 0,
-            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-            modelID: model.id,
-            providerID: model.providerID,
-            time: { created: Date.now() },
-            sessionID,
-          }
-          yield* sessions.updateMessage(msg)
+          const msg = yield* answerOf(lastUser, model, agent.name, compacting ? "compaction" : agent.name, compacting)
 
           const finalizeInterruptedAssistant = Effect.gen(function* () {
             if (msg.time.completed) return
@@ -1992,11 +2119,22 @@ const layer = Layer.effect(
               yield* wake(lastUser, CUT_WAKES[result], { resume: result })
             }
             if (result === "compact") {
+              const alone = yield* compaction.tooLong({ messages: msgs, model, measured: handle.overflow })
+              if (alone) {
+                yield* tooLong(handle.message, alone)
+                return "break" as const
+              }
               if (stepsSinceSummary(msgs) === 0) {
                 yield* tooSmall(handle.message)
                 return "break" as const
               }
-              yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
+              yield* compaction.create({
+                sessionID,
+                agent: lastUser.agent,
+                model: lastUser.model,
+                auto: true,
+                ...(lowered ? { loweredTo: window } : {}),
+              })
             }
             return "continue" as const
           }).pipe(
@@ -2369,6 +2507,7 @@ const layer = Layer.effect(
         web: { search: offline, open: offline },
         browser: { view: offline, act: offline, back: offline, close: async () => {} },
         user: async () => "",
+        backup: () => Promise.reject(new Error("not used to list the items")),
         skills: listed
           .filter((item) => item.description !== undefined && usersSkill(item.location))
           .map((item) => ({ name: item.name, description: item.description ?? "", body: "" })),
@@ -2426,6 +2565,7 @@ const layer = Layer.effect(
 
     return Service.of({
       cancel,
+      takeBack,
       prompt,
       loop,
       shell,
@@ -2575,7 +2715,6 @@ export const node = LayerNode.make({
     Permission.node,
     FSUtil.node,
     MCP.node,
-    LSP.node,
     ToolRegistry.node,
     Truncate.node,
     Image.node,
@@ -2591,6 +2730,7 @@ export const node = LayerNode.make({
     RuntimeFlags.node,
     Database.node,
     Question.node,
+    FileBackup.node,
   ],
 })
 

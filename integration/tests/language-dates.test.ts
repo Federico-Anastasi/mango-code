@@ -1,5 +1,5 @@
 // The sentences the app writes about a model, and the dates in them, follow the language chosen in Settings › General, as soon as it
-// is chosen: «misurato il 26 ottobre 2026» in Italian, «measured on October 26, 2026» in English, never the date as the
+// is chosen: «misurato il 6 novembre 2026» in Italian, «measured on November 6, 2026» in English, never the date as the
 // file writes it. A computer whose measured setup is in the catalog (three cards), the real window, the real mouse.
 // `off-screen bun test --cwd integration tests/language-dates.test.ts`.
 
@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { saveScreenshot, start, type Environment } from "./environment";
+import { photo, start, waitUntil, type Environment } from "./environment";
 
 setDefaultTimeout(180_000);
 
@@ -20,8 +20,6 @@ const computer = {
 };
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mango-language-"));
-const hardware = path.join(root, "hardware.json");
-fs.writeFileSync(hardware, JSON.stringify(computer));
 const site = path.join(root, "my-site");
 fs.mkdirSync(site);
 fs.writeFileSync(path.join(site, "a.txt"), "x");
@@ -30,26 +28,17 @@ let env: Environment;
 let p: Page;
 
 beforeAll(async () => {
-  env = await start([{ text: "Done." }], { window: true, realCatalog: true, env: { MANGO_HARDWARE: hardware }, args: [`${site}\\.`] });
+  env = await start([{ text: "Done." }], { window: true, realCatalog: true, hardware: computer, args: [`${site}\\.`] });
   p = await windowPage(env.cdp!, env.agent, 120_000);
 }, 240_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-async function waitUntil(condition: () => Promise<boolean>, what: string, ms = 30_000) {
-  const t0 = Date.now();
-  while (!(await condition().catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}\n${await p.evaluate("document.body.innerText.slice(-600)")}`);
-    await Bun.sleep(150);
-  }
-}
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
-const shot = async (name: string) => saveScreenshot(env, name, (await p.send("Page.captureScreenshot", { format: "png" })).result.data);
 async function click(selector: string, text = "") {
   const at = (await p.evaluate(`(() => {
     const el = [...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.textContent.includes(${JSON.stringify(text)}));
@@ -73,34 +62,34 @@ async function chooseLanguage(name: "English" | "Italiano") {
   await waitUntil(async () => ((await p.evaluate("document.documentElement.lang")) as string).startsWith(name === "English" ? "en" : "it"), "the page in that language");
   await waitUntil(async () => JSON.parse(fs.readFileSync(path.join(env.data, "settings.json"), "utf8")).language === (name === "English" ? "en" : "it"), "the language saved");
 }
-/** What the row of the model 3.6 says about its setup, opened; `fromGeneral`: reached from the sidebar of the page the language was chosen on, without reloading it. */
+/** What the row of the model 3.8 (not the one in use, whose row says what the engine does) says about its setup, opened; `fromGeneral`: reached from the sidebar of the page the language was chosen on, without reloading it. */
 async function setupOfModel(fromGeneral = false) {
   if (fromGeneral) {
     await waitUntil(() => exists('[data-section="models"]'), "the sidebar");
     await click('[data-section="models"]');
   }
   else await openSettings("models");
-  await waitUntil(() => exists('[data-model-row="3.6"]'), "the model", 40_000);
-  if (!(await exists('[data-model-row="3.6"] [data-slot="settings-model-detail"]'))) await click('[data-model-row="3.6"] > button');
-  await waitUntil(() => exists('[data-model-row="3.6"] [data-slot="settings-model-detail"]'), "the model opened");
+  await waitUntil(() => exists('[data-model-row="3.8"]'), "the model", 40_000);
+  if (!(await exists('[data-model-row="3.8"] [data-slot="settings-model-detail"]'))) await click('[data-model-row="3.8"] > button');
+  await waitUntil(() => exists('[data-model-row="3.8"] [data-slot="settings-model-detail"]'), "the model opened");
   await Bun.sleep(600);
-  return (await p.evaluate(`document.querySelector('[data-model-row="3.6"]').textContent`)) as string;
+  return (await p.evaluate(`document.querySelector('[data-model-row="3.8"]').textContent`)) as string;
 }
 
 test("Italian: the model's setup says when it was measured as a date is written, not as the file has it", async () => {
   const text = await setupOfModel();
-  expect(text).toContain("misurato il 26 ottobre 2026");
+  expect(text).toContain("misurato il 6 novembre 2026");
   expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}/);
-  await shot("04-models-measured-it");
+  await photo(p, "04-models-measured-it");
 });
 
 test("English: the same sentence, in English, as soon as the language is chosen", async () => {
   await chooseLanguage("English");
   const text = await setupOfModel(true);
-  expect(text).toContain("measured on October 26, 2026");
+  expect(text).toContain("measured on November 6, 2026");
   expect(text).not.toContain("misurato");
   expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}/);
-  await shot("05-models-measured-en");
+  await photo(p, "05-models-measured-en");
 });
 
 test("English: nothing of Models is left in Italian after the change, with the model closed or open", async () => {
@@ -110,7 +99,7 @@ test("English: nothing of Models is left in Italian after the change, with the m
 
 test("Italian again: the sentence comes back in Italian", async () => {
   await chooseLanguage("Italiano");
-  expect(await setupOfModel(true)).toContain("misurato il 26 ottobre 2026");
+  expect(await setupOfModel(true)).toContain("misurato il 6 novembre 2026");
 });
 
 // The list with a time on each row is the Home of a narrow window and of the phone (under 768 px).

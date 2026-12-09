@@ -32,6 +32,17 @@ describe("work time", () => {
     expect(steps).toEqual([{ id: "cut", ms: 1500 }])
   })
 
+  test("the time the model waited for the user's answer is not its work", () => {
+    const parts: Record<string, unknown[]> = {
+      asked: [
+        { type: "tool", tool: "question", state: { status: "completed", time: { start: 2000, end: 3500 } } },
+        { type: "tool", tool: "read", state: { status: "completed", time: { start: 3600, end: 3700 } } },
+      ],
+    }
+    const steps = workSteps([message("asked", "assistant", 1000, 4000)], (id) => parts[id] ?? [])
+    expect(steps).toEqual([{ id: "asked", ms: 1500 }])
+  })
+
   test("parts without times give no activity", () => {
     expect(partActivity({ type: "text", text: "x" })).toBeUndefined()
     expect(partActivity({ type: "tool", state: { status: "pending" } })).toBeUndefined()

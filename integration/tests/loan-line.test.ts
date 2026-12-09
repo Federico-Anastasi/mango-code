@@ -8,7 +8,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { MangoCode, find } from "../client/mango-code";
 import { windowPage, type Page } from "./cdp";
-import { saveScreenshot, start, type Environment } from "./environment";
+import { openConversation } from "./conversation";
+import { photo, start, waitUntil, type Environment } from "./environment";
 import { atSizes } from "./window";
 
 const todos = Array.from({ length: 8 }, (_, i) => ({
@@ -24,20 +25,7 @@ let mc: MangoCode;
 let p: Page;
 let holder: ChildProcess | undefined;
 
-const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
-const shot = async (name: string) => saveScreenshot(env, name, (await p.send("Page.captureScreenshot", { format: "png" })).result.data);
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) {
-      await shot(`failed-${what.replace(/[^a-z0-9]+/gi, "-")}`).catch(() => {});
-      throw new Error(`waited too long for: ${what}`);
-    }
-    await Bun.sleep(150);
-  }
-}
 
 /** The rectangles of the line, the task list and the box, and whether the line is what a click at its centre reaches. */
 const layout = () =>
@@ -66,13 +54,11 @@ afterAll(() => {
 
 test("with eight tasks open and the cards lent, the line and the list never overlap, wide and narrow", async () => {
   const id = await mc.createSession(env.project, { title: "loan line" });
-  await p.send("Page.navigate", { url: `${env.agent}/${b64(env.project)}/session/${id}` });
-  await waitUntil(() => exists('[contenteditable="true"]'), "the conversation");
-  await Bun.sleep(1500);
+  await openConversation(p, env, id);
   await mc.send(id, env.project, "Do the eight things", { model: "fake" });
   await waitUntil(() => exists('[data-component="session-todo-dock"]'), "the task list");
   await waitUntil(async () => (await layout()).list!.bottom - (await layout()).list!.top > 100, "the list open");
-  await shot("loan-line-list-alone");
+  await photo(p, "loan-line-list-alone");
   expect((await layout()).line).toBeUndefined();
 
   holder = spawn("ping", ["-n", "120", "127.0.0.1"], { stdio: "ignore" });
@@ -83,7 +69,7 @@ test("with eight tasks open and the cards lent, the line and the list never over
   await atSizes(env.app.pid!, p, [[1400, 900], [390, 844]], async (width) => {
     await Bun.sleep(600);
     const seen = await layout();
-    await shot(`loan-line-both-${width}`);
+    await photo(p, `loan-line-both-${width}`);
     expect(seen.items).toBeGreaterThan(0);
     // the line is entirely under the list and above the box, and nothing covers it
     expect(seen.line!.top).toBeGreaterThanOrEqual(seen.list!.bottom);

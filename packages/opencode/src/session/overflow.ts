@@ -7,6 +7,9 @@ export const SUMMARY_TOKENS = 4_096
 /** The room the model needs to reason about the conversation and write its summary, at the least. */
 export const SUMMARY_ROOM = 8_192
 
+/** The tokens the model reads at the most: its input limit when it has one, else its context; 0 when it is not known. */
+export const windowOf = (model: Provider.Model) => model.limit.input || model.limit.context
+
 /** The part of the context kept free: the summary starts when the rest is used, at 90% of the context, or earlier when
  *  a tenth is less than the room to reason and write a summary; the configuration may set it. */
 export function reserved(cfg: ConfigV1.Info, window: number) {
@@ -24,6 +27,6 @@ export function isOverflow(input: { cfg: ConfigV1.Info; tokens: SessionV1.Assist
 
   const count =
     input.tokens.total || input.tokens.input + input.tokens.output + input.tokens.cache.read + input.tokens.cache.write
-  const window = input.model.limit.input || input.model.limit.context
+  const window = windowOf(input.model)
   return count >= Math.max(0, window - reserved(input.cfg, window))
 }

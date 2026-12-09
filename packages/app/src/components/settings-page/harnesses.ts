@@ -81,12 +81,16 @@ export function useAgentCall() {
  *  there it is `undefined`, and `failed` says why it could not be read. */
 export function createHarnessList() {
   const call = useAgentCall()
-  const [list, actions] = createResource(async () => {
-    const read = parseHarnessList(await call("/mango/harness", {}))
-    if (!read) throw new Error("the list of the harnesses is not what was expected")
-    return read
-  })
-  const ready = () => (list.state === "ready" || list.state === "refreshing" ? list() : undefined)
+  const [list, actions] = createResource(
+    async () => {
+      const read = parseHarnessList(await call("/mango/harness", {}))
+      if (!read) throw new Error("the list of the harnesses is not what was expected")
+      return read
+    },
+    { initialValue: undefined },
+  )
+  // `latest` does not suspend the page while the list is read again
+  const ready = () => (list.state === "errored" ? undefined : list.latest)
   const failed = () => (list.state === "errored" ? String((list.error as Error)?.message ?? list.error) : undefined)
   return [ready, { ...actions, failed }] as const
 }

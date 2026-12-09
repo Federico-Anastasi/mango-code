@@ -4,7 +4,8 @@
 //! request it got, its own arguments and the cards it was given, so that a test can read what reached the engine.
 //! - `FAKE_SD_STEP_MS`: how long a step takes (default 30);
 //! - `FAKE_SD_MODE`: `fail` (the job fails), `exit` (the process ends at the second step, as when memory runs out),
-//!   `refuse` (the request is refused), `loading` (it never says it is ready), `absent` (it ends as soon as it starts),
+//!   `refuse` (the request is refused), `loading` (it never says it is ready), `absent` (it ends as soon as it starts), `no-library` (it ends as soon as it starts with the code Windows gives
+//!   a program whose library is missing),
 //!   `exit-when-idle` (it ends a moment after its first picture);
 //! - `FAKE_SD_PNG=1`: the pictures and the previews are real PNGs a page can show (a gradient, and a flat colour that
 //!   changes with the step), the picture a fraction of the size asked, and it carries the request the engine got in an
@@ -24,6 +25,9 @@ fn main() {
     if mode == "absent" {
         println!("fake-sd: a library is missing");
         std::process::exit(5);
+    }
+    if mode == "no-library" {
+        std::process::exit(mango_common::load_failure::DLL_NOT_FOUND);
     }
     let server = Server::http(("127.0.0.1", port)).expect("port");
     let jobs: Arc<Mutex<HashMap<String, Value>>> = Arc::default();

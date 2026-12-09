@@ -19,7 +19,7 @@ const failed = (data: object) =>
   }) as unknown as AssistantMessage
 
 const errorRow = (message: AssistantMessage) =>
-  Timeline.constructMessageRows(user, () => [], [message], 0, "idle", true, true).find((row) => row._tag === "Error")
+  Timeline.constructMessageRows(user, () => [], [message], 0, "idle", true).find((row) => row._tag === "Error")
 
 describe("this PC's model closed in the middle of the answer", () => {
   test("the error row says the agent's sentence and offers to send the message again", () => {

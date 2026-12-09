@@ -23,7 +23,8 @@ export function CheckboxV2(props: CheckboxV2Props) {
       <div data-slot="checkbox-v2-row">
         <Kobalte.Input data-slot="checkbox-v2-input" />
         <div data-slot="checkbox-v2-control-stack">
-          <Kobalte.Control data-slot="checkbox-v2-control">
+          {/* the control toggles by itself: inside a <label> the browser would click the input too, and undo it */}
+          <Kobalte.Control data-slot="checkbox-v2-control" on:click={(event: MouseEvent) => event.preventDefault()}>
             <Kobalte.Indicator data-slot="checkbox-v2-indicator">
               <svg
                 class="checkbox-v2-icon checkbox-v2-icon--check"

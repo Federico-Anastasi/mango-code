@@ -19,7 +19,6 @@ const show = (options: string | { description?: string }) => {
   if (listening) shown.push(typeof options === "string" ? options : (options.description ?? ""))
   return shown.length
 }
-mock.module("@opencode-ai/ui/toast", () => ({ Toast: { Region }, showToast: show, toaster: { dismiss: () => undefined } }))
 mock.module("@opencode-ai/ui/v2/toast-v2", () => ({ ToastV2: { Region }, showToastV2: show, toasterV2: { dismiss: () => undefined } }))
 
 const { ToastRegion, showToast, whenToastsReady } = await import("@/utils/toast")
@@ -33,9 +32,9 @@ afterEach(() => {
   shown.length = 0
 })
 
-describe.each([false, true])("the toast region (v2: %p)", (v2) => {
+describe("the toast region", () => {
   const mountRegion = () => {
-    unmount = render(() => createComponent(ToastRegion, { v2 }), document.createElement("div"))
+    unmount = render(() => createComponent(ToastRegion, {}), document.createElement("div"))
   }
 
   test("a toast made in the same tick as the region's mount is lost, and one made when the region is ready is shown", async () => {
@@ -45,7 +44,7 @@ describe.each([false, true])("the toast region (v2: %p)", (v2) => {
       () => {
         mountedWith()
         whenToastsReady(() => void showToast({ description: "made when ready" }))
-        return createComponent(ToastRegion, { v2 })
+        return createComponent(ToastRegion, {})
       },
       document.createElement("div"),
     )

@@ -162,7 +162,7 @@ fn a_model_that_writes_is_put_aside_for_a_picture_and_comes_back() {
     let (p, h) = (paths.clone(), hw.clone());
     let engine = EngineManager::new(Box::new(move |key, port, excluded| engine_cfg::plan_for(&p, Some(key), port, &h, excluded)), Box::new(engine_cfg::gpu_memory), &base);
     let (p, h) = (paths.clone(), hw.clone());
-    engine.set_room_check(Box::new(move |key, lent, used| engine_cfg::taken_before_start(&p, &h, used, engine_cfg::hardware::free_ram_mib()?, key, lent)));
+    engine.set_room_check(Box::new(move |plan, lent, used| engine_cfg::taken_since_plan(&p, &h, used, engine_cfg::hardware::free_ram_mib()?, plan, lent)));
     let (p, h) = (paths.clone(), hw.clone());
     let pictures = ImageManager::new(Box::new(move |key, port| engine_cfg::image_plan_for(&p, key, port, &h)), images::lender(engine.clone()), &base);
     let (p, h) = (paths.clone(), hw.clone());

@@ -26,7 +26,6 @@ const rows = (messages: AssistantMessage[], compaction: boolean) =>
     0,
     "idle",
     true,
-    true,
   )
 
 describe("a conversation too long for the model", () => {
@@ -35,6 +34,15 @@ describe("a conversation too long for the model", () => {
       (item) => item._tag === "Error",
     )
     expect(row).toMatchObject({ overflow: true })
+  })
+
+  test("a message too long for the model carries its size and the context, for the row to say them", () => {
+    const message = {
+      ...failed("ContextOverflowError", "The message is too long"),
+      error: { name: "ContextOverflowError", data: { message: "x", tokens: 40100, context: 32768 } },
+    } as unknown as AssistantMessage
+    const row = rows([message], false).find((item) => item._tag === "Error")
+    expect(row).toMatchObject({ overflow: true, size: { tokens: 40100, context: 32768 } })
   })
 
   test("it does not say the session was compacted when compacting failed", () => {

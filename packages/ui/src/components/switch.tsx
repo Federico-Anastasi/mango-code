@@ -21,7 +21,8 @@ export function Switch(props: SwitchProps) {
         <Kobalte.Description data-slot="switch-description">{local.description}</Kobalte.Description>
       </Show>
       <Kobalte.ErrorMessage data-slot="switch-error" />
-      <Kobalte.Control data-slot="switch-control">
+      {/* the control toggles by itself: inside a <label> the browser would click the input too, and undo it */}
+      <Kobalte.Control data-slot="switch-control" on:click={(event: MouseEvent) => event.preventDefault()}>
         <Kobalte.Thumb data-slot="switch-thumb" />
       </Kobalte.Control>
     </Kobalte>

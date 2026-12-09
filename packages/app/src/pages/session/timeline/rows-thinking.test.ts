@@ -13,7 +13,7 @@ const assistant = { id: "msg_2", role: "assistant", parentID: "msg_1", time: { c
 const tool = (state: Record<string, unknown>) => ({ type: "tool", tool: "read", state }) as unknown as Part
 
 const thinking = (parts: Part[], status: "idle" | "busy" = "busy") =>
-  Timeline.constructMessageRows(user, () => parts, [assistant], 0, status, true, true).flatMap((row) =>
+  Timeline.constructMessageRows(user, () => parts, [assistant], 0, status, true).flatMap((row) =>
     row._tag === "Thinking" ? [row] : [],
   )
 

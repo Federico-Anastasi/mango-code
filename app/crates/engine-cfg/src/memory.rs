@@ -3,8 +3,9 @@
 //! - `<memory>\<model>`: the profiles' engines' own memory (`--cache-disk`): a running engine saves there the state of
 //!   conversations and of the system prompt, and on restart rereads only the new tokens. A model's files are of no use
 //!   to the others, and an engine removes by itself those it doesn't recognize.
-//! - `<slots>`: the official engine's slot files, kept by the manager (`engine::prefix`): `<model>.bin` is the last
-//!   conversation, `<model>.prefix-<key>.bin` a system prompt read once and kept for the new conversations.
+//! - `<slots>`: the official engine's slot files, kept by the manager (`engine::slots`, `engine::prefix`):
+//!   `<model>.chat-<id>-<tokens>.bin` is a conversation that left its slot (to make room for another, or as the engine
+//!   stopped or restarted with another number of slots), `<model>.prefix-<key>.bin` a system prompt read once and kept for the new conversations.
 //!
 //! The space ceiling and the maximum age apply to all models together and to both folders: before starting a model the
 //! expired files of all are removed, and the other models' files are kept as long as they fit in half the ceiling (the
@@ -22,15 +23,26 @@ pub const MEMORY_MIB: u64 = 6144;
 pub const MEMORY_HOURS: u64 = 24;
 
 const PREFIX_MARK: &str = ".prefix-";
+const CHAT_MARK: &str = ".chat-";
 
-/// The slot file of model `key`'s last conversation.
-pub fn last_file(key: &str) -> String {
-    format!("{key}.bin")
+/// The slot file of a conversation of model `key`: `id` tells the conversation (a hash that depends on the engine's
+/// signature) and `tokens` is the context it holds, which a manager that restarts reads from the name instead of opening
+/// the file.
+pub fn chat_file(key: &str, id: &str, tokens: u64) -> String {
+    format!("{key}{CHAT_MARK}{id}-{tokens}.bin")
 }
 
-/// The file the last conversation is saved in first: it replaces `last_file` only once the engine says it saved something.
-pub fn pending_file(key: &str) -> String {
-    format!("{key}.next.bin")
+/// The file a conversation is saved in first: it becomes `chat_file` only once the engine says how many tokens it saved.
+pub fn pending_chat_file(key: &str, id: &str) -> String {
+    format!("{key}{CHAT_MARK}{id}.next.bin")
+}
+
+/// The conversation and the tokens of a file name made by `chat_file`; `None` for any other name (also another model's).
+pub fn parse_chat_file(key: &str, name: &str) -> Option<(String, u64)> {
+    let rest = name.strip_prefix(key)?.strip_prefix(CHAT_MARK)?.strip_suffix(".bin")?;
+    let (id, tokens) = rest.split_once('-')?;
+    (!id.is_empty()).then_some(())?;
+    Some((id.to_string(), tokens.parse().ok()?))
 }
 
 /// The slot file of model `key`'s system prompt with this `hash`.
@@ -69,11 +81,16 @@ pub fn trim_slots(root: &Path, slots: &Path, keep: Option<&Path>) -> Result<Vec<
 
 /// The memory of a model that is gone: its slot files and its folder.
 pub fn forget(data: &Path, key: &str) -> Result<()> {
+    // the key names a folder inside `memory`: anything but one plain name (`..`, a path, a drive) would reach outside it
+    let mut parts = Path::new(key).components();
+    if !matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None)) {
+        anyhow::bail!("«{key}» is not the key of a model: its memory is left as it is");
+    }
     let slots = data.join("slots");
-    let prefix = format!("{key}{PREFIX_MARK}");
+    let marks = [format!("{key}{PREFIX_MARK}"), format!("{key}{CHAT_MARK}")];
     for f in list_flat(&slots).with_context(|| format!("reading the slots {}", slots.display()))? {
         let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if name == last_file(key) || name == pending_file(key) || (name.starts_with(&prefix) && name.ends_with(".bin")) {
+        if name.ends_with(".bin") && marks.iter().any(|m| name.starts_with(m)) {
             std::fs::remove_file(&f.path).with_context(|| format!("removing {}", f.path.display()))?;
         }
     }
@@ -181,6 +198,20 @@ fn choose_slots(own: &[MemoryFile], others: u64, keep: Option<&Path>, now: Syste
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_key_that_is_not_one_plain_name_forgets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("memory").join("m")).unwrap();
+        std::fs::write(data.join("keep.json"), "{}").unwrap();
+        for key in ["..", ".", "", "a/..", r"..\..", "C:", "m/../.."] {
+            assert!(forget(&data, key).is_err(), "{key:?}");
+        }
+        assert!(data.join("keep.json").exists() && data.join("memory").join("m").exists(), "nothing outside the model's own memory went");
+        forget(&data, "m").unwrap();
+        assert!(!data.join("memory").join("m").exists());
+    }
+
     const GIB: u64 = 1 << 30;
 
     fn f(path: &str, gib: u64, hours_ago: u64) -> MemoryFile {
@@ -284,6 +315,19 @@ mod tests {
         assert!(trim_slots(&d.path().join("memory"), &d.path().join("none"), None).unwrap().is_empty(), "no folder, no files");
     }
 
+    /// A conversation's file says whose it is and how many tokens it holds; the file it is written into first, and any other
+    /// file, says nothing.
+    #[test]
+    fn a_conversations_file_name_says_whose_it_is_and_how_long() {
+        assert_eq!(chat_file("m", "ab12", 90_000), "m.chat-ab12-90000.bin");
+        assert_eq!(parse_chat_file("m", "m.chat-ab12-90000.bin"), Some(("ab12".to_string(), 90_000)));
+        for other in ["m.chat-ab12.next.bin", "m.chat-ab12-x.bin", "m.chat-ab12-5.slot", "n.chat-ab12-5.bin", "m.prefix-ab12.bin", "m.bin", "m.chat--5.bin"] {
+            assert_eq!(parse_chat_file("m", other), None, "{other}");
+        }
+        assert_eq!(parse_chat_file("3.6", &chat_file("3.6", "ab12", 7)), Some(("ab12".to_string(), 7)));
+        assert_eq!(parse_chat_file("3", &chat_file("3.6", "ab12", 7)), None, "a model whose key starts with another's is not its");
+    }
+
     #[test]
     fn a_model_taken_off_loses_its_slot_files_and_its_folder_and_no_other() {
         let d = tempfile::tempdir().unwrap();
@@ -291,14 +335,14 @@ mod tests {
         std::fs::create_dir_all(&slots).unwrap();
         std::fs::create_dir_all(memory.join("qwen")).unwrap();
         std::fs::create_dir_all(memory.join("qwen2")).unwrap();
-        for name in [last_file("qwen"), pending_file("qwen"), prefix_file("qwen", "1a2b"), prefix_file("qwen", "3c4d"), last_file("qwen2"), prefix_file("qwen2", "1a2b"), "orphan.bin".to_string()] {
+        for name in [chat_file("qwen", "9f", 120), pending_chat_file("qwen", "9f"), prefix_file("qwen", "1a2b"), prefix_file("qwen", "3c4d"), chat_file("qwen2", "9f", 120), prefix_file("qwen2", "1a2b"), "orphan.bin".to_string()] {
             std::fs::write(slots.join(name), b"x").unwrap();
         }
         std::fs::write(memory.join("qwen").join("a.slot"), b"x").unwrap();
         forget(d.path(), "qwen").unwrap();
         let mut left: Vec<String> = std::fs::read_dir(&slots).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
-        assert_eq!(left, ["orphan.bin", "qwen2.bin", "qwen2.prefix-1a2b.bin"]);
+        assert_eq!(left, ["orphan.bin", "qwen2.chat-9f-120.bin", "qwen2.prefix-1a2b.bin"]);
         assert!(!memory.join("qwen").exists() && memory.join("qwen2").is_dir());
         forget(d.path(), "never-there").unwrap();
     }

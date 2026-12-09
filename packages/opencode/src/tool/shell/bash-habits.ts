@@ -11,22 +11,50 @@ type Mark = {
   depth: number
 }
 
+/** A bash heredoc: the operator (`<< 'EOF'`) from `at` to `end`, and its body, the lines up to the delimiter, from `from` to `to`. */
+type Here = {
+  at: number
+  end: number
+  from: number
+  to: number
+  lineEnd: number
+  lines: string[]
+  /** Quoted or escaped delimiter: the body is taken as written, with no `$` or backtick expanded. */
+  literal: boolean
+  /** Another heredoc on the same line: the bodies follow one another. */
+  shared: boolean
+}
+
 // The parts of a PowerShell command that are not code: here-strings, strings, a block comment, an escaped character.
 const OPAQUE = [/@'[^\n]*\n[\s\S]*?\n'@/y, /@"[^\n]*\n[\s\S]*?\n"@/y, /'(?:[^']|'')*'/y, /"(?:[^"`]|`[\s\S]|"")*"/y, /<#[\s\S]*?#>/y, /`[\s\S]/y]
 const COMMENT = /(?<=^|[\s;({])#[^\n]*/y
 const OPERATORS = ["&&", "||", "<<", "|", ";", "\n"] as const
+const HEREDOC = /<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|(\\?)([A-Za-z_][\w.-]*))/y
+const COMMENTED = "\u0001"
 
-/** The operators of a command and where they are. Undefined when a string is left open: then nothing can be said. */
-function marks(command: string) {
-  const out: Mark[] = []
-  let depth = 0
+/**
+ * The command with everything that is not code (strings, here-strings, comments, the bodies of heredocs) filled with
+ * the same number of other characters, so that an operator found in `code` is at the same place in the command; and the
+ * heredocs. Undefined when a string is left open: then nothing can be said.
+ */
+function scan(command: string) {
+  const code = command.split("")
+  const here: Here[] = []
+  const fill = (from: number, to: number, char = "_") => code.fill(char, from, to)
   let at = 0
   while (at < command.length) {
+    const body = here.find((item) => item.from === at)
+    if (body) {
+      fill(body.from, body.to)
+      at = body.to
+      continue
+    }
     const opaque = OPAQUE.map((pattern) => {
       pattern.lastIndex = at
       return pattern.exec(command)?.[0]
     }).find(Boolean)
     if (opaque) {
+      fill(at, at + opaque.length)
       at += opaque.length
       continue
     }
@@ -35,13 +63,62 @@ function marks(command: string) {
     COMMENT.lastIndex = at
     const comment = COMMENT.exec(command)?.[0]
     if (comment) {
-      out.push({ text: "#", at, depth })
+      fill(at, at + comment.length, COMMENTED)
       at += comment.length
+      continue
+    }
+    // `<<<` is a here-string of bash, not a heredoc: neither of its last two `<` starts one.
+    if (command.startsWith("<<", at) && command[at + 2] !== "<" && command[at - 1] !== "<") {
+      HEREDOC.lastIndex = at
+      const found = HEREDOC.exec(command)
+      const lineEnd = found ? command.indexOf("\n", at + found[0].length) : -1
+      if (found && lineEnd >= 0) {
+        const previous = here.at(-1)
+        const shared = previous?.lineEnd === lineEnd
+        const from = shared ? previous.to : lineEnd + 1
+        const delimiter = found[2] ?? found[3] ?? found[5]
+        const lines: string[] = []
+        let to = command.length
+        for (let line = from; line < command.length; ) {
+          const next = command.indexOf("\n", line)
+          const text = command.slice(line, next < 0 ? command.length : next).replace(/\r$/, "")
+          const bare = found[1] ? text.replace(/^\t+/, "") : text
+          if (bare === delimiter) {
+            to = next < 0 ? command.length : next + 1
+            break
+          }
+          lines.push(bare)
+          if (next < 0) break
+          line = next + 1
+        }
+        if (previous && shared) previous.shared = true
+        here.push({ at, end: at + found[0].length, from, to, lineEnd, lines, literal: found[2] !== undefined || found[3] !== undefined || Boolean(found[4]), shared })
+        fill(at + 2, at + found[0].length)
+        at += found[0].length
+        continue
+      }
+    }
+    at++
+  }
+  return { code: code.join(""), here }
+}
+
+/** The operators of a command and where they are. Undefined when a string is left open: then nothing can be said. */
+function marks(command: string) {
+  const scanned = scan(command)
+  if (!scanned) return
+  const out: Mark[] = []
+  let depth = 0
+  for (let at = 0; at < scanned.code.length; ) {
+    const char = scanned.code[at]
+    if (char === COMMENTED) {
+      out.push({ text: "#", at, depth })
+      while (scanned.code[at] === COMMENTED) at++
       continue
     }
     if ("([{".includes(char)) depth++
     if (")]}".includes(char)) depth = Math.max(0, depth - 1)
-    const operator = OPERATORS.find((item) => command.startsWith(item, at))
+    const operator = OPERATORS.find((item) => scanned.code.startsWith(item, at))
     if (operator) out.push({ text: operator, at, depth })
     at += operator?.length ?? 1
   }
@@ -147,6 +224,62 @@ function detached(statement: string) {
   ].join(" ")
 }
 
+// Where a statement of a line ends. `&&` is turned into conditions by `chain`, after this.
+const STATEMENT_END = /[;\n]|&&|\|\|/g
+const TARGET = String.raw`"[^"\n]*"|'[^'\n]*'|[^\s|;&<>'"$\`()*?~]+`
+const WRITE = new RegExp(String.raw`^cat\s*(>>?)\s*(${TARGET})$`)
+const PIPE = /^(?:cat)?\s*(?:\|\s*([\s\S]*))?$/
+// A program that reads its input: a name with its arguments, and nothing of a compound statement of bash around it
+// (`do`, `then`, a subshell, an assignment), which PowerShell would not take after a pipe.
+// Read on the command with its strings blanked out, so that what a quoted argument holds does not count; `&` is
+// PowerShell's way to run a program named by a path.
+const PROGRAM = /^(?:&\s*)?(?!(?:do|done|then|else|elif|fi|for|while|until|if|case|esac)\b)[\w./\\:-]+(?:\s+[^\s()={}$`;&|][^()={}$`;&|]*)?$/
+
+/** The statement of `command` that holds `at`: where it starts and ends, a separator inside a string not counting. */
+function extent(command: string, at: number) {
+  const code = scan(command)?.code ?? command
+  const before = [...code.slice(0, at).matchAll(STATEMENT_END)].at(-1)
+  const next = code.slice(at).search(STATEMENT_END)
+  return { start: before ? before.index + before[0].length : 0, end: next < 0 ? command.length : at + next }
+}
+
+const marker = (index: number) => `__mango_heredoc_${index}__`
+
+/**
+ * Whether PowerShell can have this heredoc as a here-string: `cat > file`, `cat >> file`, `cat | program`, a program
+ * that reads its input. Not one that bash would expand (`$name`, a backtick or a backslash in a body whose delimiter
+ * has no quotes), not two on a line, not a body with a line PowerShell would take for the end of the here-string.
+ */
+function rewritable(command: string, item: Here, all: Here[]) {
+  if (item.shared || item.lines.some((line) => line.startsWith("'@"))) return false
+  if (!item.literal && item.lines.some((line) => /[$`\\]/.test(line))) return false
+  const around = extent(command, item.at)
+  // The body of a heredoc before this one holds no separator for `extent`: its statement starts after that body at the latest.
+  const start = Math.max(around.start, all.filter((other) => other.to <= item.at).at(-1)?.to ?? 0)
+  const slice = (text: string) => (text.slice(start, item.at) + text.slice(item.end, around.end)).trim()
+  const head = slice(command)
+  return WRITE.test(head) || PIPE.test(head) || (!/^cat\b/.test(head) && PROGRAM.test(slice(scan(command)?.code ?? command)))
+}
+
+/** The statement of heredoc `index`, whose marker is in `command`, as PowerShell does its job: a file written, or text piped. */
+function herestring(command: string, item: Here, index: number) {
+  const around = extent(command, command.indexOf(marker(index)))
+  const text = command.slice(around.start, around.end)
+  const head = text.replace(marker(index), "").trim()
+  // A file takes the text and a last newline, like bash's; a program takes it as a line, to which PowerShell adds the newline.
+  const content = (newline: boolean) => `@'\n${item.lines.join("\n")}${newline && item.lines.length > 0 ? "\n" : ""}\n'@`
+  const file = WRITE.exec(head)
+  const piped = PIPE.exec(head)
+  const instead = file
+    ? `[IO.File]::${file[1] === ">>" ? "Append" : "Write"}AllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(${/^["']/.test(file[2]) ? file[2] : `'${file[2]}'`}), ${content(true)})`
+    : piped
+      ? piped[1]
+        ? `${content(false)} | ${piped[1]}`
+        : content(false)
+      : `${content(false)} | ${head}`
+  return command.slice(0, around.start) + /^\s*/.exec(text)![0] + instead + command.slice(around.end)
+}
+
 // Where a Unix path in a command starts when it names a folder of a disk. A command also carries the paths of a site
 // (`fetch('/api/items')` in a script): those are left alone, so only these beginnings and the project's name count.
 const UNIX_FOLDERS = new Set(["home", "tmp", "root", "workspace", "mnt", "var", "usr", "etc", "opt"])
@@ -159,11 +292,19 @@ const UNIX_FOLDERS = new Set(["home", "tmp", "root", "workspace", "mnt", "var", 
 export function adapt(input: { command: string; directory: string; missing: (name: string) => boolean }) {
   const moved: string[] = []
   const project = path.win32.basename(input.directory).toLowerCase()
-  const pathed = input.command
+  // The text of a heredoc is not a command: it leaves for the here-string it becomes, and its place is a marker.
+  const all = scan(input.command)?.here ?? []
+  const heredocs = all.filter((item) => rewritable(input.command, item, all))
+  const lifted = heredocs.reduceRight(
+    (text, item, index) => text.slice(0, item.at) + ` ${marker(index)}` + text.slice(item.end, item.from) + text.slice(item.to),
+    input.command,
+  )
+  const [source, here] = marks(lifted) ? [lifted, heredocs] : [input.command, []]
+  const pathed = source
     .replace(/(\d|&)?>\s*\/dev\/null\b/g, (_, stream?: string) => `${stream === "&" ? "*" : (stream ?? "")}>$null`)
     .replace(/(?<![\w.:/\\-])\/dev\/null\b/g, "NUL")
     .replace(/(?<=^|[\s'"(])\/(?=[A-Za-z]:[\\/])/g, "")
-    .replace(/(?<=^|[\s'"(])\/[\w.-]+(?:\/[\w.@%+-]*)*/g, (token) => {
+    .replace(/(?<=^|[\s'"(])\/[\w.-]+(?:\/[\w.@%+-]*)*/g, (token: string, offset: number, whole: string) => {
       // Git Bash writes a drive as a folder: /c/Users/name
       const drive = /^\/([A-Za-z])\/((?:[^/]+\/)+[^/]*)$/.exec(token)
       if (drive) return `${drive[1].toUpperCase()}:/${drive[2]}`
@@ -173,7 +314,9 @@ export function adapt(input: { command: string; directory: string; missing: (nam
       const located = ProjectPath.locate(token, input.directory, "win32")
       if (!located.note) return token
       moved.push(token)
-      return located.path.replaceAll("\\", "/")
+      const found = located.path.replaceAll("\\", "/")
+      // A project folder with a space stays one word, unless the model had already put the path in quotes.
+      return found.includes(" ") && !/['"]/.test(whole[offset - 1] ?? "") ? `"${found}"` : found
     })
 
   const found = marks(pathed)
@@ -194,7 +337,7 @@ export function adapt(input: { command: string; directory: string; missing: (nam
   const edges = [0, ...cuts.flatMap((cut) => [cut.at, cut.at + cut.text.length]), renamed.length]
   const pieces = edges.slice(1).map((end, index) => renamed.slice(edges[index], end))
   const left = pieces.map((piece) => (/[^&]&\s*$/.test(piece) ? (detached(piece) ?? piece) : piece))
-  const command = left.join("")
+  const command = here.reduceRight((text, item, index) => herestring(text, item, index), left.join(""))
   const jobs = left.some((piece) => /[^&]&\s*$/.test(piece))
 
   return {

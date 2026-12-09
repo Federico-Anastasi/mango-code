@@ -35,6 +35,14 @@ const CHOICES_FILE: &str = "team.json";
 /// How long the check of a key waits for OpenRouter.
 const KEY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The key given for the server at `base_url`, the address the Team's models use: the Team works with it when it has no
+/// key of its own. `read` gives a credential by name.
+pub fn server_key(servers: &crate::servers::Servers, base_url: &str, read: impl Fn(&str) -> Result<Option<String>>) -> Result<Option<String>> {
+    let wanted = base_url.trim_end_matches('/');
+    let Some(server) = servers.list.iter().find(|s| s.key && s.url.trim_end_matches('/') == wanted) else { return Ok(None) };
+    Ok(read(&server.credential())?.filter(|k| !k.trim().is_empty()))
+}
+
 /// The catalog key of the Team's models until the user chooses others.
 const DEFAULT_MODEL: &str = "deepseek";
 
@@ -225,6 +233,29 @@ pub fn openrouter_models(team: &TeamInputs, base: &Value) -> Value {
 mod tests {
     use super::*;
     use crate::servers::tests::fake;
+
+    fn server(id: &str, url: &str, key: bool) -> crate::servers::Server {
+        crate::servers::Server { id: id.into(), url: url.into(), key, models: vec![], context: None }
+    }
+
+    #[test]
+    fn the_key_given_for_the_openrouter_server_is_the_teams_when_it_has_none_of_its_own() {
+        let base = "https://openrouter.ai/api/v1";
+        let servers = crate::servers::Servers {
+            list: vec![server("server-1", "https://api.example.com/v1", true), server("server-2", "https://openrouter.ai/api/v1/", true)],
+            ..Default::default()
+        };
+        let read = |name: &str| Ok(Some(format!("key of {name}")));
+        // the server's whose address is the one the Team's models use
+        assert_eq!(server_key(&servers, base, read).unwrap(), Some("key of MANGO_SERVER_KEY_SERVER_2".into()));
+        // another server's key is not the Team's, a server without a key gives none, and a key gone from the Manager is none
+        assert_eq!(server_key(&servers, "https://other.example.com/v1", read).unwrap(), None);
+        let free = crate::servers::Servers { list: vec![server("server-1", base, false)], ..Default::default() };
+        assert_eq!(server_key(&free, base, read).unwrap(), None);
+        assert_eq!(server_key(&servers, base, |_| Ok(None)).unwrap(), None);
+        assert_eq!(server_key(&servers, base, |_| Ok(Some(" ".into()))).unwrap(), None);
+        assert!(server_key(&servers, base, |_| Err(anyhow::anyhow!("the Manager does not answer"))).is_err());
+    }
 
     #[test]
     fn a_key_openrouter_refuses_is_not_saved_and_one_it_takes_or_cannot_judge_is() {

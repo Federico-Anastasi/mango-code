@@ -20,9 +20,6 @@ Provide concise title/description and keep body focused.
 ### Behavior
 - Intended to be rendered via \`useDialog().show\`.
 
-### Accessibility
-- TODO: confirm focus trapping and aria attributes from Kobalte Dialog.
-
 ### Theming/tokens
 - Uses \`data-component="dialog"\` and slot attributes.
 

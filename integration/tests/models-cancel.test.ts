@@ -1,49 +1,27 @@
 // A move of the models folder that is cancelled while it runs gives everything back: the engine loads its model again, the
 // download that was held goes on to its end, the folder stays the one it was and no journal is left behind. From the app's
 // real window through the bridge's `modelsDir` commands; the download is real, from a local server standing in for Hugging Face
-// (`MANGO_HF_URL`), served slowly. Fake engine, no GPU. Run under off-screen:
+// (`MANGO_HF_URL`), which holds the file halfway until the test lets it go. Fake engine, no GPU. Run under off-screen:
 // `off-screen bun test --cwd integration tests/models-cancel.test.ts`, after `cargo build -p mango-code -p engine` in app/.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
-import http from "node:http";
-import net from "node:net";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { modelServer, start, waitUntil, type Environment } from "./environment";
 
 const MIB = 1024 * 1024;
 const bytes = Uint8Array.from({ length: 6 * MIB }, (_, i) => (i * 31 + 2) % 251);
 const files = { second: { size: bytes.length, sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") } };
 
-const server = http.createServer((req, res) => {
-  if (req.url !== "/test/second/resolve/main/second.gguf") return void res.writeHead(404).end("not there");
-  res.writeHead(200, { "Content-Length": bytes.length });
-  // About 1.3 MiB a second: the download is still running when the move begins.
-  (async () => {
-    for (let i = 0; i < bytes.length && !res.destroyed; i += 64 * 1024) {
-      res.write(bytes.subarray(i, i + 64 * 1024));
-      await Bun.sleep(50);
-    }
-    res.end();
-  })();
-});
-await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-const base = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+// The file waits at its first half until the test says the move is over.
+const site = await modelServer({ "second.gguf": bytes });
 
 let env: Environment;
 let p: Page;
 
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8"));
 const serviceFile = () => path.join(env.data, "service.json");
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 90_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
 
 /** A command of the bridge's `modelsDir`: what it answered as JSON, or "rejected" and what it was rejected with. */
 const dir = (call: string) => p.evaluate(`window.__MANGO_DESKTOP__.modelsDir.${call}.then((v) => JSON.stringify(v ?? null), (e) => "rejected " + JSON.stringify(e))`) as Promise<string>;
@@ -54,7 +32,7 @@ const downloads = async () => ((await (await fetch(`${env.engine}/control/state`
 const engineStarts = () => (fs.existsSync(env.engineLog) ? fs.readFileSync(env.engineLog, "utf8").split("\n").filter(Boolean).length : 0);
 
 beforeAll(async () => {
-  env = await start([{ text: "Here I am." }], { window: true, freeModelsFolder: true, otherModels: ["second"], files, env: { MANGO_HF_URL: base } });
+  env = await start([{ text: "Here I am." }], { window: true, freeModelsFolder: true, otherModels: ["second"], files, env: { MANGO_HF_URL: site.base } });
   p = await windowPage(env.cdp!, env.agent, 120_000);
   await waitUntil(() => p.evaluate(`location.href === ${JSON.stringify(env.agent + "/")}`), "the window on the home");
   // The file of the second model the environment wrote is a stub of another size: the model is downloaded in full.
@@ -64,7 +42,7 @@ beforeAll(async () => {
 afterAll(() => {
   p?.close();
   env?.close();
-  server.close();
+  site.close();
 });
 
 test("a move cancelled while it runs gives the engine and the downloads back, and leaves the folder as it was", async () => {
@@ -80,6 +58,7 @@ test("a move cancelled while it runs gives the engine and the downloads back, an
 
   await waitUntil(running, "the model loaded again");
   expect(engineStarts(), "the engine started again").toBeGreaterThan(before);
+  site.release();
   await waitUntil(() => fs.existsSync(path.join(env.modelsDir, "second.gguf")) && fs.statSync(path.join(env.modelsDir, "second.gguf")).size === bytes.length, "the download finished", 60_000);
   expect(fs.statSync(path.join(env.modelsDir, "second.gguf")).size).toBe(bytes.length);
 

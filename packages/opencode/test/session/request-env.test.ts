@@ -47,12 +47,14 @@ const prepareWith = (input: {
   plugin?: Plugin.Interface
   providerID?: string
   parentSessionID?: string
+  small?: boolean
 }) =>
   Effect.runPromise(
     LLMRequestPrep.prepare({
       user: { id: "msg_user", sessionID: "ses_1", role: "user", time: { created: 1 }, agent: "build", model: { providerID: "mango", modelID: "qwen" } },
       sessionID: "ses_1",
       parentSessionID: input.parentSessionID,
+      small: input.small,
       model: { ...model, providerID: input.providerID ?? "mango" },
       agent: { name: "build", mode: "primary", options: {}, permission: [], prompt: "You are an agent." },
       system: input.system ?? ["Stable instructions."],
@@ -125,13 +127,21 @@ describe("the stable part of the system prompt, for the engine", () => {
   test("a model that is not the app's has no such header", async () => {
     const result = await prepareWith({ env, providerID: "openai" })
     expect(result.headers["X-Mango-Stable-Prompt"]).toBeUndefined()
+    expect(result.headers["X-Mango-Conversation"]).toBeUndefined()
   })
 })
 
 describe("the headers of a request", () => {
-  test("to the app's engine, nothing says which session it is or which program sends it", async () => {
+  test("to the app's engine, they say which conversation it is (the session) and nothing of which program sends it", async () => {
     const result = await prepareWith({ env: [], parentSessionID: "ses_0" })
-    expect(Object.keys(result.headers).map((name) => name.toLowerCase())).toEqual(["x-mango-stable-prompt"])
+    expect(Object.keys(result.headers).map((name) => name.toLowerCase()).sort()).toEqual(["x-mango-conversation", "x-mango-stable-prompt"])
+    expect(result.headers["X-Mango-Conversation"]).toBe("ses_1")
+  })
+
+  test("to the app's engine, a request that is not a turn of the conversation (a title, a rewrite) does not say which one it is", async () => {
+    const result = await prepareWith({ env: [], small: true })
+    expect(result.headers["X-Mango-Conversation"]).toBeUndefined()
+    expect(result.headers["X-Mango-Stable-Prompt"]).toBeDefined()
   })
 
   test("to another provider, they say which session it is", async () => {

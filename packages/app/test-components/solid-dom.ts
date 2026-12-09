@@ -12,8 +12,8 @@ const stripTypes = new Bun.Transpiler({ loader: "ts", trimUnusedImports: true })
 plugin({
   name: "solid-dom",
   setup(build) {
-    build.onLoad({ filter: /\.[jt]sx$/ }, async (args) => {
-      const out = await babel.transformAsync(await Bun.file(args.path).text(), {
+    build.onLoad({ filter: /\.[jt]sx(\?.*)?$/ }, async (args) => {
+      const out = await babel.transformAsync(await Bun.file(args.path.replace(/\?.*$/, "")).text(), {
         filename: args.path,
         babelrc: false,
         configFile: false,

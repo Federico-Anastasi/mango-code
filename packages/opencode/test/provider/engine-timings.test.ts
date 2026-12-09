@@ -1,13 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { announceSpeed } from "@/provider/engine-speed-changes"
+import { enqueueEngineRequest } from "@/provider/engine-queue"
 import {
   engineIsRemote,
   engineTimingsExtractor,
   engineWait,
   liveTimings,
-  parseReading,
+  parseProgress,
   parseTimings,
   parseWait,
-  readingProgress,
+  readingNow,
   savedTimings,
   setEngineOrigin,
   withPrefixRead,
@@ -80,10 +82,15 @@ describe("engine timings", () => {
     expect(extractor.buildMetadata()).toBeUndefined()
   })
 
-  test("a stream that has been silent too long is no longer live", () => {
+  test("each change of the numbers is announced, and a stream that ends says so", () => {
+    let announced = 0
+    const stop = announceSpeed(async () => ++announced, () => {})
     const extractor = engineTimingsExtractor("mango").createStreamExtractor()
+    extractor.processChunk({ choices: [] })
+    expect(announced).toBe(0)
     extractor.processChunk(final)
-    expect(liveTimings(Date.now() + 10_000)).toBeUndefined()
+    expect(announced).toBe(1)
+    stop()
   })
 
   test("non-streaming response", async () => {
@@ -94,64 +101,85 @@ describe("engine timings", () => {
   })
 })
 
-describe("prompt prefill", () => {
-  const slot = (extra: Record<string, unknown>) => ({
-    id: 0,
-    state: 0,
-    is_processing: true,
-    n_prompt_tokens: 72000,
-    n_past_prompt: 31000,
-    n_prompt_tokens_cache: 0,
-    t_prompt_ms: 50000,
-    ...extra,
+describe("the announcement of the speed", () => {
+  test("a change is told at once, and the changes of the next 250 ms are told together after it", async () => {
+    const told: unknown[] = []
+    const stop = announceSpeed(async () => told.length, (snapshot) => told.push(snapshot))
+    const extractor = engineTimingsExtractor("mango").createStreamExtractor()
+    for (let i = 0; i < 10; i++) extractor.processChunk(final)
+    await Bun.sleep(50)
+    expect(told).toEqual([0])
+    await Bun.sleep(300)
+    expect(told).toEqual([0, 1])
+    await Bun.sleep(300)
+    expect(told).toEqual([0, 1])
+    stop()
   })
 
+  test("a look that answers late is not told after a newer one, and a look that fails is not told", async () => {
+    const told: unknown[] = []
+    const answers = [() => Bun.sleep(400).then(() => "old"), async () => "new", () => Promise.reject(new Error("no database")), async () => "last"]
+    let asked = 0
+    const stop = announceSpeed(() => (answers[asked++] ?? answers[3]!)(), (snapshot) => told.push(snapshot))
+    const extractor = engineTimingsExtractor("mango").createStreamExtractor()
+    extractor.processChunk(final)
+    await Bun.sleep(20)
+    extractor.processChunk(final)
+    await Bun.sleep(300)
+    expect(told).toEqual(["new"])
+    await Bun.sleep(200)
+    expect(told).toEqual(["new"])
+    extractor.processChunk(final)
+    await Bun.sleep(300)
+    extractor.processChunk(final)
+    await Bun.sleep(300)
+    expect(told).toEqual(["new", "last"])
+    extractor.buildMetadata()
+    stop()
+  })
+})
+
+describe("prompt prefill", () => {
+  const progress = (extra: Record<string, unknown>) => ({ total: 72000, cache: 0, processed: 31000, time_ms: 50000, ...extra })
+
   test("reads the tokens done and to do, not counting the part already in cache", () => {
-    expect(parseReading([slot({})])).toEqual({ doneTokens: 31000, totalTokens: 72000, ms: 50000 })
-    expect(parseReading([slot({ n_prompt_tokens_cache: 70000, n_past_prompt: 70400, n_prompt_tokens: 70600 })])).toEqual({
+    expect(parseProgress(progress({}))).toEqual({ doneTokens: 31000, totalTokens: 72000, ms: 50000 })
+    expect(parseProgress(progress({ cache: 70000, processed: 70400, total: 70600 }))).toEqual({
       doneTokens: 400,
       totalTokens: 600,
       ms: 50000,
     })
   })
 
-  test("no prefill if the slot is idle, if it has finished reading or if data is missing", () => {
-    expect(parseReading([slot({ is_processing: false })])).toBeUndefined()
-    expect(parseReading([slot({ n_past_prompt: 72000 })])).toBeUndefined()
-    expect(parseReading([{ id: 0, state: 1 }])).toBeUndefined()
-    expect(parseReading({ error: "x" })).toBeUndefined()
-    expect(parseReading([])).toBeUndefined()
-  })
-})
-
-describe("engine wait", () => {
-  const engine = (extra: Record<string, unknown>) => ({ phase: "running", name: "Qwen3.6-35B-A3B", loans: [], ...extra })
-
-  test("GPUs on loan: who has them and since when", () => {
-    const loan = { gpus: null, pid: 4242, who: "Video Editor", since: "2026-11-05T12:11:00+01:00" }
-    expect(parseWait(engine({ phase: "released", loans: [loan] }))).toEqual({
-      kind: "cards",
-      who: "Video Editor",
-      since: "2026-11-05T12:11:00+01:00",
-    })
-    expect(parseWait(engine({ phase: "releasing", loans: [loan] }))?.kind).toBe("cards")
-    // a loan without the name of who asked for it, or no loans (the model does not fit on the remaining GPUs)
-    expect(parseWait(engine({ phase: "released", loans: [{ ...loan, who: "" }] }))).toEqual({
-      kind: "cards",
-      since: "2026-11-05T12:11:00+01:00",
-    })
-    expect(parseWait(engine({ phase: "released" }))).toEqual({ kind: "cards" })
+  test("no prefill once it has finished reading or if data is missing", () => {
+    expect(parseProgress(progress({ processed: 72000 }))).toBeUndefined()
+    expect(parseProgress({ total: 10 })).toBeUndefined()
+    expect(parseProgress(undefined)).toBeUndefined()
   })
 
-  test("model loading", () => {
-    expect(parseWait(engine({ phase: "starting", name: null, model: "3.6" }))).toEqual({ kind: "loading" })
+  test("the stream tells how far the reading is, announces it, and the first token ends it", () => {
+    let announced = 0
+    const stop = announceSpeed(async () => ++announced, () => {})
+    const extractor = engineTimingsExtractor("mango").createStreamExtractor()
+    extractor.processChunk({ choices: [], prompt_progress: progress({}) })
+    expect(readingNow()).toEqual({ doneTokens: 31000, totalTokens: 72000, ms: 50000 })
+    expect(announced).toBe(1)
+    extractor.processChunk(final)
+    expect(readingNow()).toBeUndefined()
+    extractor.buildMetadata()
+    stop()
   })
-
-  test("engine on, or a response that is not the manager's: no wait", () => {
-    expect(parseWait(engine({}))).toBeUndefined()
-    expect(parseWait({ error: "x" })).toBeUndefined()
-    expect(parseWait(undefined)).toBeUndefined()
-  })
+  test("a reading that waits long between two parts (a processor) stays shown until its request ends", async () => {
+    const done = enqueueEngineRequest("ses_slow")
+    const extractor = engineTimingsExtractor("mango").createStreamExtractor()
+    extractor.processChunk({ choices: [], prompt_progress: progress({}) })
+    await Bun.sleep(5300)
+    expect(readingNow()).toEqual({ doneTokens: 31000, totalTokens: 72000, ms: 50000 })
+    // a stream cut without its end (stopped, crashed) leaves the queue: its numbers go with it
+    done()
+    expect(readingNow()).toBeUndefined()
+    expect(liveTimings()).toBeUndefined()
+  }, 10_000)
 })
 
 describe("the engine of another PC", () => {
@@ -166,7 +194,7 @@ describe("the engine of another PC", () => {
         const path = new URL(req.url).pathname
         seen[path] = req.headers.get("authorization")
         if (path === "/engine") return Response.json({ phase: "starting" })
-        return Response.json([{ is_processing: true, n_prompt_tokens: 100, n_past_prompt: 40, n_prompt_tokens_cache: 0, t_prompt_ms: 900 }])
+        return new Response("not found", { status: 404 })
       },
     })
     setEngineOrigin(`http://127.0.0.1:${manager.port}/v1`)
@@ -177,17 +205,15 @@ describe("the engine of another PC", () => {
     manager.stop(true)
   })
 
-  test("the two reads of the manager carry the key when the engine is another PC's, and nothing on this PC", async () => {
+  test("the read of the manager carries the key when the engine is another PC's, and nothing on this PC", async () => {
     delete process.env.MANGO_ENGINE_KEY
     expect(engineIsRemote()).toBe(false)
     expect(await engineWait()).toEqual({ kind: "loading" })
-    expect(await readingProgress()).toBeDefined()
-    expect(seen).toEqual({ "/engine": null, "/slots": null })
+    expect(seen).toEqual({ "/engine": null })
 
     process.env.MANGO_ENGINE_KEY = KEY
     expect(engineIsRemote()).toBe(true)
     expect(await engineWait()).toEqual({ kind: "loading" })
-    expect(await readingProgress()).toEqual({ doneTokens: 40, totalTokens: 100, ms: 900 })
-    expect(seen).toEqual({ "/engine": `Bearer ${KEY}`, "/slots": `Bearer ${KEY}` })
+    expect(seen).toEqual({ "/engine": `Bearer ${KEY}` })
   })
 })

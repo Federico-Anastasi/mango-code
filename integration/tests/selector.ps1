@@ -2,13 +2,15 @@ param(
     [Parameter(Mandatory = $true)][int]$ProcessId,
     [string]$Path = "",
     [switch]$Cancel,
+    [switch]$Rect,
     [int]$Wait = 30
 )
 
 # Answers the Windows dialog opened by process $ProcessId (the tests' app, never another one).
 # Folder picker: writes the path in the "Folder" field and presses "Select folder", or presses "Cancel".
 # Message (without -Path): writes its text and presses "OK". Writes to the terminal the window title and the text of
-# the button pressed; exits with 1 if the window does not appear.
+# the button pressed; exits with 1 if the window does not appear. With -Rect it only writes where the dialog and the
+# process's main window are ("dialog: L T R B", "window: L T R B", in physical pixels) and leaves the dialog open.
 Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
@@ -22,6 +24,24 @@ public static class Picker {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  public struct RECT { public int L, T, R, B; }
+  public static string Where(IntPtr h) { RECT r; GetWindowRect(h, out r); return r.L + " " + r.T + " " + r.R + " " + r.B; }
+  /// The biggest visible top-level window of the process that is not a dialog: the app's window.
+  public static IntPtr AppWindow(uint pid) {
+    IntPtr found = IntPtr.Zero; long best = 0;
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p != pid || !IsWindowVisible(h) || ClassOf(h) == "#32770") return true;
+      RECT r; GetWindowRect(h, out r);
+      long area = (long)(r.R - r.L) * (r.B - r.T);
+      if (area > best) { best = area; found = h; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
   [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, string l);
   [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
@@ -76,6 +96,12 @@ while ($d -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline) {
 if ($d -eq [IntPtr]::Zero) { Write-Output "picker did not appear"; exit 1 }
 Start-Sleep -Milliseconds 700
 Write-Output ("picker: " + [Picker]::Title($d))
+if ($Rect) {
+    [Picker]::SetProcessDPIAware() | Out-Null
+    Write-Output ("dialog: " + [Picker]::Where($d))
+    Write-Output ("window: " + [Picker]::Where([Picker]::AppWindow([uint32]$ProcessId)))
+    exit 0
+}
 if ($Path -ne "" -or $Cancel) {
     Write-Output ("pressed: " + [Picker]::Press($d, $Path, [bool]$Cancel))
     exit 0

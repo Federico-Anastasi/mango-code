@@ -9,14 +9,8 @@ import type { DraftStore } from "@/utils/draft-store"
 import type { ProjectFiles } from "@opencode-ai/session-ui/context"
 
 type PickerPaths = string | string[] | null
-type OpenDirectoryPickerOptions = { title?: string; multiple?: boolean }
-type OpenAttachmentPickerOptions = {
-  title?: string
-  multiple?: boolean
-  accept?: string[]
-  extensions?: string[]
-  defaultPath?: string
-}
+/** `directory`: the folder the picker opens at. */
+type OpenDirectoryPickerOptions = { title?: string; multiple?: boolean; directory?: string }
 type SaveFilePickerOptions = { title?: string; defaultPath?: string }
 type PlatformName = "web" | "desktop"
 type DesktopOS = "macos" | "windows" | "linux"
@@ -51,14 +45,11 @@ type PlatformBase = {
   /** Send a system notification */
   notify(title: string, description?: string, onClick?: () => void): Promise<void>
 
-  /** Open a native attachment picker and read selected files sequentially (desktop only) */
-  openAttachmentPickerDialog?(
-    opts: OpenAttachmentPickerOptions,
-    onFile: (file: File) => Promise<unknown>,
-  ): Promise<void>
-
   /** Native folder picker of the Mango Code desktop app, available to the web UI through its bridge */
   pickNativeDirectories?(opts?: OpenDirectoryPickerOptions): Promise<PickerPaths>
+
+  /** Native file picker for what a message takes, several files; `null` if cancelled (Mango Code desktop bridge only) */
+  pickNativeFiles?(opts: { title: string; extensions: string[] }): Promise<File[] | null>
 
   /** Where new projects go unless another folder is chosen (Mango Code desktop bridge only) */
   projectsFolder?(): Promise<string>

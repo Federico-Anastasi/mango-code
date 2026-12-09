@@ -18,7 +18,7 @@ import { useModels } from "@/context/models"
 import { type ImageRewriter, useSettings } from "@/context/settings"
 import { MANGO_PROVIDER } from "@/utils/model-info"
 import { offeredWriters } from "@/utils/mango-picture"
-import { offered, type ImageModelEntry } from "@/utils/mango-state"
+import { startable, type ImageModelEntry } from "@/utils/mango-state"
 import { SettingsRowV2 } from "../settings-v2/parts/row"
 import { type createCommands, useControl } from "./control"
 import { removeLines } from "./lines"
@@ -99,8 +99,17 @@ const ImageModelRow: Component<RowProps> = (props) => {
           <Tag variant="ready">{language.t("settings.models.inUse")}</Tag>
         </Show>
       </span>
-      <Show when={props.model.about}>
-        <span class="settings-page-row-line">{props.model.about}</span>
+      <Show
+        when={props.model.weightsOnDisk && !props.model.present}
+        fallback={
+          <Show when={props.model.about}>
+            <span class="settings-page-row-line">{props.model.about}</span>
+          </Show>
+        }
+      >
+        <span class="settings-page-row-line" data-slot="settings-model-engine-missing">
+          {language.t("settings.models.engineMissing")}
+        </span>
       </Show>
       <Show when={!props.model.present && props.error}>
         {(message) => (
@@ -150,7 +159,10 @@ const ImageModelRow: Component<RowProps> = (props) => {
                     onClick={() => void props.run(() => models()?.download([props.model.key]))}
                     data-action="settings-image-download"
                   >
-                    {language.t("settings.models.download.action", { size: size() })}
+                    {language.t(
+                      props.model.weightsOnDisk ? "settings.models.download.engine" : "settings.models.download.action",
+                      { size: size() },
+                    )}
                   </ButtonV2>
                 }
               >
@@ -263,7 +275,7 @@ const RewriterSelect: Component = () => {
     { value: "auto", label: language.t("settings.images.rewriter.auto"), model: null, recommended: false },
     ...offeredWriters(models.list(), {
       visible: models.visible,
-      onDisk: (id) => offered(mango.state(), mango.catalog(), id),
+      onDisk: (id) => startable(mango.state(), mango.catalog(), id),
     }).map((item) => ({
       value: `${item.provider.id}:${item.id}`,
       label: item.name,

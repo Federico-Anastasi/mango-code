@@ -22,6 +22,8 @@ export type Files = {
   vision: boolean
   /** Whether a place outside the project may be read, or written. */
   reach(whole: string, how: "read" | "write"): boolean
+  /** Writes a file of the project through `write`, keeping a copy of it before and after, for the undo. */
+  backup(whole: string, write: () => Promise<void>): Promise<void>
 }
 
 const UNREAD = /\.(docx|xlsx|pptx)$/i
@@ -270,7 +272,7 @@ export async function write(
   const what = await kind(at.whole)
   if (what === "folder") return no(`${at.shown} is a folder.`)
   await fs.mkdir(path.dirname(at.whole), { recursive: true })
-  await fs.writeFile(at.whole, a.content)
+  await files.backup(at.whole, () => fs.writeFile(at.whole, a.content))
   const lines = linesOf(a.content).length
   return { ...ok(`Written ${at.shown} (${lines} lines)`), written: { whole: at.whole, shown: at.shown, lines } }
 }
@@ -326,7 +328,7 @@ export async function edit(
     file.text,
   )
   if (next === file.text) return no("Nothing changed: the new text is the same as the old.")
-  await file.save(next)
+  await files.backup(at.whole, () => file.save(next))
   const after = linesOf(next)
   const start = lineOf(found[0].index)
   const from = Math.max(1, start - 2)

@@ -9,6 +9,7 @@ pub mod download;
 pub mod i18n;
 pub mod internet;
 pub mod listener;
+pub mod load_failure;
 pub mod models_dir;
 pub mod network;
 pub mod stragglers;
@@ -18,6 +19,10 @@ pub use engine_build::Build;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+
+/// The opencode agent of the companions of Claude Code (`mango-mcp`): the app configures it, and `mango-mcp` names it in the
+/// messages it sends.
+pub const COMPANION_AGENT: &str = "companion";
 
 /// An error for a non-technical user, with the detail after it.
 pub fn user_error(msg: &str, detail: impl std::fmt::Display) -> anyhow::Error {

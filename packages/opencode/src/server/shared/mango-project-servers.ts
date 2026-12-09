@@ -5,6 +5,7 @@ import path from "node:path"
 import type { InstanceStore } from "@/project/instance-store"
 import { PromptSettings } from "@/session/settings"
 import { tr } from "@/util/mango-language"
+import { replaceFile } from "@/util/replace-file"
 
 // mango-code: the MCP servers of a project's `.mcp.json` start programs, so they start only once the user allowed
 // them (the mango-project plugin, which keeps what it found in the registry under PROJECT_SERVERS_KEY). The approval
@@ -38,7 +39,7 @@ function approve(f: Found) {
   json.mcpApproved = { ...json.mcpApproved, [f.file.toLowerCase()]: f.hash }
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(json, null, 2) + "\n")
-  fs.renameSync(`${file}.tmp`, file)
+  replaceFile(`${file}.tmp`, file)
 }
 
 export function projectServersEffect(

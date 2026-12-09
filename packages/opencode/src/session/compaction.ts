@@ -14,10 +14,11 @@ import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 import { compactionPart, files, isResume, isSummary, isUser, written } from "./compacted"
 import { PromptMeasurement } from "./prompt-measurement"
+import { Truncate } from "@/tool/truncate"
 import type { Result } from "./processor"
 
 import { Effect, Layer, Context } from "effect"
-import { isOverflow as overflow, reserved, SUMMARY_ROOM, SUMMARY_TOKENS } from "./overflow"
+import { isOverflow as overflow, reserved, SUMMARY_ROOM, SUMMARY_TOKENS, windowOf } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -158,14 +159,16 @@ export interface Interface {
     model: Provider.Model
     instruction: string
   }) => Effect.Effect<Message[]>
-  /** The results of the calls of `last` that fit neither in what is left of the context nor in what a summary would
-   *  leave are cut short to the second, the longest first, each with the `cut` text of the harness. Whether it cut. */
+  /** The results of the calls of `last` that do not fit in what is left of the context are cut short to it, the longest
+   *  first, each with the `cut` text of the harness; with `canSummarize` the ones that fit in what a summary would leave
+   *  stay whole, because the summary makes the room. Whether it cut. */
   readonly fitResults: (input: {
     messages: Message[]
     last: SessionV1.Assistant
     model: Provider.Model
     instruction: string
     texts: Record<string, string>
+    canSummarize: boolean
   }) => Effect.Effect<boolean>
   /** Whether the next request, once the summary is asked for, would no longer leave the model room to write it: the
    *  context of the last answer, plus what came after it (the results of its calls, the messages that followed), plus the
@@ -176,6 +179,15 @@ export interface Interface {
     model: Provider.Model
     instruction: string
   }) => Effect.Effect<boolean>
+  /** Whether the last message of the user cannot fit the context whatever a summary removes: what a request cannot do
+   *  without (its system prompt, its tools and that message) is as large as the context. `measured`: what the engine
+   *  said of the request it refused; without it the message alone is weighed against the context. Their sizes, or
+   *  nothing when a summary can make room. */
+  readonly tooLong: (input: {
+    messages: Message[]
+    model: Provider.Model
+    measured?: { tokens: number; context: number }
+  }) => Effect.Effect<{ tokens: number; context: number } | undefined>
   /** The model's answer to the request for a summary is in `message`: it is kept (the tail, the messages of the user, the
    *  files) and the message the model reads after it is written. `stop`: the turn is over (the summary failed, or the
    *  conversation was at its end); `continue`: the work was half way and goes on from the last answer of a tool. */
@@ -190,12 +202,14 @@ export interface Interface {
     /** The project folder: the files are listed from it. */
     project: string
   }) => Effect.Effect<"continue" | "stop">
-  /** Asks for a summary: a message of the user that carries the request, with the settings of the user's last one. */
+  /** Asks for a summary: a message of the user that carries the request, with the settings of the user's last one.
+   *  `loweredTo`: the context of the model, in tokens, when it was lowered below what the conversation needs. */
   readonly create: (input: {
     sessionID: SessionID
     agent: string
     model: { providerID: ProviderV2.ID; modelID: ModelV2.ID; variant?: string }
     auto: boolean
+    loweredTo?: number
   }) => Effect.Effect<void>
 }
 
@@ -210,6 +224,7 @@ const layer = Layer.effect(
     const session = yield* Session.Service
     const events = yield* EventV2Bridge.Service
     const database = yield* Database.Service
+    const truncate = yield* Truncate.Service
 
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: SessionV1.Assistant["tokens"]
@@ -230,7 +245,7 @@ const layer = Layer.effect(
     }) {
       const cfg = yield* config.get()
       if (cfg.compaction?.auto === false) return false
-      const window = input.model.limit.input || input.model.limit.context
+      const window = windowOf(input.model)
       if (!window) return false
       const keep = reserved(cfg, window)
       const used = input.last.tokens
@@ -257,13 +272,38 @@ const layer = Layer.effect(
       return base + (yield* tokens(input.model, text)) + pictures + keep > window
     })
 
+    const tooLong = Effect.fn("SessionCompaction.tooLong")(function* (input: {
+      messages: Message[]
+      model: Provider.Model
+      measured?: { tokens: number; context: number }
+    }) {
+      const context = input.measured?.context ?? windowOf(input.model)
+      const at = input.messages.findLastIndex((message) => message.info.role === "user")
+      const user = input.messages[at]
+      if (!context || !user) return undefined
+      const weigh = weight(input.model)
+      if (input.measured) {
+        // A summary can take away everything but the user's last message: the steps of this turn too, the files read in it.
+        const removable = (yield* Effect.forEach(input.messages.filter((message, i) => i !== at && readable(message)), weigh)).reduce(
+          (sum, size) => sum + size,
+          0,
+        )
+        return input.measured.tokens - removable >= context ? input.measured : undefined
+      }
+      const found = material(user)
+      // a token is never more than a character: a message with fewer characters than the context is not asked of the engine
+      if (found.text.length + found.pictures * PICTURE_TOKENS < context) return undefined
+      const own = yield* weigh(user)
+      return own >= context ? { tokens: own, context } : undefined
+    })
+
     const forSummary = Effect.fn("SessionCompaction.forSummary")(function* (input: {
       messages: Message[]
       last: SessionV1.Assistant
       model: Provider.Model
       instruction: string
     }) {
-      const window = input.model.limit.input || input.model.limit.context
+      const window = windowOf(input.model)
       const answer = input.messages.find((message) => message.info.id === input.last.id)
       if (!window || !answer) return input.messages
       const results = answer.parts.filter(
@@ -299,8 +339,9 @@ const layer = Layer.effect(
       model: Provider.Model
       instruction: string
       texts: Record<string, string>
+      canSummarize: boolean
     }) {
-      const window = input.model.limit.input || input.model.limit.context
+      const window = windowOf(input.model)
       const answer = input.messages.find((message) => message.info.id === input.last.id)
       if (!window || !answer) return false
       const results = answer.parts.filter(
@@ -315,29 +356,38 @@ const layer = Layer.effect(
       const sizes = yield* Effect.forEach(results, (part) => tokens(input.model, part.state.output))
       const total = sizes.reduce((sum, size) => sum + size, 0)
       if (total <= room) return false
-      // What a summary leaves room for: the context less the system prompt and the tools (the smallest request of the
-      // whole conversation: after a summary the messages the model reads have only the latest), the longest summary and
-      // the messages of the user kept. Results that fit there are left whole: the summary makes the room for them.
-      const all = yield* session.messages({ sessionID: input.last.sessionID }).pipe(Effect.orDie)
-      const fixed = Math.min(
-        base,
-        ...all.flatMap((message) =>
-          message.info.role === "assistant" && !message.info.summary && message.info.tokens.input > 0
-            ? [message.info.tokens.input + message.info.tokens.cache.read + message.info.tokens.cache.write]
-            : [],
-        ),
-      )
-      const afterSummary = window - keep - fixed - SUMMARY_TOKENS - tenth(window)
-      if (total <= afterSummary) return false
-      const cap = capOf(sizes, afterSummary)
+      // If a summary can be made, what it leaves room for: the context less the system prompt and the tools (the smallest
+      // request of the whole conversation: after a summary the messages the model reads have only the latest), the longest
+      // summary and the messages of the user kept. Results that fit there are left whole: the summary makes the room.
+      // Right after a summary there is no other: the room left is all there is.
+      const fits = input.canSummarize
+        ? window -
+          keep -
+          Math.min(
+            base,
+            ...(yield* session.messages({ sessionID: input.last.sessionID }).pipe(Effect.orDie)).flatMap((message) =>
+              message.info.role === "assistant" && !message.info.summary && message.info.tokens.input > 0
+                ? [message.info.tokens.input + message.info.tokens.cache.read + message.info.tokens.cache.write]
+                : [],
+            ),
+          ) -
+          SUMMARY_TOKENS -
+          tenth(window)
+        : room
+      if (total <= fits) return false
+      const cap = capOf(sizes, fits)
       const kept = Math.max(CUT_LEAST_TOKENS, (cap ?? 0) - CUT_NOTE_TOKENS)
-      yield* Effect.forEach(results, (part, at) => {
-        const whole = sizes[at]!
-        if (whole <= kept) return Effect.void
-        const note = input.texts.cut.replace("{{whole}}", String(whole)).replace("{{kept}}", String(kept))
-        const output = `${part.state.output.slice(0, Math.floor((part.state.output.length * kept) / whole))}\n\n${note}`
-        return session.updatePart({ ...part, state: { ...part.state, output, metadata: { ...part.state.metadata, cut: { whole, kept } } } })
-      })
+      yield* Effect.forEach(results, (part, at) =>
+        Effect.gen(function* () {
+          const whole = sizes[at]!
+          if (whole <= kept) return
+          // the whole result stays readable: the output of a command cannot always be asked for again
+          const file = yield* truncate.write(part.state.output)
+          const note = input.texts.cut.replace("{{whole}}", String(whole)).replace("{{kept}}", String(kept)).replace("{{file}}", file)
+          const output = `${part.state.output.slice(0, Math.floor((part.state.output.length * kept) / whole))}\n\n${note}`
+          yield* session.updatePart({ ...part, state: { ...part.state, output, metadata: { ...part.state.metadata, cut: { whole, kept } } } })
+        }),
+      )
       yield* Effect.logInfo("compaction: results cut to fit the context", { room, sizes, kept })
       return true
     })
@@ -419,7 +469,7 @@ const layer = Layer.effect(
         input.message.finish === "length" ||
         !answer
 
-      const all = (yield* session.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)).filter(
+      const all = MessageV2.withoutTooLong(yield* session.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)).filter(
         (message) => message.info.id !== input.message.id,
       )
       const asked = all.findIndex((message) => message.info.id === input.parentID)
@@ -431,7 +481,7 @@ const layer = Layer.effect(
 
       const weigh = weight(input.model)
       // on a small context the fixed amounts would fill it again right after the summary: they shrink with it
-      const window = input.model.limit.input || input.model.limit.context
+      const window = windowOf(input.model)
       const tailTokens = window ? Math.min(TAIL_TOKENS, Math.floor(window / 8)) : TAIL_TOKENS
       const usersTokens = tenth(window)
 
@@ -483,12 +533,15 @@ const layer = Layer.effect(
         yield* session.updateMessage(input.message)
       }
       const users = before.slice(0, start ?? before.length).filter(isUser)
-      const latest = yield* fitting(
-        users.slice(1),
-        usersTokens - (users[0] ? yield* weigh(users[0]) : 0),
-        weigh,
-        false,
-      )
+      const rest = users.slice(1)
+      const fitted = yield* fitting(rest, usersTokens - (users[0] ? yield* weigh(users[0]) : 0), weigh, false)
+      // The last thing someone wrote to the conversation (in a Team, the dev's task) stays whole beyond the room of the
+      // user's messages, with what the loop wrote after it: a summary does not carry it, and without it nobody knows what
+      // to go on with. Up to half the context: past that, the request after the summary would not fit again.
+      const newest = rest.findLastIndex((message) => message.parts.some((part) => part.type === "text" && !part.synthetic))
+      const whole = newest >= 0 && rest.length - fitted.length > newest ? rest.slice(newest) : []
+      const wholeTokens = (yield* Effect.forEach(whole, weigh)).reduce((sum, tokens) => sum + tokens, 0)
+      const latest = whole.length > 0 && wholeTokens <= window / 2 ? whole : fitted
       const missing = users.length - Math.min(users.length, 1) - latest.length
       const listed = files(before, input.project)
       const lines = (heading: string, found: string[]) =>
@@ -550,6 +603,7 @@ const layer = Layer.effect(
       agent: string
       model: { providerID: ProviderV2.ID; modelID: ModelV2.ID; variant?: string }
       auto: boolean
+      loweredTo?: number
     }) {
       const user = (yield* session.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)).findLast(isUser)?.info
       const msg = yield* session.updateMessage({
@@ -567,12 +621,14 @@ const layer = Layer.effect(
         sessionID: msg.sessionID,
         type: "compaction",
         auto: input.auto,
+        ...(input.loweredTo ? { lowered_to: input.loweredTo } : {}),
       })
     })
 
     return Service.of({
       isOverflow,
       noRoom,
+      tooLong,
       forSummary,
       fitResults,
       prune,
@@ -585,7 +641,7 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [Config.node, Session.node, EventV2Bridge.node, Database.node],
+  deps: [Config.node, Session.node, EventV2Bridge.node, Database.node, Truncate.node],
 })
 
 export * as SessionCompaction from "./compaction"

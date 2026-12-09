@@ -17,6 +17,7 @@ const entry = (key: string, present: boolean) => ({
   about: "",
   license: null,
   present,
+  weightsOnDisk: present,
   bytes: 0,
   draws: { placement: "gpu" as const, gpus: [] },
 })

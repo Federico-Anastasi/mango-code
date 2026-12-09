@@ -13,10 +13,11 @@
 //! * `POST /engine/model` `{"model": "toq"}` → starts that model; replies when it's ready (422 if the plan refuses it).
 //! * `/control/...` → the app's own routes (`Control`), which the manager only carries: what the app tells and does about
 //!   the models, beyond the engine, and the pictures (`/control/image`, the `images` crate). Without an app behind (the
-//!   tools, the tests) they are not there (404).
+//!   tools, the tests) they are not there (404). A route of theirs may stay open and send events (`Control::events`).
 //!
 //! Forwarding is byte for byte, except the head of the reply (`Connection: close`, and the line a route adds) and a chat
-//! request that lacks the defaults of its model (above), which gets those fields written in. The request goes to the engine with `Connection: close` and the reply returns to
+//! request that lacks the defaults of its model (above), which gets those fields written in, and one of an engine with several slots, which
+//! gets the field that names its slot (`slots`). The request goes to the engine with `Connection: close` and the reply returns to
 //! the client as it arrives (the engine's headers and chunks), piece by piece. A thread watches the client's
 //! socket: if the client closes (the «Stop» button), the connection to the engine is closed at once too, and the
 //! engine cancels the task even while it is reading the prompt, when it has nothing to write yet.
@@ -35,6 +36,7 @@ use serde_json::{json, Value};
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,7 +59,19 @@ const FORWARDED: &[&str] = &["content-type", "accept", "authorization"];
 /// method, a path and a body. They are served on 127.0.0.1 only, never on the port shared with the other PCs.
 pub trait Control: Send + Sync {
     fn handle(&self, method: &str, path: &str, body: &[u8]) -> (u16, Value);
+
+    /// A route that stays open (`GET`): the values that come from the receiver are sent one by one as server-sent events,
+    /// until the client leaves or the sender is dropped. `None` when `path` is not one; an error is the status and the body
+    /// to answer instead.
+    fn events(&self, _path: &str) -> Option<Events> {
+        None
+    }
 }
+
+pub type Events = std::result::Result<std::sync::mpsc::Receiver<Value>, (u16, Value)>;
+
+/// How long an open route stays silent before a comment line is sent: a client that has left is found out by the failed write.
+const KEEP_OPEN: Duration = Duration::from_secs(15);
 
 /// Opens the port on 127.0.0.1 and serves on a thread of its own (one thread per connection).
 pub fn serve(m: EngineManager, port: u16, control: Option<Arc<dyn Control>>) -> Result<()> {
@@ -269,6 +283,9 @@ fn handle(c: TcpStream, m: &EngineManager, net: Option<&Share>, app: Option<&dyn
     if path.starts_with("/control/") {
         return match app {
             Some(app) => {
+                if let (true, Some(events)) = (req.method == "GET", app.events(&path)) {
+                    return stream(&c, events);
+                }
                 let (status, v) = app.handle(&req.method, &path, &req.body);
                 respond(&c, status, v)
             }
@@ -283,46 +300,101 @@ fn handle(c: TcpStream, m: &EngineManager, net: Option<&Share>, app: Option<&dyn
         }
         return respond(&c, status, v);
     }
-    let permit = if path.starts_with("/v1/") && req.method == "POST" {
-        let key = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
-        match req.header(SIDE_REQUEST) {
-            Some(_) => m.acquire_side(key.as_deref()),
-            None => m.acquire(key.as_deref()),
+    // A request that generates is given a slot (`slots`) when the engine has room for it, and waits for its turn with the others;
+    // the system prompt of a new conversation is put in the slot first, and the request names it. When it waits because another
+    // conversation is at work on the engine's one slot, the engine is started again with more slots (`Admission::Restart`): the
+    // permit is given up and the request asks for the engine again.
+    let scheduled = if req.method == "POST" { crate::slots::cap_field(&path) } else { None };
+    let mut defaulted = false;
+    let mut hang_up = None;
+    let (permit, turn, read) = loop {
+        let permit = if path.starts_with("/v1/") && req.method == "POST" {
+            let key = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
+            match req.header(SIDE_REQUEST) {
+                Some(_) => m.acquire_side(key.as_deref()),
+                None => m.acquire(key.as_deref()),
+            }
+        } else {
+            match m.phase() {
+                crate::Phase::Running => m.acquire(None),
+                f => return respond(&c, 503, error(&tr!("il motore non è acceso ({f:?})", "the engine is not running ({f:?})"))),
+            }
+        };
+        let permit = match permit {
+            Ok(u) => u,
+            // A model that doesn't start as it is must not be retried, and the agent retries 5xx: 422, with the sentence that explains it
+            // (the conversation shows it: the technical detail stays in the state, behind «Technical details»).
+            Err(e) => return respond(&c, if crate::not_to_retry(&e) { 422 } else { 503 }, error(&mango_common::without_detail(&format!("{e:#}")))),
+        };
+        let chat = path == "/v1/chat/completions";
+        if chat && !std::mem::replace(&mut defaulted, true) {
+            req.body = m.with_request_defaults(&permit.key, std::mem::take(&mut req.body));
         }
-    } else {
-        match m.phase() {
-            crate::Phase::Running => m.acquire(None),
-            f => return respond(&c, 503, error(&tr!("il motore non è acceso ({f:?})", "the engine is not running ({f:?})"))),
+        let Some(slots) = permit.slots.clone() else { break (permit, None, None) };
+        // Whoever waits for a slot is watched on a copy of the socket, which keeps the connection open: it is closed at the end.
+        hang_up.get_or_insert_with(|| HangUp(&c));
+        let Some(field) = scheduled else { break (permit, None, None) };
+        let mut who = slots.who(req.header(crate::prefix::CONVERSATION), &req.body);
+        if chat {
+            slots.count(&mut who, &permit.url, &req.body);
         }
-    };
-    let permit = match permit {
-        Ok(u) => u,
-        // A model that doesn't start as it is must not be retried, and the agent retries 5xx: 422, with the sentence that explains it
-        // (the conversation shows it: the technical detail stays in the state, behind «Technical details»).
-        Err(e) => return respond(&c, if crate::not_to_retry(&e) { 422 } else { 503 }, error(&mango_common::without_detail(&format!("{e:#}")))),
-    };
-    // The engine has one slot: a conversation takes its turn here, and the system prompt of a new one is put in it first.
-    let slot = permit.slot.clone();
-    let mut turn = None;
-    let mut read = None;
-    if path == "/v1/chat/completions" && req.method == "POST" {
-        req.body = m.with_request_defaults(&permit.key, std::mem::take(&mut req.body));
-        turn = slot.as_deref().map(crate::prefix::Slot::turn);
-        if let Some(turn) = turn.as_mut() {
-            // The client that closes while its prompt is being read does not get the engine's time for the rest.
-            match crate::prefix::prepare(turn, m, &permit.url, req.header(crate::prefix::STABLE_PROMPT), &req.body, &c) {
-                crate::prefix::Prepared::Gone => return,
+        // The client that closes while it waits, or while its prompt is being read, does not get the engine's time.
+        let t = match slots.admit(&who, m, &permit.url, &c) {
+            crate::slots::Admission::Turn(t) => t,
+            crate::slots::Admission::Gone => return,
+            crate::slots::Admission::Restart => continue,
+            crate::slots::Admission::Failed(why) => {
+                return respond(&c, 503, error(&tr!("il motore non può mettere la richiesta in coda: {why}", "the engine cannot queue the request: {why}")));
+            }
+        };
+        let mut read = None;
+        if chat {
+            let stable = req.header(crate::prefix::STABLE_PROMPT).map(str::to_string);
+            match crate::prefix::prepare(&t, m, &permit.url, stable.as_deref(), &req.body, &c) {
+                crate::prefix::Prepared::Gone => return t.end(m, &permit.url, false),
                 crate::prefix::Prepared::Go { read: r } => read = r,
             }
         }
-    }
+        if slots.swaps() {
+            match crate::slots::in_slot(&req.body, t.id, t.cap.map(|cap| (field, cap))) {
+                Ok(named) => req.body = named,
+                Err(e) => {
+                    t.end(m, &permit.url, false);
+                    return respond(&c, 400, error(&tr!("la richiesta non è un oggetto JSON: {e:#}", "the request is not a JSON object: {e:#}")));
+                }
+            }
+        }
+        break (permit, Some(t), read);
+    };
     let extra = read.map(|r| format!("{}: {r}", crate::prefix::PREFIX_READ));
-    if let Err(e) = forward(&c, &permit.url, &req, extra.as_deref()) {
-        // Before anything has been written to the client the error can still be told; after that, the connection drops.
-        respond(&c, 502, error(&tr!("il motore non risponde: {e:#}", "the engine does not answer: {e:#}")));
+    let observer = m.reply_observer().filter(|o| path == "/v1/chat/completions" && o.wanted());
+    let complete = match forward(&c, &permit.url, &req, extra.as_deref(), observer.is_some()) {
+        Ok(Forwarded { complete, timings }) => {
+            if let (true, Some(observer), Some(timings)) = (complete, observer, timings) {
+                observer.replied(m, &permit.key, &timings);
+            }
+            complete
+        }
+        Err(e) => {
+            // Before anything has been written to the client the error can still be told; after that, the connection drops.
+            respond(&c, 502, error(&tr!("il motore non risponde: {e:#}", "the engine does not answer: {e:#}")));
+            false
+        }
+    };
+    if let Some(t) = turn {
+        t.end(m, &permit.url, complete);
     }
-    drop(turn);
     drop(permit);
+}
+
+/// The client's connection, closed when the request is over: a thread that watches it holds a copy, and a copy of a socket keeps
+/// the connection open for the client.
+struct HangUp<'a>(&'a TcpStream);
+
+impl Drop for HangUp<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
 }
 
 /// Who called what, when and with what outcome: one line in `manager.log` for every call that changes the engine's
@@ -397,8 +469,10 @@ fn gpus_must_be_a_list() -> String {
 
 /// Forwards the request to the engine and copies the reply until the engine closes: the body byte for byte, the head with
 /// `Connection: close` and `extra`, a header line the route adds (`reply_head`).
-/// `Err` only if nothing could be written to the client (the caller can still answer 502).
-fn forward(client: &TcpStream, base: &str, req: &Request, extra: Option<&str>) -> Result<()> {
+/// `Err` only if nothing could be written to the client (the caller can still answer 502). `complete`: the reply was served to its
+/// end, with a success status: not stopped by the client, not cut by the engine, not an error of the engine. `timings`: the engine's
+/// own of the reply, when `sniff` asked for them and the reply has them.
+fn forward(client: &TcpStream, base: &str, req: &Request, extra: Option<&str>, sniff: bool) -> Result<Forwarded> {
     let host = base.trim_start_matches("http://");
     let mut engine = TcpStream::connect(host).with_context(|| tr!("connessione a {host}", "connection to {host}"))?;
     engine.set_nodelay(true).ok();
@@ -415,9 +489,12 @@ fn forward(client: &TcpStream, base: &str, req: &Request, extra: Option<&str>) -
     // The watchdog: after the request the client sends nothing more. If the read returns, it has closed.
     let client_guard = client.try_clone()?;
     let engine_guard = engine.try_clone()?;
+    let stopped = Arc::new(AtomicBool::new(false));
+    let by_client = stopped.clone();
     std::thread::Builder::new().name("engine-watchdog".into()).spawn(move || {
         let mut b = [0u8; 1];
         if let Ok(0) | Err(_) = client_guard.peek(&mut b) {
+            by_client.store(true, Ordering::SeqCst);
             let _ = engine_guard.shutdown(Shutdown::Both);
         }
     })?;
@@ -425,30 +502,46 @@ fn forward(client: &TcpStream, base: &str, req: &Request, extra: Option<&str>) -
     let mut to_client = client.try_clone()?;
     let mut buf = vec![0u8; 16 * 1024];
     let mut written = false;
+    let mut complete = true;
     // The reply head is held until it's whole: the manager closes the connection after every reply, and if the
     // engine doesn't say so the manager does (a client that keeps connections open would reuse a closed one).
     let mut head: Option<Vec<u8>> = Some(Vec::new());
+    let mut framing = Framing::default();
+    let mut tail = Tail::keeping(sniff);
     loop {
         let n = match engine.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if !written => return Err(e.into()),
-            Err(_) => break,
+            Err(_) => {
+                complete = false;
+                break;
+            }
         };
         let chunk = match head.as_mut() {
             Some(t) => {
                 t.extend_from_slice(&buf[..n]);
                 match reply_head(t, extra) {
                     Some(whole) => {
+                        complete &= status_of(&whole).is_some_and(|s| s < 300);
+                        let end = t.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(t.len());
+                        framing = Framing::of(&t[..end]);
+                        framing.take(&t[(end + 4).min(t.len())..]);
+                        tail.take(&t[(end + 4).min(t.len())..]);
                         head = None;
                         whole
                     }
                     None => continue,
                 }
             }
-            None => buf[..n].to_vec(),
+            None => {
+                framing.take(&buf[..n]);
+                tail.take(&buf[..n]);
+                buf[..n].to_vec()
+            }
         };
         if to_client.write_all(&chunk).and_then(|_| to_client.flush()).is_err() {
+            complete = false;
             break;
         }
         written = true;
@@ -456,14 +549,95 @@ fn forward(client: &TcpStream, base: &str, req: &Request, extra: Option<&str>) -
     if let Some(t) = head.filter(|t| !t.is_empty()) {
         let _ = to_client.write_all(&t).and_then(|_| to_client.flush());
         written = true;
+        complete = false;
     }
+    // The reply is whole if the engine's framing says so; a reply that does not say where it ends is whole if the client did not close first.
+    let complete = complete && framing.whole().unwrap_or_else(|| !stopped.load(Ordering::SeqCst));
     // End of the reply: close towards the client (the watchdog unblocks) and towards the engine.
     let _ = client.shutdown(Shutdown::Both);
     let _ = engine.shutdown(Shutdown::Both);
     if !written {
         bail!("{}", tr!("il motore ha chiuso senza rispondere", "the engine closed without answering"));
     }
-    Ok(())
+    Ok(Forwarded { complete, timings: tail.timings() })
+}
+
+/// What `forward` made of a reply.
+struct Forwarded {
+    complete: bool,
+    timings: Option<Value>,
+}
+
+/// The end of the body of a reply, kept to find the engine's `timings` in it: llama-server writes them in the last block of a
+/// streamed reply, with the counts of tokens, and at the end of a whole one.
+struct Tail {
+    keep: bool,
+    bytes: Vec<u8>,
+}
+
+/// More than the biggest block the engine writes at the end of a reply.
+const TAIL: usize = 16 * 1024;
+
+impl Tail {
+    fn keeping(keep: bool) -> Tail {
+        Tail { keep, bytes: Vec::new() }
+    }
+
+    fn take(&mut self, body: &[u8]) {
+        if !self.keep {
+            return;
+        }
+        self.bytes.extend_from_slice(body);
+        if self.bytes.len() > 2 * TAIL {
+            self.bytes.drain(..self.bytes.len() - TAIL);
+        }
+    }
+
+    /// The last `"timings"` object of the body, if there is one that parses. A streamed reply is in chunks: one that cut the object
+    /// in two leaves the reply without timings, which only costs a sample.
+    fn timings(&self) -> Option<Value> {
+        let at = self.bytes.windows(10).rposition(|w| w == b"\"timings\":")? + 10;
+        serde_json::Deserializer::from_slice(&self.bytes[at..]).into_iter::<Value>().next()?.ok().filter(Value::is_object)
+    }
+}
+
+/// How the body of a reply says where it ends: by its length or by chunks, the last of which is empty. What came of it is whole when
+/// the length has come or the last chunk has.
+#[derive(Default)]
+struct Framing {
+    length: Option<u64>,
+    chunked: bool,
+    body: u64,
+    tail: Vec<u8>,
+}
+
+impl Framing {
+    fn of(head: &[u8]) -> Framing {
+        let text = String::from_utf8_lossy(head).to_ascii_lowercase();
+        let value = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string());
+        Framing { length: value("content-length:").and_then(|v| v.parse().ok()), chunked: value("transfer-encoding:").is_some_and(|v| v.contains("chunked")), ..Framing::default() }
+    }
+
+    fn take(&mut self, bytes: &[u8]) {
+        self.body += bytes.len() as u64;
+        self.tail.extend_from_slice(bytes);
+        let keep = self.tail.len().saturating_sub(5);
+        self.tail.drain(..keep);
+    }
+
+    /// `None` when the reply does not say where it ends.
+    fn whole(&self) -> Option<bool> {
+        match (self.length, self.chunked) {
+            (Some(n), _) => Some(self.body == n),
+            (None, true) => Some(self.tail.ends_with(b"0\r\n\r\n")),
+            (None, false) => None,
+        }
+    }
+}
+
+/// The status of an HTTP reply from its head.
+fn status_of(head: &[u8]) -> Option<u16> {
+    String::from_utf8_lossy(head).lines().next()?.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// The head of an HTTP reply with `Connection: close` added if missing, and the `extra` header line. `None` until the
@@ -523,6 +697,39 @@ fn respond(c: &TcpStream, status: u16, v: Value) {
     let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
     let mut discard = [0u8; 256];
     while matches!(c.read(&mut discard), Ok(n) if n > 0) {}
+}
+
+/// Sends the values of an open route as server-sent events, with a comment line when nothing comes for a while.
+fn stream(c: &TcpStream, events: Events) {
+    let events = match events {
+        Ok(events) => events,
+        Err((status, v)) => return respond(c, status, v),
+    };
+    let mut c = c;
+    let _ = c.set_write_timeout(Some(HEAD_DEADLINE));
+    let head = "HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Connection: close
+
+";
+    if c.write_all(head.as_bytes()).and_then(|_| c.flush()).is_err() {
+        return;
+    }
+    loop {
+        let line = match events.recv_timeout(KEEP_OPEN) {
+            Ok(v) => format!("data: {v}
+
+"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ": still here
+
+".to_string(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        if c.write_all(line.as_bytes()).and_then(|_| c.flush()).is_err() {
+            return;
+        }
+    }
 }
 
 fn reason(status: u16) -> &'static str {
@@ -587,9 +794,38 @@ X: aaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
         });
         let t0 = Instant::now();
         assert!(read_request(&server, Some(&share)).is_err());
-        assert!(t0.elapsed() < Duration::from_millis(2500), "{:?}", t0.elapsed());
+        // Sent at this pace the head takes 9 s; the deadline (1 s in tests) is what ends it.
+        assert!(t0.elapsed() < Duration::from_millis(4000), "{:?}", t0.elapsed());
         drop(server);
         drip.join().unwrap();
+    }
+
+    fn tail_of(body: &[u8], keep: bool) -> Tail {
+        let mut tail = Tail::keeping(keep);
+        tail.take(body);
+        tail
+    }
+
+    #[test]
+    fn the_timings_are_the_last_object_the_engine_wrote_in_a_streamed_or_a_whole_reply() {
+        let streamed = b"4e\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"timings\":{\"prompt_n\":5,\"predicted_n\":1}}\n\n\r\n6d\r\ndata: {\"choices\":[],\"usage\":{},\"timings\":{\"prompt_n\":2310,\"prompt_per_second\":1190.5,\"predicted_n\":212}}\n\n\r\nd\r\ndata: [DONE]\n\n\r\n0\r\n\r\n";
+        assert_eq!(tail_of(streamed, true).timings().unwrap()["prompt_n"], 2310);
+        assert_eq!(tail_of(br#"{"choices":[],"timings": {"prompt_n": 7, "predicted_n": 3}}"#, true).timings().unwrap()["predicted_n"], 3);
+        assert!(tail_of(br#"{"choices":[],"usage":{}}"#, true).timings().is_none());
+        assert!(tail_of(br#"{"timings":"not an object"}"#, true).timings().is_none());
+        assert!(tail_of(br#"{"timings":{"prompt_n":"#, true).timings().is_none(), "an object cut in two is no timings");
+        assert!(tail_of(streamed, false).timings().is_none(), "nothing is kept for an observer that does not want it");
+    }
+
+    #[test]
+    fn only_the_end_of_a_long_reply_is_kept() {
+        let mut tail = Tail::keeping(true);
+        for _ in 0..100 {
+            tail.take(&[b'x'; 4096]);
+        }
+        tail.take(br#"data: {"timings":{"prompt_n":9}}"#);
+        assert!(tail.bytes.len() <= 2 * TAIL + 64);
+        assert_eq!(tail.timings().unwrap()["prompt_n"], 9);
     }
 
     #[test]

@@ -12,6 +12,7 @@ import { useLanguage } from "@/context/language"
 import { remoteEngine } from "./lines"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import type { MangoEngineShareState, MangoPhoneState } from "@/utils/mango-desktop"
+import { quiet } from "@/utils/quiet-resource"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { useMango } from "@/context/mango"
 import { ServerModelList } from "../server-model-list"
@@ -129,9 +130,11 @@ const PhoneCard: Component<CardProps> = (props) => {
   const phone = () => window.__MANGO_DESKTOP__?.phone
   const commands = createCommands()
   // a read that is refused says why in the card, like a command
-  const [state, { mutate }] = createResource(
+  const [stateRead, { mutate }] = createResource(
     async () => (await commands.run("phone", () => phone()?.state())) ?? undefined,
+    { initialValue: undefined },
   )
+  const state = quiet(stateRead)
   const change = async (action: () => Promise<MangoPhoneState> | undefined) => {
     const next = await commands.run("phone", action)
     if (next) mutate(next)
@@ -148,7 +151,7 @@ const PhoneCard: Component<CardProps> = (props) => {
         onChange: (checked) => void change(() => phone()?.setEnabled(checked)),
       }}
       pill={
-        phone()
+        state() && phone()
           ? state()?.enabled
             ? { text: language.t("settings.links.on"), tone: "ready" }
             : { text: language.t("settings.links.off") }
@@ -185,9 +188,11 @@ const ShareCard: Component<CardProps> = (props) => {
   const language = useLanguage()
   const share = () => window.__MANGO_DESKTOP__?.engineShare
   const commands = createCommands()
-  const [state, { mutate }] = createResource(
+  const [stateRead, { mutate }] = createResource(
     async () => (await commands.run("share", () => share()?.state())) ?? undefined,
+    { initialValue: undefined },
   )
+  const state = quiet(stateRead)
   const change = async (action: () => Promise<MangoEngineShareState> | undefined) => {
     const next = await commands.run("share", action)
     if (next) mutate(next)
@@ -204,7 +209,7 @@ const ShareCard: Component<CardProps> = (props) => {
         onChange: (checked) => void change(() => share()?.setEnabled(checked)),
       }}
       pill={
-        share()
+        state() && share()
           ? state()?.enabled
             ? { text: language.t("settings.links.on"), tone: "ready" }
             : { text: language.t("settings.links.off") }
@@ -274,6 +279,8 @@ const RemoteCard: Component<CardProps> = (props) => {
   const remote = () => window.__MANGO_DESKTOP__?.engineRemote
   // the engine in use, from the agent's state: another PC's when the model phase says «remote»
   const using = () => remoteEngine(control.view.state)
+  // without the state the card cannot tell «connected» from «not connected»: it says neither
+  const known = () => !!control.view.state || control.view.failed
   const [code, setCode] = createSignal("")
   const [status, setStatus] = createSignal<string>()
   const commands = createCommands()
@@ -297,21 +304,27 @@ const RemoteCard: Component<CardProps> = (props) => {
       line={language.t("settings.links.remote.line")}
       open={props.open}
       pill={
-        using()
-          ? { text: language.t("settings.links.remote.using"), tone: "ready" }
-          : { text: language.t("settings.links.remote.none") }
+        !known()
+          ? undefined
+          : using()
+            ? { text: language.t("settings.links.remote.using"), tone: "ready" }
+            : { text: language.t("settings.links.remote.none") }
       }
-      action={{
-        label: language.t(
-          props.open
-            ? "settings.links.close"
-            : using()
-              ? "settings.links.remote.manage"
-              : "settings.links.remote.connect",
-        ),
-        disabled: false,
-        onClick: props.onOpen,
-      }}
+      action={
+        known()
+          ? {
+              label: language.t(
+                props.open
+                  ? "settings.links.close"
+                  : using()
+                    ? "settings.links.remote.manage"
+                    : "settings.links.remote.connect",
+              ),
+              disabled: false,
+              onClick: props.onOpen,
+            }
+          : undefined
+      }
       error={commands.error("remote")}
     >
       <Show
@@ -386,7 +399,8 @@ const ServersCard: Component<CardProps> = (props) => {
   const dialog = useDialog()
   const servers = () => window.__MANGO_DESKTOP__?.servers
   const commands = createCommands()
-  const [state, { refetch }] = createResource(async () => (await commands.run("servers", () => servers()?.state())) ?? undefined)
+  const [stateRead, { refetch }] = createResource(async () => (await commands.run("servers", () => servers()?.state())) ?? undefined, { initialValue: undefined })
+  const state = quiet(stateRead)
   const [address, setAddress] = createSignal("")
   const [key, setKey] = createSignal("")
   const [context, setContext] = createSignal<number>()
@@ -465,17 +479,21 @@ const ServersCard: Component<CardProps> = (props) => {
       line={language.t("settings.links.servers.line")}
       open={props.open}
       pill={
-        servers()
+        state() && servers()
           ? count()
             ? { text: language.plural("settings.links.servers.count", count()), tone: "ready" }
             : { text: language.t("settings.links.remote.none") }
           : undefined
       }
-      action={{
-        label: language.t(props.open ? "settings.links.close" : count() ? "settings.links.remote.manage" : "settings.links.servers.add"),
-        disabled: !servers(),
-        onClick: props.onOpen,
-      }}
+      action={
+        servers() && state.loading && !state()
+          ? undefined
+          : {
+              label: language.t(props.open ? "settings.links.close" : count() ? "settings.links.remote.manage" : "settings.links.servers.add"),
+              disabled: !servers(),
+              onClick: props.onOpen,
+            }
+      }
       error={commands.error("servers")}
     >
       <For each={state()?.list ?? []}>
@@ -635,9 +653,11 @@ const CloudCard: Component<CardProps> = (props) => {
   const language = useLanguage()
   const team = () => window.__MANGO_DESKTOP__?.team
   const commands = createCommands()
-  const [info, { refetch }] = createResource(
+  const [infoRead, { refetch }] = createResource(
     async () => (await commands.run("cloud", () => team()?.info())) ?? undefined,
+    { initialValue: undefined },
   )
+  const info = quiet(infoRead)
   return (
     <LinkCard
       id="cloud"
@@ -645,23 +665,27 @@ const CloudCard: Component<CardProps> = (props) => {
       line={language.t("settings.links.cloud.line")}
       open={props.open && !!team()}
       pill={
-        team()
+        info() && team()
           ? info()?.key
             ? { text: language.t("settings.links.cloud.key"), tone: "ready" }
             : { text: language.t("settings.links.cloud.noKey") }
           : undefined
       }
-      action={{
-        label: language.t(
-          props.open
-            ? "settings.links.close"
-            : info()?.key
-              ? "settings.links.cloud.manage"
-              : "settings.links.cloud.add",
-        ),
-        disabled: !team(),
-        onClick: props.onOpen,
-      }}
+      action={
+        team() && info.loading && !info()
+          ? undefined
+          : {
+              label: language.t(
+                props.open
+                  ? "settings.links.close"
+                  : info()?.key
+                    ? "settings.links.cloud.manage"
+                    : "settings.links.cloud.add",
+              ),
+              disabled: !team(),
+              onClick: props.onOpen,
+            }
+      }
       error={commands.error("cloud")}
     >
       <SettingsTeamV2 onChange={() => void refetch()} />
@@ -673,9 +697,11 @@ const TokenCard: Component<CardProps> = (props) => {
   const language = useLanguage()
   const token = () => window.__MANGO_DESKTOP__?.token
   const commands = createCommands()
-  const [saved, { refetch }] = createResource(
-    async () => (await commands.run("token", () => token()?.status())) ?? false,
+  const [savedRead, { refetch }] = createResource(
+    async () => (await commands.run("token", () => token()?.status())) ?? undefined,
+    { initialValue: undefined },
   )
+  const saved = quiet(savedRead)
   const [value, setValue] = createSignal("")
 
   // the pill says the result; read again only after a change: a read clears the sentence of a refusal
@@ -694,9 +720,9 @@ const TokenCard: Component<CardProps> = (props) => {
       id="token"
       title={language.t("settings.token.title")}
       line={language.t("settings.token.description")}
-      open={props.open && !!token() && !saved()}
+      open={props.open && !!token() && saved() === false}
       pill={
-        token()
+        saved() !== undefined && token()
           ? saved()
             ? { text: language.t("settings.token.savedPill"), tone: "ready" }
             : { text: language.t("settings.token.none") }
@@ -704,18 +730,20 @@ const TokenCard: Component<CardProps> = (props) => {
       }
       // saved, the foot removes it; to change it, it is removed and added again
       action={
-        saved()
-          ? {
-              label: language.t("settings.token.remove"),
-              destructive: true,
-              disabled: !token() || commands.busy("token"),
-              onClick: () => void work(() => token()?.remove()),
-            }
-          : {
-              label: language.t(props.open ? "settings.links.close" : "settings.token.add"),
-              disabled: !token(),
-              onClick: props.onOpen,
-            }
+        token() && saved.loading && saved() === undefined
+          ? undefined
+          : saved()
+            ? {
+                label: language.t("settings.token.remove"),
+                destructive: true,
+                disabled: !token() || commands.busy("token"),
+                onClick: () => void work(() => token()?.remove()),
+              }
+            : {
+                label: language.t(props.open ? "settings.links.close" : "settings.token.add"),
+                disabled: !token(),
+                onClick: props.onOpen,
+              }
       }
       error={commands.error("token")}
     >

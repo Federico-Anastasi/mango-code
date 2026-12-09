@@ -8,13 +8,11 @@ import { Npm } from "@opencode-ai/core/npm"
 import { Effect, Layer, Logger } from "effect"
 import { HttpClient } from "effect/unstable/http"
 import path from "path"
-import { Account } from "../../src/account/account"
 import { Auth } from "../../src/auth"
 import { Config } from "../../src/config/config"
 import { ConfigParse } from "../../src/config/parse"
 import { ConfigV2Compat } from "../../src/config/v2-compat"
 import { Env } from "../../src/env"
-import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
 import { NpmTest } from "../fake/npm"
 import { TestInstance } from "../fixture/fixture"
@@ -27,7 +25,6 @@ const lower = (input: unknown) => ConfigParse.schema(ConfigV1.Info, ConfigV2Comp
 const it = testEffect(
   LayerNode.compile(LayerNode.group([Config.node, FSUtil.node, Env.node, CrossSpawnSpawner.node]), [
     [Auth.node, AuthTest.empty],
-    [Account.node, AccountTest.empty],
     [Npm.node, NpmTest.noop],
     [
       httpClient,
@@ -119,7 +116,7 @@ describe("ConfigV2Compat.lower", () => {
         expect.objectContaining({ kind: "unsupported", path: ["agents", "reviewer", "request", "headers"] }),
         expect.objectContaining({ kind: "unsupported", path: ["mcp", "servers", "remote", "codemode"] }),
         expect.objectContaining({ kind: "unsupported", path: ["mcp", "servers", "remote", "timeout"] }),
-        expect.objectContaining({ kind: "unsupported", path: ["lsp", "custom"] }),
+        expect.objectContaining({ kind: "unsupported", path: ["lsp"] }),
       ]),
     )
     expect(JSON.stringify(result.diagnostics)).not.toContain(secret)
@@ -127,8 +124,8 @@ describe("ConfigV2Compat.lower", () => {
 
   test("reports conflicting forms while retaining the V1 value", () => {
     const result = ConfigV2Compat.lower({
-      snapshot: false,
-      snapshots: true,
+      attachment: { image: { max_width: 640 } },
+      media: { image: { max_width: 1920 } },
       command: { review: { template: "Legacy review" } },
       commands: { review: { template: "Native review" } },
       mcp: {
@@ -138,19 +135,22 @@ describe("ConfigV2Compat.lower", () => {
     })
     const config = ConfigParse.schema(ConfigV1.Info, result.value, source)
 
-    expect(config.snapshot).toBe(false)
+    expect(config.attachment).toEqual({ image: { max_width: 640 } })
     expect(config.command?.review.template).toBe("Legacy review")
     expect(config.mcp?.shared).toEqual({ type: "local", command: ["legacy"] })
     expect(result.diagnostics.filter((item) => item.kind === "conflict")).toHaveLength(3)
   })
 
   test("does not diagnose ordinary V1 configuration or reject invalid V1 roots early", () => {
-    expect(ConfigV2Compat.lower({ snapshot: false, mcp: { existing: { enabled: false } } }).diagnostics).toEqual([])
-    expect(ConfigV2Compat.lower({ snapshot: false, snapshots: false }).diagnostics).toEqual([])
+    expect(ConfigV2Compat.lower({ autoshare: false, mcp: { existing: { enabled: false } } }).diagnostics).toEqual([])
+    expect(
+      ConfigV2Compat.lower({ attachment: { image: { max_width: 640 } }, media: { image: { max_width: 640 } } })
+        .diagnostics,
+    ).toEqual([])
     const result = ConfigV2Compat.lower(null)
     expect(result.value).toBeNull()
     expect(() => ConfigParse.schema(ConfigV1.Info, result.value, source)).toThrow()
-    expect(() => lower({ snapshot: "invalid", snapshots: true })).toThrow()
+    expect(() => lower({ attachment: "invalid", media: { image: { max_width: 640 } } })).toThrow()
   })
 
   test("keeps malformed MCP servers named servers and timeout for V1 validation", () => {
@@ -250,7 +250,7 @@ describe("ConfigV2Compat.lower", () => {
 
   test("does not sanitize malformed V1 fields before schema validation", () => {
     expect(() => lower({ model: 42 })).toThrow()
-    expect(() => lower({ snapshot: "enabled" })).toThrow()
+    expect(() => lower({ autoshare: "enabled" })).toThrow()
     expect(() => lower({ mcp: { broken: { type: "local", command: "not-an-array" } } })).toThrow()
     expect(() => lower({ experimental: { mcp_timeout: -1 } })).toThrow()
   })
@@ -258,7 +258,6 @@ describe("ConfigV2Compat.lower", () => {
   test("does not mutate the input or nested configuration objects", () => {
     const input = {
       model: { providerID: "anthropic", model: "claude-sonnet", variant: "fast" },
-      snapshots: true,
       skills: ["./skills", "https://example.com/skills"],
       mcp: {
         existing: { type: "local", command: ["existing-mcp"], enabled: false },
@@ -321,7 +320,6 @@ describe("V2 configuration loading", () => {
         JSON.stringify({
           $schema: "https://opencode.ai/config.json",
           model: { providerID: "anthropic", model: "claude-sonnet", variant: "fast" },
-          snapshots: false,
           skills: ["./skills", "https://example.com/skills"],
           mcp: {
             timeout: { catalog: 9000, execution: 9000 },
@@ -348,7 +346,6 @@ describe("V2 configuration loading", () => {
       const config = yield* Config.use.get()
 
       expect(config.model).toBe("anthropic/claude-sonnet")
-      expect(config.snapshot).toBe(false)
       expect(config.skills).toEqual({ paths: ["./skills"], urls: ["https://example.com/skills"] })
       expect(config.mcp?.native).toEqual({ type: "remote", url: "https://native.example.com/mcp", enabled: true })
       expect(config.experimental?.mcp_timeout).toBe(9000)

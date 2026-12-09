@@ -19,9 +19,6 @@ Use structured triggers for consistent layout; custom triggers allowed.
 - Uses Collapsible; can defer content rendering until open.
 - Locked state prevents closing.
 
-### Accessibility
-- TODO: confirm trigger semantics and aria labeling.
-
 ### Theming/tokens
 - Uses \`data-component="tool-trigger"\` and related slots.
 

@@ -27,9 +27,9 @@ pub const ENGINE_KEY_VAR: &str = "MANGO_ENGINE_KEY";
 /// The name of the agent's process for the supervisor, and of its log (`<logs>\agent.log`).
 pub const PROCESS: &str = "agent";
 
-/// Plugins of `opencode-home/plugin` copied to the config folder. The other one, `mango-team.js`, imports npm packages,
-/// so it isn't copied but declared with its path in the distribution, where `node_modules` sits next to it (only with
-/// the Team).
+/// Plugins of `opencode-home/plugin` copied to the config folder. The other two, `mango-team.js` and `mango-companion.js`,
+/// import npm packages, so they aren't copied but declared with their path in the distribution, where `node_modules` sits
+/// next to them (the Team's only with the Team, the companions' only in the app's server).
 const PLUGINS: &[&str] = &["mango-discipline.js", "mango-web-diet.js", "mango-documents.js", "mango-project.js"];
 
 /// Template placeholders that concern the cloud provider: the `openrouter` block is discarded, but as long as it is
@@ -78,6 +78,9 @@ pub struct AgentInputs {
     pub servers: servers::Servers,
     /// The keys of the servers that have one, by `Server::credential`: they go to the agent in the environment only.
     pub server_keys: Vec<(String, String)>,
+    /// The folder that holds the projects the app makes: the agent never turns it into a repository or a project. `None`
+    /// when the system does not say where Documents is: then there is no such folder to protect.
+    pub projects_folder: Option<PathBuf>,
 }
 
 /// Which config is generated: the app server's, or those of the Team's hidden processes.
@@ -138,6 +141,9 @@ pub fn plan(paths: &Paths, inp: &AgentInputs) -> Result<AgentPlan> {
     let mut spec_env = vec![
         env("OPENCODE_CONFIG_DIR", &config_dir.to_string_lossy()),
         env("MANGO_HOME", &paths.dist.to_string_lossy()),
+        // The companions of Claude Code (`mango-mcp`) are conversations of this agent: the plugin that gives them the dev's
+        // role and `ask_manager` answers to it.
+        env("MANGO_COMPANION_AGENT", mango_common::COMPANION_AGENT),
         env("MANGO_ENGINE_URL", &inp.engine_url),
         env("MANGO_CONTROL_URL", &inp.control_url),
         // What goes in the prompt, for all folders: the agent rereads it at every request and writes it from the
@@ -160,11 +166,9 @@ pub fn plan(paths: &Paths, inp: &AgentInputs) -> Result<AgentPlan> {
         // Every folder the agent works in becomes a git repository (project.ts, ensureGit): projects, diffs and the
         // files the app opens go through it.
         env("MANGO_PROJECTS_GIT", "1"),
-        // Offline: no models.dev, updates, sharing, LSP downloads.
-        env("OPENCODE_DISABLE_AUTOUPDATE", "1"),
+        // Offline: no models.dev, no sharing.
         env("OPENCODE_DISABLE_MODELS_FETCH", "1"),
         env("OPENCODE_DISABLE_SHARE", "1"),
-        env("OPENCODE_DISABLE_LSP_DOWNLOAD", "1"),
         // Isolation: the app behaves as on a PC where nothing has ever been. Conversations, config, cache and logs
         // live only in the app's data (opencode finds them from the XDG variables); no Claude Code skills or
         // CLAUDE.md (~/.claude) nor external skills (~/.agents): the skills are the product's, built into the agent.
@@ -198,6 +202,10 @@ pub fn plan(paths: &Paths, inp: &AgentInputs) -> Result<AgentPlan> {
     // app was launched (from Git Bash it would become bash, from the Start menu PowerShell).
     // A different system prompt also means a different base in the engine's memory.
     let mut env_remove = vec!["OPENCODE_SERVER_PASSWORD".to_string(), "OPENCODE_SERVER_USERNAME".to_string(), "SHELL".to_string()];
+    match &inp.projects_folder {
+        Some(folder) => spec_env.push(env("MANGO_PROJECTS_FOLDER", &folder.to_string_lossy())),
+        None => env_remove.push("MANGO_PROJECTS_FOLDER".to_string()),
+    }
     // The key of another PC's engine goes only in the process environment (the config reads it from there), like the Team's.
     match &inp.engine_key {
         Some(k) => spec_env.push(env(ENGINE_KEY_VAR, k)),
@@ -338,6 +346,9 @@ fn render_config(paths: &Paths, inp: &AgentInputs, exe: &Path, role: Role) -> Re
     let mut agents = json!({ "explore": { "disable": true }, "general": { "disable": true } });
     if let Some(t) = &inp.team {
         apply_team(&mut cfg, cloud, t, role, &mut agents)?;
+    }
+    if role == Role::App {
+        apply_companions(&mut cfg, paths, &mut agents)?;
     }
     cfg.as_object_mut().context("the config must be a JSON object")?.insert("agent".into(), agents);
     strip_annotations(&mut cfg);
@@ -525,6 +536,25 @@ fn team_plugin(paths: &Paths, inp: &AgentInputs) -> Result<String> {
         bail!("{}", tr!("manca il plugin del Team: {}", "the Team plugin is missing: {}", plugin.display()));
     }
     Ok(format!("\"{}\"", esc(&plugin.to_string_lossy())))
+}
+
+/// The companions of Claude Code in the app's config: their agent, which alone has the tool `ask_manager` (a conversation of
+/// the user's, and the Team's manager, have it denied), and the plugin that brings the tool and the dev's role. The Team's
+/// hidden processes have their own `ask_manager` (`mango-team.js`).
+fn apply_companions(cfg: &mut Value, paths: &Paths, agents: &mut Value) -> Result<()> {
+    let plugin = paths.dist.join("opencode-home").join("plugin").join("mango-companion.js");
+    if !plugin.is_file() {
+        bail!("{}", tr!("manca il plugin dei compagni: {}", "the companions' plugin is missing: {}", plugin.display()));
+    }
+    cfg["plugin"].as_array_mut().context("the plugin list is missing from the template")?.push(json!(plugin.to_string_lossy()));
+    cfg["permission"]["ask_manager"] = json!("deny");
+    agents[mango_common::COMPANION_AGENT] = json!({
+        "mode": "primary",
+        "hidden": true,
+        "description": tr!("Un compagno di Claude Code: lavora nel ruolo del dev del Team", "A companion of Claude Code: works in the Team dev's role"),
+        "permission": { "ask_manager": "allow" },
+    });
+    Ok(())
 }
 
 /// The Team in the config: the cloud provider with the manager's and agents' models; for the app's server the `team`

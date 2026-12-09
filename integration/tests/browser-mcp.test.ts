@@ -2,7 +2,7 @@
 // (`mango-code.exe` with BUN_BE_BUN=1), speaking MCP over stdin/stdout. Two windowless Chromes stand in for the Preview panel
 // and for the user's Chrome (its `DevToolsActivePort` in a fake LOCALAPPDATA). Both resolve `myapp.test` to the local site, so a
 // page "of the internet" loads in either one and its title says where it landed. No app, no model, no GPU.
-// The agent: `MANGO_OPENCODE` (a folder with `web\mango-code.exe`) or `launcher\opencode`. Own ports: 48240-48242, 48245-48246.
+// The agent: `MANGO_OPENCODE` (a folder with `web\mango-code.exe`) or `launcher\opencode`.
 // `bun test --cwd integration tests/browser-mcp.test.ts`.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
@@ -11,11 +11,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { REPO, installedChrome } from "./environment";
+import { freePort, installedChrome, removeRoot, REPO, waitUntil } from "./environment";
 
 const RUNTIME_EXE = path.join(process.env.MANGO_OPENCODE ?? path.join(REPO, "launcher", "opencode"), "web", "mango-code.exe");
 const SERVER = path.join(REPO, "launcher", "mango-chrome-mcp.mjs");
-const [PANEL, USER, SITE, PANEL_TO_CLOSE, USER_TO_CLOSE] = [48240, 48241, 48242, 48245, 48246];
+const [PANEL, USER, SITE, PANEL_TO_CLOSE, USER_TO_CLOSE] = [await freePort(), await freePort(), await freePort(), await freePort(), await freePort()];
 const RESOLVE = "--host-resolver-rules=MAP myapp.test 127.0.0.1";
 
 let root: string;
@@ -52,14 +52,6 @@ function localAppData(name: string, active: string) {
   return path.join(root, name);
 }
 
-/** A port nothing listens on: opened and closed here. */
-function freePort() {
-  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
-  const port = probe.port!;
-  probe.stop(true);
-  return port;
-}
-
 /**
  * A port that answers like a Chrome whose debugging was turned on from chrome://inspect (no /json routes) and never lets
  * the WebSocket in: `deny` answers 403, as when the user denies "Allow remote debugging?"; otherwise it never answers, as
@@ -89,7 +81,7 @@ const addresses = async (port: number) => Object.fromEntries((await pages(port))
 /** A tab the user has open in "their" Chrome; resolves once it has loaded. */
 async function userTab(url: string, title: string) {
   await fetch(`http://127.0.0.1:${USER}/json/new?${url}`, { method: "PUT" });
-  for (let i = 0; i < 50 && !(await titles(USER)).includes(title); i++) await Bun.sleep(100);
+  await waitUntil(async () => (await titles(USER)).includes(title), "the page title in the user's browser", 5_000);
   expect(await titles(USER)).toContain(title);
 }
 
@@ -116,10 +108,7 @@ afterAll(() => {
     `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${root}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
   ]);
   site?.stop(true);
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(root, { recursive: true, force: true });
-  } catch {}
+  removeRoot(root);
 }, 60_000);
 
 /**
@@ -315,7 +304,7 @@ test("userChrome is refused with a sentence when the user did not allow it or Ch
   expect(notAllowed.content[0].text).toContain("has not allowed");
 
   // allowed, but the Chrome the file points at is not there
-  const gone = localAppData("gone", `${freePort()}\n/devtools/browser/none\n`);
+  const gone = localAppData("gone", `${await freePort()}\n/devtools/browser/none\n`);
   const down = await new Server("down", true, { localAppData: gone }).start();
   const unreachable = await down.call("new_page", { url, userChrome: true });
   expect(unreachable.isError).toBe(true);
@@ -538,7 +527,7 @@ test("a client that stops reading does not freeze the server: its loop keeps wor
   }
 
   // all eight calls are answered by the server (traced when the answer is handed to the writer) with nobody reading
-  for (let i = 0; i < 300 && (server.log().match(/<- evaluate_script/g) ?? []).length < 8; i++) await Bun.sleep(200);
+  await waitUntil(() => (server.log().match(/<- evaluate_script/g) ?? []).length >= 8, "eight evaluate_script calls", 60_000);
   expect(server.log().match(/<- evaluate_script/g) ?? []).toHaveLength(8);
   expect(server.bytes).toBe(0);
   // Worker, SharedArrayBuffer and the replaced process.stdout.write all work under this runtime: the protection is on

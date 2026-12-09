@@ -57,7 +57,6 @@ pub mod bridge {
     use serde_json::Value;
     use std::path::PathBuf;
     use tauri::{AppHandle, Manager, Window};
-    use tauri_plugin_dialog::DialogExt;
 
     fn paths(app: &AppHandle) -> anyhow::Result<Paths> {
         app.state::<AppState>().paths.get().cloned().with_context(|| tr!("Mango Code si sta ancora avviando.", "Mango Code is still starting."))
@@ -82,11 +81,17 @@ pub mod bridge {
 
     /// The Windows file picker for a GGUF; `None` if the user cancels.
     #[tauri::command]
-    pub async fn other_models_pick_file(app: AppHandle, window: Window) -> Result<Option<String>, BridgeError> {
-        let picked = app.dialog().file().set_parent(&window).add_filter("GGUF", &["gguf"]).blocking_pick_file();
-        picked
-            .map(|p| p.into_path().map(|p| p.display().to_string()).map_err(|e| err("io", tr!("percorso non valido: {e}", "invalid path: {e}"))))
-            .transpose()
+    pub async fn other_models_pick_file(window: Window) -> Result<Option<String>, BridgeError> {
+        let picked = crate::dialogs::centred(window, |window| {
+            rfd::FileDialog::new()
+                .set_parent(window)
+                .set_title(tr!("Scegli il file del modello (GGUF)", "Choose the model file (GGUF)"))
+                .add_filter("GGUF", &["gguf"])
+                .pick_file()
+        })
+        .await
+        .map_err(|e| err("io", tr!("Non riesco ad aprire la finestra per scegliere il file ({e}).", "I cannot open the window to choose the file ({e}).")))?;
+        Ok(picked.map(|p| p.display().to_string()))
     }
 
     /// Puts a quantization of the analysis (`key`, its `entry`) in the user's list. A file on the computer is there at

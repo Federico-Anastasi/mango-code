@@ -16,7 +16,8 @@ import { mangoDesktopError } from "@/utils/mango-desktop"
 export function DialogNewProject(props: {
   create: (name: string, parent: string) => Promise<string>
   defaultFolder: () => Promise<string>
-  chooseFolder: () => Promise<string | null>
+  /** Opens the picker at `start`, the folder shown now. */
+  chooseFolder: (start: string | undefined) => Promise<string | null>
   onCreated: (directory: string) => void
 }) {
   const dialog = useDialog()
@@ -29,7 +30,7 @@ export function DialogNewProject(props: {
   onMount(() => props.defaultFolder().then(setFolder, (cause: unknown) => setError(message(cause))))
 
   const change = () =>
-    props.chooseFolder().then(
+    props.chooseFolder(folder()).then(
       (picked) => picked && setFolder(picked),
       (cause: unknown) => setError(message(cause)),
     )
@@ -45,6 +46,7 @@ export function DialogNewProject(props: {
     event.preventDefault()
     const parent = folder()
     if (busy() || !parent) return
+    if (!name().trim()) return setError(language.t("project.create.error.empty"))
     setBusy(true)
     setError(undefined)
     try {
@@ -106,7 +108,7 @@ export function DialogNewProject(props: {
           <ButtonV2 type="button" variant="ghost" disabled={busy()} onClick={() => dialog.close()}>
             {language.t("common.cancel")}
           </ButtonV2>
-          <ButtonV2 type="submit" variant="primary" disabled={busy() || !name().trim() || !folder()}>
+          <ButtonV2 type="submit" variant="primary" disabled={busy() || !folder()}>
             {language.t("project.create.submit")}
           </ButtonV2>
         </DialogFooter>
@@ -127,7 +129,9 @@ export function useNewProject() {
       <DialogNewProject
         create={createProjectFolder}
         defaultFolder={projectsFolder}
-        chooseFolder={() => pickNativeDirectories({ title: language.t("project.create.change") }) as Promise<string | null>}
+        chooseFolder={(start) =>
+          pickNativeDirectories({ title: language.t("project.create.pick"), directory: start }) as Promise<string | null>
+        }
         onCreated={onCreated}
       />
     ))

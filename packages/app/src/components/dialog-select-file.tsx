@@ -9,7 +9,6 @@ import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
 import { usePlatform } from "@/context/platform"
 import { useServerSDK } from "@/context/server-sdk"
-import { useSettings } from "@/context/settings"
 import { createSessionTabs } from "@/pages/session/helpers"
 import { useSessionLayout } from "@/pages/session/session-layout"
 import { decode64 } from "@/utils/base64"
@@ -29,9 +28,8 @@ type FileEntry = {
 
 export function DialogSelectFile(props: { onOpenFile?: (path: string) => void }) {
   const platform = usePlatform()
-  const settings = useSettings()
 
-  if (platform.platform === "desktop" && settings.general.newLayoutDesigns()) {
+  if (platform.platform === "desktop") {
     return <DialogSelectFileDesktopV2 onOpenFile={props.onOpenFile} />
   }
 

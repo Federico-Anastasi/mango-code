@@ -6,7 +6,7 @@ catalogs, the profiles, the agent's template, plugins and instructions, the MCP 
 `app/README.md`; using Mango Code from another program is in `docs/INTEGRATION.md`.
 
 ```
-opencode  --provider mango, /v1 OpenAI-compatible-->  llama-server (official, prism or toq)
+opencode  --provider mango, /v1 OpenAI-compatible-->  llama-server (official, prism, prism2, toq or fusion)
                                                       model from mango-models.json
 opencode  --provider server-<n>, /v1 ---------------> a server the user added (Settings › Connections)
 ```
@@ -15,7 +15,7 @@ The engine and agent binaries and the GGUF files are not in git: the repo has th
 `mango-engines.json`, the Hugging Face repos in `mango-models.json`). `mango-paths.json` (ignored by git, optional) moves
 engines, models and agent on a development PC (`app/README.md`, "Where it takes the files from"). The agent is built with
 `app/scripts/build-agent.ps1`; an engine fork from source, for whoever works on the forks, with
-`app/scripts/build-engines.ps1 prism|toq`.
+`app/scripts/build-engines.ps1 prism|prism2|toq`.
 
 ## The agent (opencode)
 
@@ -31,7 +31,7 @@ The app starts the agent as on a PC where nothing has ever been: `OPENCODE_CONFI
 `<data>\agent`. The user's own opencode (`~\.config\opencode`) stays untouched and sees neither our skills nor our plugins;
 Claude Code's skills and `CLAUDE.md` of the user's home and the external skills are not read (`OPENCODE_DISABLE_CLAUDE_CODE`,
 `_EXTERNAL_SKILLS`), nor opencode's own commands. It talks to no server but the local engine (and the web, when the agent
-searches): `OPENCODE_DISABLE_AUTOUPDATE`, `_MODELS_FETCH`, `_SHARE`, `_LSP_DOWNLOAD`. The list is in `agent-cfg`.
+searches): `OPENCODE_DISABLE_MODELS_FETCH` and `_SHARE`. The list is in `agent-cfg`.
 
 `OPENCODE_DISABLE_PROJECT_CONFIG` is set: the project's own `opencode.json` and `.opencode` folder are not read, because
 they could start plugins, MCP servers and other providers with nothing asked. The project's context (`AGENTS.md`,
@@ -52,6 +52,10 @@ discipline reminder and adds the web instructions of the request's model to the 
 Mango Harness 1 (the hooks `discipline-messages` and `discipline-calls`, with their texts, in `harness/mango-harness-1/`):
 Mango Harness 2 has hooks of its own and no discipline reminder.
 
+With Mango Harness 2 the model's message is the person's words as the harness writes them, followed by what their
+attachments say (a document's text, where a file is). An attached picture is not put in the message: a line names the file
+and the model opens it with `read`, which is how such a model is trained to see; the chat shows the picture all the same.
+
 **The reminder is appended AT THE END** — last part of the user message, or the tail of a tool's output. **Never in
 the system prompt.** The system prompt is the prefix llama.cpp keeps in cache: touching it would mean re-prefilling
 the whole context at every injection. Where prefill is the bottleneck, that is the difference between a free reminder and
@@ -65,8 +69,8 @@ one that costs tens of seconds of GPU.
   keep the reasoning of past turns (a template that does not read it ignores it; only the Qwen3.5 template, which does
   not have it, is replaced by `chat-templates/qwen3.5-mango.jinja`).
 - **Few tools in the prefill**: the tool definitions are paid for at every turn. Capturing the real request, they weighed
-  twice the system prompt, and `chrome-devtools` alone was 25,429 characters over 29 tools; the 13 that are duplicates or
-  useless here are cut at the source.
+  twice the system prompt; the `performance` and `emulation` tools of `chrome-devtools`, which are useless here, are cut
+  at the source.
 - **Native skills**: `skill` is a tool of the product. It reads the `SKILL.md` files of the project and of the extra folders, and the skills built into the agent with their harness.
 - **Permissions declared one by one**: full autonomy is there, but you see what you are granting and removing a
   permission is one line.
@@ -93,7 +97,7 @@ agent `team` of the app's server, dev and agents are hidden `opencode serve` pro
 | 47098 | the engine lent to the user's other PCs | off by default |
 | 4096 | the agent's server: the web interface | the preferred port: a free one when it is taken, and the port can change when the app restarts the agent (`service.json` has the current one) |
 | 4097 | the dictation service | |
-| 4090-4095 | the Team: dev, agents | |
+| 4090, 4092-4095 | the Team: the dev (4090) and the cloud agents | |
 
 ## The browser
 
@@ -128,34 +132,52 @@ the speed of each on the development PC is in the root `README.md`.
 
 How a model runs on a given PC (engine, arguments, measured context, the reason for each argument) is in its profile
 (`profiles/3060ti-1080-1660s/<model>.json` for an RTX 3060 Ti + GTX 1080 + GTX 1660 SUPER, `measurements.note`); on
-another PC the general plan applies (official llama.cpp, arguments from the hardware: `app/README.md`). A model with a
-profile keeps the conversations' **disk memory** (`--cache-disk`, an addition of the forks): the system prompt and the
+another PC the general plan applies (official llama.cpp, arguments from the hardware: `app/README.md`). When every weight
+goes to dedicated cards (a profile, or the general plan on the cards) the engine reads the model instead of mapping it,
+with its own option (`no_mmap` in `mango-engines.json`): mapped, the file would stay in the RAM, as large as the model,
+after the copy to the cards. On the processor and on integrated graphics the weights live in the RAM and stay mapped. A model with a
+profile on `prism` or `toq` keeps the conversations' **disk memory** (`--cache-disk`, `disk_memory` in `mango-engines.json`): the system prompt and the
 conversations of the last 24 hours stay ready after an engine shutdown (loaned GPUs, model switch, closing). With the
-general plan the manager keeps the files itself, in `slots\`: the system prompt of a new conversation is read once and
+general plan, or a profile on the official llama.cpp or on `prism2`, the manager keeps the files itself, in `slots\`: the system prompt of a new conversation is read once and
 saved (`<model>.prefix-<key>.bin`) and every new conversation, restart or return to the model starts from it; the
-conversation that was open is saved at the shutdown (`<model>.bin`) and reloaded at the next start. Same limits as the
+conversations in the engine's slots are saved at the shutdown (`<model>.chat-<id>-<tokens>.bin`, one each) and each comes back
+when its own request arrives. Same limits as the
 profiles' memory: 6 GiB for everything and 24 hours; taking a model off removes its files. The agent says where its system
 prompt ends (`X-Mango-Stable-Prompt`), so the working folder and the date, which come last, are not part of what is kept; the
-tools, which the model's template puts after the system text, are read again by a conversation of another folder or day.
+tools, which the model's template puts after the system text, are read again by a conversation of another folder or day. The general plan's engine starts with one slot, the fastest for a conversation alone, and takes up to four conversations at the same time, each in a slot of its own that the manager gives it and names in the request (the agent sends the session's id with every turn: `X-Mango-Conversation`), only while several conversations work together: it is started again with the slots when a second one has to work with the first, and with one when only one is left at work, never in the middle of a reply. A conversation that waits for a tool does not make another read its context again. The manager keeps the contexts of the slots inside the pool the slots share, and a conversation that has to leave its slot for another is saved on disk and restored when it comes back, not read again (`docs/INTEGRATION.md`, «Conversations at once»).
 
 Models without images get their own web instructions: `mango-discipline.js` adds `harness/shared/web-text.md` (pages are read
 with `take_snapshot`) instead of `web-images.md`, depending on the request's model: whether it sees images is
 in its configuration (`modalities`), which the agent reads again without restarting.
 
-### The engines (forks `mango-prism` and `mango-toq`)
+### The engines (forks `mango-prism`, `mango-toq` and `mango-fusion`)
 
-A profile declares its engine, with no fallback to another (without a profile the official llama.cpp applies). `prism`
+A profile declares its engine, with no fallback to another (without a profile the official llama.cpp applies, or the engine
+the model's catalog entry asks for with `requires_engine`). `prism`
 ([mango-prism](https://github.com/Federico-Anastasi/mango-prism), PrismML's llama.cpp) and `toq`
 ([mango-toq](https://github.com/Federico-Anastasi/mango-toq), ik_llama.cpp) come from our forks at the tag of
 `mango-engines.json`, as zips built by the fork's GitHub Actions. What the forks change (TU116 without the `mma` kernels,
 CUDA graphs below Ampere, the clock keeper, the MTP draft's buffer, the trellis weights of toq, the disk memory) and what
-was measured with it: `optimize/knowledge/3060ti-1080-1660s.md`.
+was measured with it: `optimize/knowledge/3060ti-1080-1660s.md`; what `prism2` adds, in its `_note` of `mango-engines.json`,
+and its measures, in the notes of the `qwen4` and `inkling` profiles.
+
+`fusion` ([mango-fusion](https://github.com/Federico-Anastasi/mango-fusion), llama.cpp b12110 with one change) is the engine of Mango Fusion: it reads Ling 3.0
+in the Flash-VL format with the image positions in the order the model was trained with, which the official engine
+rotates otherwise. Its options are the official engine's, so it needs no profile: the model's catalog entry asks for it
+(`requires_engine`) and the general plan runs it, with every choice of where it runs.
 
 `prism` has two CUDA 12 builds. The GTX 16 family declares the compute capability of the RTX 20 (7.5) without having
 their tensor cores, and llama.cpp picks its kernels by that capability: `cuda-12-gtx16` is built without the tensor-core
 kernels there, and reads the prompt about twice as fast on those cards. The choice holds for every card of that
 capability, so a `cuda-12` profile runs on `cuda-12-gtx16` only where the PC's Turing cards are all without tensor cores
 (`Hardware::turing_without_tensor_cores`) and the profile's engine has that build; the profile does not say it.
+
+`prism2` is the same fork on a newer llama.cpp (b12986, which knows the Qwen4 architecture that `prism` does not), with the
+same patches, two open upstream pull requests for Qwen4, and looped models (Inkling 2 Mini) split across the cards by
+physical layer; its zips are made by the same workflow, from the tag `prism2-<version>`, with the same four builds. It has
+no disk memory of the conversations: the manager keeps them
+(`slots\`), as with the official llama.cpp. The official llama.cpp's `cuda-13` build asks for a CUDA 13.5 driver: a PC with
+an older one runs the `cuda-12` build.
 
 ### The context
 
@@ -168,7 +190,7 @@ context measured on its hardware. The agent's config uses the **effective** ctx 
 
 - **Most catalog models reason by default** (the pill beside the model chooses): it makes the model better at programming, at the price of time on short messages.
 - **KV cache:** the context lives ONLY in the KV caches. A new turn goes through the model only for the new tokens; the
-  past is read from the cache (prefix reuse, safe, doesn't mix). With a profile, disk memory (`--cache-disk`) keeps the
+  past is read from the cache (prefix reuse, safe, doesn't mix). With a profile on `prism` or `toq`, disk memory (`--cache-disk`) keeps the
   conversations even after an engine restart; with the general plan the manager keeps the system prompt and the one that
   was open (`slots\`).
 
@@ -215,9 +237,9 @@ context measured on its hardware. The agent's config uses the **effective** ctx 
 | `mango-websearch-mcp.js` | our own web search MCP: direct scrapers + Readability |
 | `mango-chrome-mcp.mjs`, `mango-mcp-stdout.cjs`, `mango-mcp-watchdog.cjs` | the browser MCP wrapper, its output thread and its freeze guard |
 | `harness/` | the harnesses, one folder each, built into the agent (`packages/opencode/src/session/harness-fixed.ts`). `mango-harness-1/`: opencode's own tools with the discipline reminders (`harness.json`, `hooks.md`), its skills (`skills/`, with the licenses of the ones adapted from other projects), the texts of the compaction (`compaction.md`) and everything the model reads before the project's own instructions (`prompt.md`: how it answers, what Mango Code is, how it reads files and makes documents; its lines `{{programs}}` and `{{role}}` are filled by the agent from `MANGO_PC_PROGRAMS`, the programs installed on this PC that the app detects at every start, and from `MANGO_TEAM_ROLE`). `mango-harness-2/`: the same files for the harness built on a terminal and a few commands of its own (`terminal`, `read`, `search`, `page_view`, …), plus its system prompt (`prompt.md`), the tools' declarations (`tools.json`) and its skills (`skills/`) |
-| `harness/shared/` | the texts that do not depend on the harness, chosen by the process's role or by the request's model: the Team's roles (`team-manager.md`, `team-dev.md`, `team-agent.md`) and how to look at a web page (`web-text.md`, `web-images.md`). The plugins read the first and the web ones; the roles of the dev and the agents are built into the agent |
-| `mango-models.json` | **the models**: paths, HF repos with sha256, maximum context, memory; the ones that make images are marked `image` and stay out of `order`. Single source |
-| `mango-engines.json` | the engines to download: official llama.cpp, our two forks, and stable-diffusion.cpp (`sd`) for the models that make images, with url, size and sha256 of every build |
+| `harness/shared/` | the texts that do not depend on the harness, chosen by the process's role or by the request's model: the Team's roles (`team-manager.md`, `team-dev.md`, `team-agent.md`) and how to look at a web page (`web-text.md`, `web-images.md`). The plugins read the manager's, the dev's (the companions of Claude Code, `mango-companion.js`) and the web ones; the roles of the dev and the agents are also built into the agent, for the Team's processes |
+| `mango-models.json` | **the models**: paths, HF repos with sha256 (`on_cpu` marks the piece of a split model that the engine keeps on the processor), maximum context, memory; the ones that make images are marked `image` and stay out of `order`. Single source |
+| `mango-engines.json` | the engines to download: official llama.cpp, our forks (`prism`, `prism2`, `toq`, `fusion`), and stable-diffusion.cpp (`sd`) for the models that make images, with url, size and sha256 of every build, and for the four that read GGUF models the `architectures` they load, from their source at the version's tag (`app/scripts/engine-architectures.mjs`): before a GGUF is downloaded the app asks for the start of the file, reads its `general.architecture` and refuses the download if the engine does not load it (a start that can't be read goes on to the download, with a line in `startup.log`) |
 | `profiles/3060ti-1080-1660s/` | **the profiles for the RTX 3060 Ti + GTX 1080 + GTX 1660 SUPER**: for each model engine, arguments, env, context and measured notes. The app reads them (`engine-cfg`) |
 | `chat-templates/` | the one Jinja chat template passed to llama-server instead of a model's own: Qwen3.5's, with the reasoning of past turns kept. Every other model runs with the template in its GGUF |
 | `opencode/` | the agent built from the repo, `web/mango-code.exe` (`app/scripts/build-agent.ps1`). Generated, gitignored |

@@ -6,6 +6,7 @@ pub mod journal;
 pub mod owned;
 pub mod place;
 pub mod relocate;
+pub mod space;
 
 use crate::{tr, user_text};
 use anyhow::Result;

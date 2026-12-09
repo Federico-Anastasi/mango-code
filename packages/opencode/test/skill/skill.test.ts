@@ -270,6 +270,109 @@ description: A skill in the .claude/skills directory.
     ),
   )
 
+  it.live("a skill inside a hidden folder of .claude/skills/ is not loaded", () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            Bun.write(
+              path.join(dir, ".claude", "skills", ".trash", "1700000000-old", "old-skill", "SKILL.md"),
+              `---
+name: old-skill
+description: A skill that was deleted.
+---
+
+# Old Skill
+`,
+            ),
+          )
+
+          const skill = yield* Skill.Service
+          const list = (yield* skill.all()).filter((s) => s.location !== "<built-in>")
+          expect(list.map((s) => s.name)).toEqual([])
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live("of two skills with the same name in one folder the same one is kept every time: the system prompt does not change", () =>
+    Effect.gen(function* () {
+      const kept = new Set<string | undefined>()
+      for (const _ of Array.from({ length: 5 })) {
+        const project = yield* Effect.acquireRelease(
+          Effect.promise(() => tmpdir({ git: true })),
+          (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+        )
+        const write = (folder: string, name: string, description: string) =>
+          Bun.write(
+            path.join(project.path, ".claude", "skills", folder, "SKILL.md"),
+            `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n`,
+          )
+        // many skills, so that the order in which the folder is walked is not the order of the names
+        yield* Effect.promise(() => Promise.all(Array.from({ length: 40 }, (_, i) => write(`skill-${i}`, `skill-${i}`, "One of many."))))
+        yield* Effect.promise(() => write("twin-a", "twin", "The first twin."))
+        yield* Effect.promise(() => write("twin-b", "twin", "The second twin."))
+        const description = yield* Effect.gen(function* () {
+          const skill = yield* Skill.Service
+          return (yield* skill.all()).find((s) => s.name === "twin")?.description
+        }).pipe(provideInstance(project.path))
+        kept.add(description)
+      }
+      expect([...kept]).toEqual(["The second twin."])
+    }),
+  )
+
+  it.live("of the .claude folders from the repository to the working folder, the nearest one's skill is kept", () =>
+    Effect.gen(function* () {
+      const repo = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir({ git: true })),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+      const inner = path.join(repo.path, "packages", "inner")
+      const write = (root: string, description: string) =>
+        Bun.write(
+          path.join(root, ".claude", "skills", "shared-skill", "SKILL.md"),
+          `---\nname: shared-skill\ndescription: ${description}\n---\n\n# Shared\n`,
+        )
+      yield* Effect.promise(() => write(repo.path, "The repository's one."))
+      yield* Effect.promise(() => write(inner, "The working folder's one."))
+      const item = yield* Effect.gen(function* () {
+        const skill = yield* Skill.Service
+        return (yield* skill.all()).find((s) => s.name === "shared-skill")
+      }).pipe(provideInstance(inner))
+      expect(item?.description).toBe("The working folder's one.")
+    }),
+  )
+
+  it.live("a skill of the project takes the place of a global one with the same name", () =>
+    Effect.gen(function* () {
+      const home = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+      const project = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir({ git: true })),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+      const write = (root: string, description: string) =>
+        Bun.write(
+          path.join(root, ".claude", "skills", "shared-skill", "SKILL.md"),
+          `---\nname: shared-skill\ndescription: ${description}\n---\n\n# Shared\n`,
+        )
+      yield* Effect.promise(() => write(home.path, "The global one."))
+      yield* Effect.promise(() => write(project.path, "The project's one."))
+
+      yield* withHome(
+        home.path,
+        Effect.gen(function* () {
+          const skill = yield* Skill.Service
+          const item = (yield* skill.all()).find((s) => s.name === "shared-skill")
+          expect(item?.description).toBe("The project's one.")
+        }).pipe(provideInstance(project.path)),
+      )
+    }),
+  )
+
   it.live("discovers global skills from ~/.claude/skills/ directory", () =>
     Effect.gen(function* () {
       const tmp = yield* Effect.acquireRelease(

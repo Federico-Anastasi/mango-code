@@ -10,7 +10,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { removeRoot, start, type Environment } from "./environment";
+import { freePort, photo, start, waitUntil, type Environment } from "./environment";
+import { atSizes, colourScheme } from "./window";
 
 const SAID = "Hello from the cheap model.";
 const MODELS = [
@@ -20,14 +21,6 @@ const MODELS = [
   { id: "plain/no-tools", supported_parameters: ["temperature"], pricing: { prompt: "0.0000001", completion: "0.0000001" }, context_length: 32_768 },
   { id: "router/auto", supported_parameters: ["tools"], pricing: { prompt: "-1", completion: "-1" }, context_length: 32_768 },
 ];
-
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
 
 let env: Environment;
 let p: Page;
@@ -62,14 +55,6 @@ function serveCloud(port: number) {
     .listen(port, "127.0.0.1");
 }
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(300);
-  }
-}
-
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const text = (selector: string) => p.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ""`) as Promise<string>;
 /** A click with the mouse on the first element of `selector`, brought into view. */
@@ -99,12 +84,10 @@ beforeAll(async () => {
   p = await windowPage(env.cdp!, env.agent, 120_000);
 }, 200_000);
 
-afterAll(async () => {
+afterAll(() => {
   p?.close();
   env?.close();
   cloud?.close();
-  await Bun.sleep(1500);
-  if (env) removeRoot(env.root);
 }, 60_000);
 
 test("a cloud service of many models at the first start: the user chooses the model, seeing its price, and the conversation goes to it", async () => {
@@ -130,15 +113,39 @@ test("a cloud service of many models at the first start: the user chooses the mo
 
   // the Home asks which model, with the price of each
   await waitUntil(() => exists('[data-component="mango-server-choice"]'), "the choice of the model");
+  // the models of this computer come first, the cloud service's after them
+  expect(
+    await p.evaluate(`(() => {
+      const welcome = document.querySelector('[data-component="mango-welcome"]');
+      const local = welcome.querySelector('[data-component="mango-recommended"], [data-action="mango-choose"]');
+      const cloud = welcome.querySelector('[data-component="mango-server-choice"]');
+      return !!local && !!cloud && !!(local.compareDocumentPosition(cloud) & Node.DOCUMENT_POSITION_FOLLOWING);
+    })()`),
+  ).toBe(true);
   const rows = (await p.evaluate(`[...document.querySelectorAll('[data-action="mango-server-model"]')].map((b) => b.textContent)`)) as string[];
   expect(rows).toEqual([
     "big/expensive15,00 $ letti · 75,00 $ scritti, per milione di token",
     "small/cheap0,10 $ letti · 0,40 $ scritti, per milione di token",
     "small/free:freeGratis",
   ]);
+  const pid = readJson(path.join(env.data, "service.json")).pid as number;
+  for (const scheme of ["light", "dark"] as const) {
+    await colourScheme(p, scheme);
+    await atSizes(pid, p, [[1360, 900], [390, 800]], async (width) => {
+      await photo(p, `first-start-cloud-after-local-${scheme}-${width}-top`);
+      await p.evaluate(`document.querySelector('[data-component="mango-server-choice"]').scrollIntoView({ block: "start" })`);
+      await photo(p, `first-start-cloud-after-local-${scheme}-${width}-cloud`);
+      await p.evaluate(`document.querySelector('[data-component="mango-welcome"]').scrollIntoView({ block: "start" })`);
+    });
+  }
   await click('[data-component="mango-server-choice"] input', "the search");
   await p.send("Input.insertText", { text: "cheap" });
   await waitUntil(async () => ((await p.evaluate(`document.querySelectorAll('[data-action="mango-server-model"]').length`)) as number) === 1, "one model found");
+  // a window narrowed and widened again changes the layout of the Home: what was typed in it stays
+  const wide = () => exists('.scroll-view [data-component="mango-welcome"]');
+  await atSizes(pid, p, [[390, 800]], async () => void (await waitUntil(async () => !(await wide()), "the Home of a narrow window")));
+  await waitUntil(wide, "the Home of a wide window again");
+  expect(await p.evaluate(`document.querySelector('[data-component="mango-server-choice"] input')?.value`)).toBe("cheap");
   await click('[data-action="mango-server-model"][data-model="small/cheap"]', "small/cheap");
 
   await waitUntil(() => readJson(path.join(env.data, "servers.json")).default?.model === "small/cheap", "the model chosen saved");

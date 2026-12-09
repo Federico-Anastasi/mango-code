@@ -55,13 +55,10 @@ import { getDirectory as _getDirectory, getFilename } from "@opencode-ai/core/ut
 import { AttachmentCardV2 } from "../v2/components/attachment-card-v2"
 import { CommentCardV2 } from "../v2/components/comment-card-v2"
 import { checksum } from "@opencode-ai/core/util/encode"
-import { Tooltip } from "@opencode-ai/ui/tooltip"
-import { IconButton } from "@opencode-ai/ui/icon-button"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import { IconButtonV2 } from "@opencode-ai/ui/v2/icon-button-v2"
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
-import { Spinner } from "@opencode-ai/ui/spinner"
 import { TextShimmer } from "@opencode-ai/ui/text-shimmer"
 import { AnimatedCountList } from "./tool-count-summary"
 import { ToolStatusTitle } from "./tool-status-title"
@@ -69,7 +66,7 @@ import { patchFiles } from "./apply-patch-file"
 import { partDefaultOpen } from "./part-default-open"
 import { animate } from "motion"
 import { attached, inline, kind, typeLabel } from "./message-file"
-import { HIDDEN_TOOLS, hasContent, readPartText } from "./message-part-text"
+import { HIDDEN_TOOLS, contextTitleKeys, hasContent, readPartText } from "./message-part-text"
 import { SessionProgressIndicatorV2 } from "../v2/components/session-progress-indicator-v2"
 
 async function writeClipboard(text: string): Promise<boolean> {
@@ -129,49 +126,10 @@ function ShellSubmessage(props: { text: string; animate?: boolean }) {
   )
 }
 
-interface Diagnostic {
-  range: {
-    start: { line: number; character: number }
-    end: { line: number; character: number }
-  }
-  message: string
-  severity?: number
-}
-
 /** The file a tool works on: `filePath` for the agent's own tools, `path` for those of Mango Harness 2. */
 function inputFile(input: Record<string, unknown> | undefined) {
   const file = input?.filePath ?? input?.path
   return typeof file === "string" ? file : undefined
-}
-
-function getDiagnostics(
-  diagnosticsByFile: Record<string, Diagnostic[]> | undefined,
-  filePath: string | undefined,
-): Diagnostic[] {
-  if (!diagnosticsByFile || !filePath) return []
-  const diagnostics = diagnosticsByFile[filePath] ?? []
-  return diagnostics.filter((d) => d.severity === 1).slice(0, 3)
-}
-
-function DiagnosticsDisplay(props: { diagnostics: Diagnostic[] }): JSX.Element {
-  const i18n = useI18n()
-  return (
-    <Show when={props.diagnostics.length > 0}>
-      <div data-component="diagnostics">
-        <For each={props.diagnostics}>
-          {(diagnostic) => (
-            <div data-slot="diagnostic">
-              <span data-slot="diagnostic-label">{i18n.t("ui.messagePart.diagnostic.error")}</span>
-              <span data-slot="diagnostic-location">
-                [{diagnostic.range.start.line + 1}:{diagnostic.range.start.character + 1}]
-              </span>
-              <span data-slot="diagnostic-message">{diagnostic.message}</span>
-            </div>
-          )}
-        </For>
-      </div>
-    </Show>
-  )
 }
 
 export interface MessageProps {
@@ -180,7 +138,6 @@ export interface MessageProps {
   actions?: UserActions
   showAssistantCopyPartID?: string | null
   showReasoningSummaries?: boolean
-  useV2Actions?: boolean
   comments?: UserMessageComment[]
 }
 
@@ -213,46 +170,27 @@ export interface MessagePartProps {
   onContentRendered?: () => void
   showAssistantCopyPartID?: string | null
   turnDurationMs?: number
-  useV2Actions?: boolean
 }
 
 function MessageActionButton(
   props: Pick<ComponentProps<"button">, "disabled" | "onMouseDown" | "onClick" | "aria-label"> & {
     icon: "check" | "copy" | "reset"
     label: JSX.Element
-    useV2?: boolean
   },
 ) {
   const icon = () => (props.icon === "copy" ? "outline-copy" : props.icon)
   return (
-    <Show
-      when={props.useV2}
-      fallback={
-        <Tooltip value={props.label} placement="top" gutter={4}>
-          <IconButton
-            icon={props.icon}
-            size="normal"
-            variant="ghost"
-            disabled={props.disabled}
-            onMouseDown={props.onMouseDown}
-            onClick={props.onClick}
-            aria-label={props["aria-label"]}
-          />
-        </Tooltip>
-      }
-    >
-      <TooltipV2 value={props.label} placement="top" gutter={4}>
-        <IconButtonV2
-          icon={<IconV2 name={icon()} size="small" />}
-          size="normal"
-          variant="ghost-muted"
-          disabled={props.disabled}
-          onMouseDown={props.onMouseDown}
-          onClick={props.onClick}
-          aria-label={props["aria-label"]}
-        />
-      </TooltipV2>
-    </Show>
+    <TooltipV2 value={props.label} placement="top" gutter={4}>
+      <IconButtonV2
+        icon={<IconV2 name={icon()} size="small" />}
+        size="normal"
+        variant="ghost-muted"
+        disabled={props.disabled}
+        onMouseDown={props.onMouseDown}
+        onClick={props.onClick}
+        aria-label={props["aria-label"]}
+      />
+    </TooltipV2>
   )
 }
 
@@ -465,10 +403,6 @@ function taskAgent(
 function agentColor(value: string | undefined, themeColors: Record<string, string>) {
   if (!value) return
   return themeColors[value] ?? value
-}
-
-function newLayout() {
-  return typeof document !== "undefined" && document.body.hasAttribute("data-new-layout")
 }
 
 /** Last browser snapshot before this tool: used to name the clicked elements. */
@@ -786,7 +720,6 @@ export function AssistantParts(props: {
   messages: AssistantMessage[]
   showAssistantCopyPartID?: string | null
   turnDurationMs?: number
-  useV2Actions?: boolean
   working?: boolean
   showReasoningSummaries?: boolean
   shellToolDefaultOpen?: boolean
@@ -871,7 +804,6 @@ export function AssistantParts(props: {
                         message={message()!}
                         showAssistantCopyPartID={props.showAssistantCopyPartID}
                         turnDurationMs={props.turnDurationMs}
-                        useV2Actions={props.useV2Actions}
                         defaultOpen={partDefaultOpen(
                           item()!,
                           props.shellToolDefaultOpen,
@@ -1013,7 +945,6 @@ export function Message(props: MessageProps) {
             message={userMessage() as UserMessage}
             parts={props.parts}
             actions={props.actions}
-            useV2Actions={props.useV2Actions}
             comments={props.comments}
           />
         )}
@@ -1025,7 +956,6 @@ export function Message(props: MessageProps) {
             parts={props.parts}
             showAssistantCopyPartID={props.showAssistantCopyPartID}
             showReasoningSummaries={props.showReasoningSummaries}
-            useV2Actions={props.useV2Actions}
           />
         )}
       </Match>
@@ -1038,7 +968,6 @@ export function AssistantMessageDisplay(props: {
   parts: PartType[]
   showAssistantCopyPartID?: string | null
   showReasoningSummaries?: boolean
-  useV2Actions?: boolean
 }) {
   const emptyTools: ToolPart[] = []
   const part = createMemo(() => index(props.parts))
@@ -1098,7 +1027,6 @@ export function AssistantMessageDisplay(props: {
                       part={item()!}
                       message={props.message}
                       showAssistantCopyPartID={props.showAssistantCopyPartID}
-                      useV2Actions={props.useV2Actions}
                     />
                   </Show>
                 )
@@ -1164,8 +1092,8 @@ export function ContextToolGroup(props: {
             <span data-slot="context-tool-group-label" class="shrink-0">
               <ToolStatusTitle
                 active={pending()}
-                activeText={i18n.t("ui.sessionTurn.status.gatheringContext")}
-                doneText={i18n.t("ui.sessionTurn.status.gatheredContext")}
+                activeText={i18n.t(contextTitleKeys(summary()).active)}
+                doneText={i18n.t(contextTitleKeys(summary()).done)}
                 split={false}
               />
             </span>
@@ -1272,7 +1200,6 @@ export function UserMessageDisplay(props: {
   message: UserMessage
   parts: PartType[]
   actions?: UserActions
-  useV2Actions?: boolean
   comments?: UserMessageComment[]
 }) {
   const data = useData()
@@ -1295,7 +1222,7 @@ export function UserMessageDisplay(props: {
 
   const attachments = createMemo(() => files().filter(attached))
 
-  const messageComments = createMemo(() => (newLayout() ? (props.comments ?? []) : []))
+  const messageComments = createMemo(() => props.comments ?? [])
 
   const inlineFiles = createMemo(() => files().filter(inline))
 
@@ -1365,28 +1292,15 @@ export function UserMessageDisplay(props: {
 
             return (
               <Show
-                when={newLayout() && type === "file"}
+                when={type === "file"}
                 fallback={
                   <div
                     data-slot="user-message-attachment"
                     data-type={type}
-                    data-clickable={type === "image" ? "true" : undefined}
-                    title={type === "file" ? name : undefined}
-                    onClick={() => {
-                      if (type === "image") openImagePreview(file.url, name)
-                    }}
+                    data-clickable="true"
+                    onClick={() => openImagePreview(file.url, name)}
                   >
-                    <Show
-                      when={type === "image"}
-                      fallback={
-                        <div data-slot="user-message-attachment-file">
-                          <FileIcon node={{ path: name, type: "file" }} />
-                          <span data-slot="user-message-attachment-name">{name}</span>
-                        </div>
-                      }
-                    >
-                      <img data-slot="user-message-attachment-image" src={file.url} alt={name} />
-                    </Show>
+                    <img data-slot="user-message-attachment-image" src={file.url} alt={name} />
                   </div>
                 }
               >
@@ -1411,7 +1325,6 @@ export function UserMessageDisplay(props: {
 
   return (
     <div data-component="user-message" data-timeline-part-id={textPart()?.id}>
-      <Show when={!props.useV2Actions}>{renderAttachments()}</Show>
       <Show
         when={text()}
         fallback={
@@ -1433,8 +1346,8 @@ export function UserMessageDisplay(props: {
           </div>
         </div>
       </Show>
-      <Show when={props.useV2Actions}>{renderAttachments()}</Show>
-      <Show when={text() || (props.useV2Actions && messageComments().length > 0)}>
+      {renderAttachments()}
+      <Show when={text() || messageComments().length > 0}>
         <div data-slot="user-message-copy-wrapper">
           <Show when={metaHead() || metaTail()}>
             <span data-slot="user-message-meta-wrap">
@@ -1461,7 +1374,6 @@ export function UserMessageDisplay(props: {
             <MessageActionButton
               icon="reset"
               label={i18n.t("ui.message.revertMessage")}
-              useV2={props.useV2Actions}
               disabled={!!busy()}
               onMouseDown={(event) => event.preventDefault()}
               onClick={(event) => {
@@ -1475,7 +1387,6 @@ export function UserMessageDisplay(props: {
             <MessageActionButton
               icon={copied() ? "check" : "copy"}
               label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyMessage")}
-              useV2={props.useV2Actions}
               onMouseDown={(event) => event.preventDefault()}
               onClick={(event) => {
                 event.stopPropagation()
@@ -1546,7 +1457,6 @@ export function Part(props: MessagePartProps) {
         onContentRendered={props.onContentRendered}
         showAssistantCopyPartID={props.showAssistantCopyPartID}
         turnDurationMs={props.turnDurationMs}
-        useV2Actions={props.useV2Actions}
       />
     </Show>
   )
@@ -1883,7 +1793,6 @@ PART_MAPPING["text"] = function TextPartDisplay(props) {
             <MessageActionButton
               icon={copied() ? "check" : "copy"}
               label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
-              useV2={props.useV2Actions}
               onMouseDown={(event) => event.preventDefault()}
               onClick={handleCopy}
               aria-label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
@@ -2217,7 +2126,6 @@ ToolRegistry.register({
         data-component="task-tool-card"
         style={{
           "--task-agent-color": v2Tone(),
-          "--task-agent-legacy-color": tone(),
         }}
       >
         <div data-component="task-tool-surface">
@@ -2226,19 +2134,13 @@ ToolRegistry.register({
               <Show
                 when={running()}
                 fallback={
-                  <Show when={newLayout()}>
-                    <span data-component="task-tool-icon">
-                      <Icon name="subagent" size="small" />
-                    </span>
-                  </Show>
+                  <span data-component="task-tool-icon">
+                    <Icon name="subagent" size="small" />
+                  </span>
                 }
               >
                 <span data-component="task-tool-spinner" style={{ color: tone() ?? "var(--icon-interactive-base)" }}>
-                  <Show when={newLayout()} fallback={<Spinner />}>
-                    <SessionProgressIndicatorV2
-                      style={{ color: v2Tone() ?? "var(--v2-text-text-base)" }}
-                    />
-                  </Show>
+                  <SessionProgressIndicatorV2 style={{ color: v2Tone() ?? "var(--v2-text-text-base)" }} />
                 </span>
               </Show>
               <span data-component="task-tool-title">{title()}</span>
@@ -2348,7 +2250,6 @@ ToolRegistry.register({
   render(props) {
     const i18n = useI18n()
     const fileComponent = useFileComponent()
-    const diagnostics = createMemo(() => getDiagnostics(props.metadata.diagnostics, inputFile(props.input)))
     const path = createMemo(() => props.metadata?.filediff?.file || inputFile(props.input) || "")
     const filename = () => getFilename(inputFile(props.input) ?? toolProgressFile(props.metadata) ?? "")
     const pending = () => props.status === "pending" || props.status === "running"
@@ -2442,7 +2343,6 @@ ToolRegistry.register({
               </div>
             </ToolFileAccordion>
           </Show>
-          <DiagnosticsDisplay diagnostics={diagnostics()} />
         </BasicTool>
       </div>
     )
@@ -2454,7 +2354,6 @@ ToolRegistry.register({
   render(props) {
     const i18n = useI18n()
     const fileComponent = useFileComponent()
-    const diagnostics = createMemo(() => getDiagnostics(props.metadata.diagnostics, inputFile(props.input)))
     const path = createMemo(() => inputFile(props.input) || "")
     // While the model dictates the parameters `input` is empty: the file is read from the progress.
     const filename = () => getFilename(inputFile(props.input) ?? toolProgressFile(props.metadata) ?? "")
@@ -2504,7 +2403,6 @@ ToolRegistry.register({
               </div>
             </ToolFileAccordion>
           </Show>
-          <DiagnosticsDisplay diagnostics={diagnostics()} />
         </BasicTool>
       </div>
     )
@@ -2784,6 +2682,8 @@ ToolRegistry.register({
     return (
       <BasicTool
         {...props}
+        // the time of a question is the user's thinking
+        time={undefined}
         defaultOpen={completed()}
         icon="bubble-5"
         trigger={{

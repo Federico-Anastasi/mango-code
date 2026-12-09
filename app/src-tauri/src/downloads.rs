@@ -1,13 +1,14 @@
 //! Downloading models in the background: the user asks for models from the app's window and
-//! goes on using the app. One download runs at a time and the others wait their turn; each can be paused, resumed and
-//! cancelled. What is in progress is kept in `<data>\downloads.json`: a download interrupted by closing the app goes on
+//! goes on using the app. The files of one model download at a time and the others wait their turn; an engine that a
+//! model on the disk waits for has its own turn, beside them (one engine at a time, whoever brings it); each can be
+//! paused, resumed and cancelled. What is in progress is kept in `<data>\downloads.json`: a download interrupted by closing the app goes on
 //! by itself at the next start from the bytes that had arrived, a paused one stays paused. A download brings the
 //! model's engine too, if this computer does not have it yet.
 
 use crate::bridge::{err, BridgeError};
 use anyhow::{bail, Context, Result};
 use engine_cfg::Hardware;
-use mango_common::download::{EngineUnusable, NoSpace, Stopped, Trouble};
+use mango_common::download::{EngineUnusable, NoSpace, Stopped, Trouble, UnknownArchitecture};
 use mango_common::i18n::{lang, Lang};
 use mango_common::{tr, Paths};
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,15 @@ pub struct Download {
     pub error: Option<String>,
     /// The model's files are on the disk: it brings only the engine (the app came with a new one).
     pub engine_only: bool,
+    /// The label of the download it waits behind, with `Waiting`.
+    pub waiting_for: Option<String>,
+}
+
+/// The two turns of the queue: the files of the models, and the engines that models on the disk wait for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Files,
+    Engines,
 }
 
 struct Entry {
@@ -155,6 +165,17 @@ impl Entry {
         self.engine.0 + self.weights.0
     }
 
+    /// The turn it takes: an engine alone is small and is what lets a model on the disk start, so it never waits behind
+    /// the files of a model.
+    fn lane(&self) -> Lane {
+        if self.weights.1 == 0 && self.engine.1 > 0 { Lane::Engines } else { Lane::Files }
+    }
+
+    /// Its engine is still to come: it takes the engine's turn.
+    fn needs_engine(&self) -> bool {
+        self.engine.0 < self.engine.1
+    }
+
     fn view(&self, now: Instant) -> Download {
         Download {
             model: self.model.clone(),
@@ -164,7 +185,8 @@ impl Entry {
             total: self.engine.1 + self.weights.1,
             bytes_per_second: self.speed(now),
             error: self.error.clone(),
-            engine_only: self.weights.1 == 0 && self.engine.1 > 0,
+            engine_only: self.lane() == Lane::Engines,
+            waiting_for: None,
         }
     }
 
@@ -206,8 +228,10 @@ struct Saved {
 #[derive(Default)]
 struct Queue {
     entries: Vec<Entry>,
-    /// A thread is downloading.
-    working: bool,
+    /// The turns that have a thread downloading.
+    working: Vec<Lane>,
+    /// The model whose engine is downloading: one engine at a time, in either turn.
+    engine_by: Option<String>,
     /// Models being taken off the computer (`stop_for_removal`): they cannot be downloaded again until it is done.
     removing: Vec<String>,
     /// The models folder is moving (`Downloads::hold`): nothing downloads.
@@ -215,6 +239,20 @@ struct Queue {
 }
 
 impl Queue {
+    /// The entry `lane` takes next: the first that waits its turn, unless its engine has to wait for another's.
+    fn next(&self, lane: Lane) -> Option<usize> {
+        let i = self.entries.iter().position(|e| e.lane() == lane && e.state == Status::Waiting && !e.cancelled && !e.discarding)?;
+        (self.engine_by.is_none() || !self.entries[i].needs_engine()).then_some(i)
+    }
+
+    /// What a download that waits waits for: the download in its turn, or the one whose engine it needs.
+    fn behind(&self, waiting: &Entry) -> Option<String> {
+        let running = |e: &&Entry| e.running && e.state == Status::Active && !e.cancelled;
+        let in_turn = self.entries.iter().filter(running).find(|e| e.lane() == waiting.lane());
+        let with_engine = self.engine_by.as_ref().filter(|_| waiting.needs_engine()).and_then(|m| self.entries.iter().find(|e| &e.model == m));
+        in_turn.or(with_engine).map(|e| e.label.clone())
+    }
+
     /// The other models among the downloads, for the files they share with `model`.
     fn others(&self, model: &str) -> Vec<String> {
         self.entries.iter().filter(|e| e.model != model && !e.cancelled).map(|e| e.model.clone()).collect()
@@ -254,6 +292,8 @@ struct Inner {
     stop_wait: Duration,
     /// The waits before a download that failed for the network starts again (`RETRY_WAITS`).
     retry_waits: Vec<Duration>,
+    /// Told when the queue or the progress of a download changed (`Downloads::on_change`).
+    moved: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// Callbacks of the queue: `arrived(model)` when a model is whole on the disk, `stopped(model)` when its download ended
@@ -317,7 +357,20 @@ impl Downloads {
             restored: AtomicBool::new(false),
             stop_wait,
             retry_waits,
+            moved: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// From now on `moved` is told whenever the queue or the progress of a download changes. It only passes the news on: it is
+    /// called with the queue locked. Set once.
+    pub fn on_change(&self, moved: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.0.moved.set(moved);
+    }
+
+    fn moved(&self) {
+        if let Some(moved) = self.0.moved.get() {
+            moved();
+        }
     }
 
     /// `model` is being taken off the computer: whoever would load it waits for the end.
@@ -339,7 +392,12 @@ impl Downloads {
     /// The downloads, in the order they were asked.
     pub fn list(&self) -> Vec<Download> {
         let now = Instant::now();
-        self.0.queue.lock().unwrap().entries.iter().filter(|e| !e.cancelled).map(|e| e.view(now)).collect()
+        let q = self.0.queue.lock().unwrap();
+        q.entries
+            .iter()
+            .filter(|e| !e.cancelled)
+            .map(|e| Download { waiting_for: if e.state == Status::Waiting { q.behind(e) } else { None }, ..e.view(now) })
+            .collect()
     }
 
     /// Queues `models`. Nothing is queued if one of them cannot be downloaded: the error says which and why. A model
@@ -353,7 +411,7 @@ impl Downloads {
         }
         for (model, need) in models.iter().zip(needs) {
             match q.entries.iter_mut().find(|e| &e.model == model) {
-                Some(e) => again(e),
+                Some(e) => again(e, Some(need)),
                 None => q.entries.push(Entry::new(model, need, Status::Waiting)),
             }
         }
@@ -369,6 +427,8 @@ impl Downloads {
         }
         e.stop.store(true, Ordering::SeqCst);
         e.state = Status::Paused;
+        // a download waiting for the engine's turn sees its stop at once
+        self.0.settled.notify_all();
         let saved = self.save(&q);
         drop(q);
         (self.0.stopped)(model);
@@ -377,11 +437,13 @@ impl Downloads {
 
     /// A paused download, or one that failed, waits its turn again.
     pub fn resume(&self, model: &str) -> Result<()> {
+        // what it brings is read again: it decides the turn it takes. A model that cannot be looked at now says so when it runs.
+        let need = self.0.source.need(model).ok();
         let mut q = self.0.queue.lock().unwrap();
         if q.removing.iter().any(|m| m == model) {
             bail!("{}", being_removed(&self.0.source.label(model)));
         }
-        again(entry(&mut q, model)?);
+        again(entry(&mut q, model)?, need);
         self.save_and_work(q)
     }
 
@@ -447,6 +509,7 @@ impl Downloads {
         let was_live = matches!(e.state, Status::Active | Status::Waiting);
         e.cancelled = true;
         e.stop.store(true, Ordering::SeqCst);
+        self.0.settled.notify_all();
         // The thread inside it, or the one already deleting its files, does the rest (`finish`, `discarded`).
         if e.running || e.discarding {
             let saved = self.save(&q);
@@ -532,6 +595,7 @@ impl Downloads {
     }
 
     fn save(&self, q: &Queue) -> Result<()> {
+        self.moved();
         if !self.0.restored.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -547,33 +611,37 @@ impl Downloads {
         saved
     }
 
-    /// Starts the thread that downloads, if none is running.
+    /// Starts a thread for each turn that has a download to take and none running.
     fn work(&self, mut q: MutexGuard<'_, Queue>) {
-        if std::mem::replace(&mut q.working, true) {
-            return;
-        }
+        let lanes: Vec<Lane> = [Lane::Files, Lane::Engines].into_iter().filter(|lane| !q.working.contains(lane) && q.next(*lane).is_some()).collect();
+        q.working.extend(&lanes);
         drop(q);
-        let this = self.clone();
-        std::thread::spawn(move || loop {
+        for lane in lanes {
+            let this = self.clone();
+            std::thread::spawn(move || this.take_turns(lane));
+        }
+    }
+
+    /// The downloads of one turn, one after the other, until none is left to take.
+    fn take_turns(&self, lane: Lane) {
+        loop {
             let (model, stop) = {
-                let mut q = this.0.queue.lock().unwrap();
-                if q.holding {
-                    q.working = false;
-                    return;
-                }
-                let Some(e) = q.entries.iter_mut().find(|e| e.state == Status::Waiting && !e.cancelled && !e.discarding) else {
-                    q.working = false;
+                let mut q = self.0.queue.lock().unwrap();
+                let next = if q.holding { None } else { q.next(lane) };
+                let Some(i) = next else {
+                    q.working.retain(|l| *l != lane);
                     return;
                 };
+                let e = &mut q.entries[i];
                 e.state = Status::Active;
                 e.running = true;
                 e.stop = Arc::new(AtomicBool::new(false));
                 e.samples.clear();
                 (e.model.clone(), e.stop.clone())
             };
-            let outcome = this.run_again(&model, &stop);
-            this.finish(&model, outcome);
-        });
+            let outcome = self.run_again(&model, &stop);
+            self.finish(&model, outcome);
+        }
     }
 
     /// A download that fails for the network, or on a server busy for a moment, starts again by itself, from where it stopped, a few times with a longer
@@ -608,7 +676,12 @@ impl Downloads {
         let engine_only = need.weights_bytes == 0;
         let failed = |e: anyhow::Error| if e.is::<Stopped>() { Ended::Stopped } else { Ended::Failed(failure(&need.label, engine_only, &e), e) };
         if need.engine_bytes > 0 {
-            self.0.source.engine(model, stop, &mut |done, total| self.update(model, |e| e.engine = (done, total))).map_err(failed)?;
+            self.begin_engine(model, stop)?;
+            let installed = self.0.source.engine(model, stop, &mut |done, total| self.update(model, |e| e.engine = (done, total)));
+            self.end_engine();
+            installed.map_err(failed)?;
+            // an engine another download had put on the disk meanwhile comes without a byte
+            self.update(model, |e| e.engine.0 = e.engine.1);
             (self.0.engine)(model);
         }
         if need.weights_bytes > 0 {
@@ -617,10 +690,35 @@ impl Downloads {
         Ok(())
     }
 
+    /// Takes the engine's turn: one engine downloads at a time, whoever brings it. The turns pick their downloads so that
+    /// this does not wait; it is what keeps two from going together when one was picked as the other began.
+    fn begin_engine(&self, model: &str, stop: &AtomicBool) -> Result<(), Ended> {
+        let mut q = self.0.queue.lock().unwrap();
+        while q.engine_by.is_some() {
+            if stop.load(Ordering::SeqCst) {
+                return Err(Ended::Stopped);
+            }
+            q = self.0.settled.wait_timeout(q, Duration::from_millis(200)).unwrap().0;
+        }
+        q.engine_by = Some(model.to_string());
+        self.moved();
+        Ok(())
+    }
+
+    /// Gives the engine's turn back: what waited for it can start.
+    fn end_engine(&self) {
+        let mut q = self.0.queue.lock().unwrap();
+        q.engine_by = None;
+        self.0.settled.notify_all();
+        self.moved();
+        self.work(q);
+    }
+
     fn update(&self, model: &str, change: impl FnOnce(&mut Entry)) {
         if let Some(e) = self.0.queue.lock().unwrap().entries.iter_mut().find(|e| e.model == model && e.running) {
             change(e);
             e.sample();
+            self.moved();
         }
     }
 
@@ -702,6 +800,16 @@ fn failure(label: &str, engine_only: bool, e: &anyhow::Error) -> String {
             gb(s.free)
         );
     }
+    if let Some(u) = e.chain().find_map(|c| c.downcast_ref::<UnknownArchitecture>()) {
+        // The general engine is llama.cpp; a fork is named by its key.
+        let engine = if u.engine == "llamacpp" { "llama.cpp" } else { u.engine.as_str() };
+        return tr!(
+            "«{label}» non si scarica: il file «{}» è di architettura «{}», che il motore di questa versione ({engine}) non sa caricare. Scegli un altro modello.",
+            "«{label}» is not downloaded: the file «{}» has the architecture «{}», which this version's engine ({engine}) can't load. Pick another model.",
+            u.file,
+            u.architecture
+        );
+    }
     if let Some(t) = e.chain().find_map(|c| c.downcast_ref::<Trouble>()) {
         return match t {
             Trouble::Network(_) => tr!(
@@ -769,8 +877,11 @@ fn being_removed(label: &str) -> String {
 }
 
 /// A download that was paused, had failed or was being cancelled waits its turn again; any other stays as it is.
-fn again(e: &mut Entry) {
+fn again(e: &mut Entry, need: Option<Need>) {
     if e.cancelled || matches!(e.state, Status::Paused | Status::Failed) {
+        if let Some(need) = need {
+            (e.label, e.engine.1, e.weights.1) = (need.label, need.engine_bytes, need.weights_bytes);
+        }
         e.state = Status::Waiting;
         e.error = None;
         e.cancelled = false;
@@ -904,6 +1015,7 @@ pub async fn models_cancel(app: tauri::AppHandle, key: String) -> Result<(), Bri
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
 
     /// A computer where every model weighs 1000 bytes and arrives 100 bytes at a time; `gate` holds the downloads still
     /// until the test lets them go.
@@ -917,8 +1029,13 @@ mod tests {
         unknown: Vec<String>,
         blind: Vec<String>,
         engine_missing: AtomicBool,
+        /// The models whose engine is missing, one by one (the engine of any model is missing when `engine_missing`).
+        engine_for: Mutex<Vec<String>>,
         /// The engine's download waits while this is true.
         hold_engine: AtomicBool,
+        /// How many engines are downloading now, and the most there were at once.
+        engines_running: AtomicUsize,
+        most_engines_at_once: AtomicUsize,
         /// The models discarded, each with the other models that were among the downloads then.
         discarded: Mutex<Vec<String>>,
         queued_at_discard: Mutex<Vec<Vec<String>>>,
@@ -953,7 +1070,7 @@ mod tests {
             if self.unknown.iter().any(|m| m == model) {
                 return Err(NotNeeded::NotInCatalog.into());
             }
-            let engine_missing = self.engine_missing.load(Ordering::SeqCst);
+            let engine_missing = self.engine_missing.load(Ordering::SeqCst) || self.engine_for.lock().unwrap().iter().any(|m| m == model);
             if self.whole(model) && !engine_missing {
                 return Err(NotNeeded::Present(self.label(model)).into());
             }
@@ -964,12 +1081,20 @@ mod tests {
             format!("Model {model}")
         }
 
-        fn engine(&self, _: &str, _: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+        fn engine(&self, model: &str, stop: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+            let now = self.engines_running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_engines_at_once.fetch_max(now, Ordering::SeqCst);
             while self.hold_engine.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) {
+                    self.engines_running.fetch_sub(1, Ordering::SeqCst);
+                    return Err(Stopped.into());
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
             progress(200, 200);
             self.engine_missing.store(false, Ordering::SeqCst);
+            self.engine_for.lock().unwrap().retain(|m| m != model);
+            self.engines_running.fetch_sub(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -1120,6 +1245,95 @@ mod tests {
         assert_eq!(f.saved(), "[]");
     }
 
+    /// The engine a model on the disk waits for is small and is what lets it start: it does not wait behind the files of
+    /// another model, and arrives while they are still coming.
+    #[test]
+    fn an_engine_alone_does_not_wait_behind_the_files_of_a_model() {
+        let f = fixture();
+        f.fake.arrived.lock().unwrap().insert("a".into(), SIZE);
+        f.fake.engine_for.lock().unwrap().push("a".into());
+        f.ask(&["big"]).unwrap();
+        until("«big» active", || f.states() == states(&[("big", Status::Active)]));
+        f.ask(&["a"]).unwrap();
+        until("the engine of «a» arrived while «big» still comes", || f.arrived() == ["a"]);
+        assert_eq!(f.states(), states(&[("big", Status::Active)]));
+        assert_eq!(*f.engines.lock().unwrap(), ["a"]);
+        f.go();
+        until("all arrived", || f.states().is_empty());
+        f.arrives(&["a", "big"]);
+    }
+
+    /// Engines go one at a time, in the order asked, and the one that waits says which it waits for; a model's files wait
+    /// for the model before them, not for an engine.
+    #[test]
+    fn engines_go_one_at_a_time_and_a_waiting_download_says_what_it_waits_for() {
+        let f = fixture();
+        for model in ["a", "c"] {
+            f.fake.arrived.lock().unwrap().insert(model.into(), SIZE);
+            f.fake.engine_for.lock().unwrap().push(model.into());
+        }
+        f.fake.hold_engine.store(true, Ordering::SeqCst);
+        f.ask(&["a", "c", "big", "next"]).unwrap();
+        until("«a» and «big» active", || {
+            f.states() == states(&[("a", Status::Active), ("c", Status::Waiting), ("big", Status::Active), ("next", Status::Waiting)])
+        });
+        let waits = || f.downloads.list().into_iter().map(|d| d.waiting_for).collect::<Vec<_>>();
+        assert_eq!(waits(), [None, Some("Model a".to_string()), None, Some("Model big".to_string())]);
+        f.fake.hold_engine.store(false, Ordering::SeqCst);
+        until("the engines arrived", || f.arrived() == ["a", "c"]);
+        assert_eq!(f.fake.most_engines_at_once.load(Ordering::SeqCst), 1, "never two engines together");
+        f.go();
+        until("all arrived", || f.states().is_empty());
+        f.arrives(&["a", "c", "big", "next"]);
+    }
+
+    /// A model that brings its engine and its files holds the engine's turn while the engine comes: an engine alone
+    /// waits for it, and goes on beside the files.
+    #[test]
+    fn an_engine_alone_waits_for_the_engine_of_a_model_and_goes_beside_its_files() {
+        let f = fixture();
+        f.fake.arrived.lock().unwrap().insert("a".into(), SIZE);
+        f.fake.engine_for.lock().unwrap().extend(["a".to_string(), "big".to_string()]);
+        f.fake.hold_engine.store(true, Ordering::SeqCst);
+        f.ask(&["big"]).unwrap();
+        until("«big» brings its engine", || f.fake.engines_running.load(Ordering::SeqCst) == 1);
+        f.ask(&["a"]).unwrap();
+        until("«a» waits", || f.states() == states(&[("big", Status::Active), ("a", Status::Waiting)]));
+        assert_eq!(f.downloads.list()[1].waiting_for.as_deref(), Some("Model big"));
+        f.fake.hold_engine.store(false, Ordering::SeqCst);
+        until("the engine of «a» arrived while the files of «big» still come", || f.arrived() == ["a"]);
+        assert_eq!(f.states(), states(&[("big", Status::Active)]));
+        assert_eq!(f.fake.most_engines_at_once.load(Ordering::SeqCst), 1);
+        f.go();
+        until("all arrived", || f.states().is_empty());
+    }
+
+    /// What the queue promises holds for an engine in its own turn: it can be paused, cancelled and resumed, and the next
+    /// engine takes its place.
+    #[test]
+    fn an_engine_in_its_own_turn_can_be_paused_cancelled_and_resumed() {
+        let f = fixture();
+        for model in ["a", "c", "d"] {
+            f.fake.arrived.lock().unwrap().insert(model.into(), SIZE);
+            f.fake.engine_for.lock().unwrap().push(model.into());
+        }
+        f.fake.hold_engine.store(true, Ordering::SeqCst);
+        f.ask(&["big"]).unwrap();
+        until("«big» active", || f.states() == states(&[("big", Status::Active)]));
+        f.ask(&["a", "c", "d"]).unwrap();
+        until("«a» active", || f.states().contains(&("a".to_string(), Status::Active)));
+        f.downloads.pause("a").unwrap();
+        f.downloads.cancel("c").unwrap();
+        until("«d» takes the turn", || f.states().contains(&("d".to_string(), Status::Active)));
+        assert_eq!(f.states(), states(&[("big", Status::Active), ("a", Status::Paused), ("d", Status::Active)]));
+        f.fake.hold_engine.store(false, Ordering::SeqCst);
+        until("«d» arrived", || f.arrived() == ["d"]);
+        f.downloads.resume("a").unwrap();
+        until("«a» arrived", || f.arrived() == ["d", "a"]);
+        f.go();
+        until("all arrived", || f.states().is_empty());
+    }
+
     #[test]
     fn the_progress_counts_the_engine_too_and_the_speed_is_of_the_active_one() {
         let f = fixture();
@@ -1215,6 +1429,7 @@ mod tests {
         assert!((300..SIZE).contains(&kept), "{kept}");
         assert_eq!(f.saved(), r#"[{"model":"a","paused":false},{"model":"b","paused":false}]"#, "no pause was written");
         f.ask(&["c"]).unwrap();
+        // The fake delivers 100 bytes every few milliseconds: 100 ms is time enough for a download that did not stop to show.
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(f.fake.arrived.lock().unwrap()["a"], kept, "nothing downloads while it is held");
         assert!(f.arrived().is_empty());
@@ -1373,7 +1588,7 @@ mod tests {
         until("the deletion started", || !f.fake.discarding.lock().unwrap().is_empty());
         f.ask(&["a"]).unwrap();
         f.go();
-        until("«x» arrived and the thread that downloads left", || f.arrived() == ["x"] && !f.downloads.0.queue.lock().unwrap().working);
+        until("«x» arrived and the thread that downloads left", || f.arrived() == ["x"] && f.downloads.0.queue.lock().unwrap().working.is_empty());
         assert_eq!(f.states(), states(&[("a", Status::Waiting)]), "it waits for the deletion");
         f.fake.hold_discard.store(false, Ordering::SeqCst);
         cancel.join().unwrap().unwrap();
@@ -1395,9 +1610,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             fake.gate.store(true, Ordering::SeqCst);
         });
-        let t0 = Instant::now();
         let removal = f.downloads.stop_for_removal("a").unwrap();
-        assert!(t0.elapsed() >= Duration::from_millis(250), "it returned before the download stopped");
+        assert!(f.fake.gate.load(Ordering::SeqCst), "it returned before the download stopped");
         assert_eq!(*f.fake.discarded.lock().unwrap(), ["a"]);
         assert!(f.arrived().is_empty(), "a model being taken off is not announced");
         assert!(f.states().is_empty());
@@ -1480,7 +1694,7 @@ mod tests {
         assert!(!paths.models.join("owner").exists(), "the downloaded file goes, and its empty folders");
     }
 
-    /// What the engine kept of a model, its last conversation, its system prompts and its on-disk memory, goes with it;
+    /// What the engine kept of a model, its conversations, its system prompts and its on-disk memory, goes with it;
     /// the other models' stays.
     #[test]
     fn a_model_taken_off_takes_its_slot_files_with_it() {
@@ -1490,13 +1704,13 @@ mod tests {
         let (slots, memory) = (paths.data.join("slots"), paths.data.join("memory"));
         std::fs::create_dir_all(&slots).unwrap();
         std::fs::create_dir_all(memory.join("3.5-4b")).unwrap();
-        for name in ["3.5-4b.bin", "3.5-4b.prefix-0123456789abcdef.bin", "ling.bin"] {
+        for name in ["3.5-4b.chat-0123456789abcdef-12.bin", "3.5-4b.prefix-0123456789abcdef.bin", "ling.chat-0123456789abcdef-12.bin"] {
             std::fs::write(slots.join(name), b"x").unwrap();
         }
         std::fs::write(memory.join("3.5-4b").join("a.slot"), b"x").unwrap();
         crate::model_choices::take_off(paths, &hw, None, None, None, "3.5-4b").unwrap();
         let left: Vec<String> = std::fs::read_dir(&slots).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(left, ["ling.bin"]);
+        assert_eq!(left, ["ling.chat-0123456789abcdef-12.bin"]);
         assert!(!memory.join("3.5-4b").exists());
     }
 
@@ -1644,6 +1858,19 @@ mod tests {
             tr!(
                 "Sul disco non c'è spazio per «M»: servono 3,0 GB, ne sono liberi 1,0. Libera spazio e riprova.",
                 "There is no room on the disk for «M»: 3.0 GB are needed, 1.0 are free. Free some space and try again."
+            )
+        );
+    }
+
+    /// A file the engine cannot load says so with the file, its architecture and the engine, and what to do instead of retrying.
+    #[test]
+    fn a_file_the_engine_cannot_load_says_which_and_why() {
+        let e = anyhow::Error::new(UnknownArchitecture { file: "m.gguf".into(), architecture: "newarch".into(), engine: "llamacpp".into() });
+        assert_eq!(
+            failure("M", false, &e),
+            tr!(
+                "«M» non si scarica: il file «m.gguf» è di architettura «newarch», che il motore di questa versione (llama.cpp) non sa caricare. Scegli un altro modello.",
+                "«M» is not downloaded: the file «m.gguf» has the architecture «newarch», which this version's engine (llama.cpp) can't load. Pick another model."
             )
         );
     }
@@ -1807,7 +2034,7 @@ mod tests {
         let exe = paths.engines.join("llamacpp").join(format!("{}-{}", engines["llamacpp"]["version"].as_str().unwrap(), mango_common::Build::Cpu)).join("llama-server.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"").unwrap();
-        let hardware = |_: &Paths| Ok(Hardware { gpus: vec![], cpu: engine_cfg::Cpu { name: "Test CPU".into(), cores: 8, avx2: true, avx512: false }, ram_mib: 65_536, integrated: false, nvml_error: None });
+        let hardware = |_: &Paths| Ok(Hardware { gpus: vec![], cpu: engine_cfg::Cpu { name: "Test CPU".into(), cores: 8, performance_cores: 8, avx2: true, avx512: false }, ram_mib: 65_536, integrated: false, nvml_error: None, cpu_bandwidth_mib_s: None });
         RealWorld { real: Real { paths, hardware }, _dir: dir }
     }
 
@@ -1940,7 +2167,7 @@ mod tests {
             paths: w.real.paths.clone(),
             hardware: |_| {
                 READS.fetch_add(1, Ordering::SeqCst);
-                Ok(Hardware { gpus: vec![], cpu: engine_cfg::Cpu { name: "Test CPU".into(), cores: 8, avx2: true, avx512: false }, ram_mib: 65_536, integrated: false, nvml_error: None })
+                Ok(Hardware { gpus: vec![], cpu: engine_cfg::Cpu { name: "Test CPU".into(), cores: 8, performance_cores: 8, avx2: true, avx512: false }, ram_mib: 65_536, integrated: false, nvml_error: None, cpu_bandwidth_mib_s: None })
             },
         };
         let needs = counted.needs(&["3.5-4b".to_string(), "3.5-2b".to_string()]).unwrap();

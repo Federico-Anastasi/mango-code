@@ -9,6 +9,8 @@ export function createModelsDir(onDone: () => void) {
   const api = () => window.__MANGO_DESKTOP__?.modelsDir
   const [state, setState] = createSignal<MangoModelsDir>()
   const [move, setMove] = createSignal<MangoModelsDirMove>({ status: "idle" })
+  // the app could not say whether the folder is fixed: the control shows, as it did before the app answered anything
+  const [unread, setUnread] = createSignal(false)
   // the row the user started the last move from: its end is told there
   const [target, setTarget] = createSignal<string>()
 
@@ -20,7 +22,7 @@ export function createModelsDir(onDone: () => void) {
           setState(found)
           setMove(found.moving)
         },
-        () => undefined,
+        () => setUnread(true),
       )
   void read()
 
@@ -40,6 +42,8 @@ export function createModelsDir(onDone: () => void) {
     target,
     /** What the user starts is told in this row until another begins. */
     start: setTarget,
+    /** The folder can be changed: not fixed by the app, or no app to ask (the controls then stay, off). Unknown until the app has answered. */
+    changeable: () => !api() || state()?.pinned === false || (unread() && state() === undefined),
     /** A move is under way or waits for the app to start again: no other can begin. */
     busy: () => ["moving", "moved", "restarting"].includes(move().status),
   }

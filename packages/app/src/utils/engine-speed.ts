@@ -100,6 +100,28 @@ export function lastActivity(parts: readonly Part[] | undefined) {
   return latest
 }
 
+export type RunningTool = { tool: string; input: Record<string, unknown> }
+
+/** The tool that runs in the step that is not finished: the model waits for it and the engine is not working. */
+export function runningTool(
+  last: Pick<AssistantMessage, "time"> | undefined,
+  parts: readonly Part[] | undefined,
+): RunningTool | undefined {
+  if (!last || typeof last.time.completed === "number") return
+  const part = parts?.find((item) => item.type === "tool" && item.state.status === "running")
+  return part?.type === "tool" ? { tool: part.tool, input: part.state.input ?? {} } : undefined
+}
+
+/**
+ * What the row under the answer shows: the engine while it really writes or reads (`working`: a tool can start while the
+ * model still writes the next call), else the tool that runs, else the engine's numbers when it has any.
+ */
+export const engineRow = (input: { tool: RunningTool | undefined; live: boolean; working: boolean; text: boolean }) => {
+  if (input.live && input.working && input.text) return "engine" as const
+  if (input.tool) return "tool" as const
+  return input.live && input.text ? ("engine" as const) : undefined
+}
+
 /**
  * The model's working time in a conversation: the sum of the duration of every step. A step with no end
  * counts only if it is the last one and the model is working: one left open (app closed or restarted
@@ -111,14 +133,27 @@ export function sessionWorkMs<M extends Pick<AssistantMessage, "time">>(
   working: boolean,
   now: number,
   activityOf?: (message: M) => number | undefined,
+  waitedOf?: (message: M, until: number) => number,
 ) {
   const last = messages.length - 1
   return messages.reduce((total, message, index) => {
     if (message.time.completed === undefined && !(working && index === last)) {
       const end = activityOf?.(message)
-      return end !== undefined && end > message.time.created ? total + end - message.time.created : total
+      // an interrupted step: a question left open waited only until the step's last activity, not until now
+      return end !== undefined && end > message.time.created
+        ? total + Math.max(0, end - message.time.created - (waitedOf?.(message, end) ?? 0))
+        : total
     }
-    return total + stepMs(message, now)
+    return total + Math.max(0, stepMs(message, now) - (waitedOf?.(message, now) ?? 0))
+  }, 0)
+}
+
+/** How long a step's questions waited for the user's answer, up to `now` for one still waiting: time the model did not work. */
+export function answerWaitMs(parts: readonly Part[] | undefined, now: number) {
+  return (parts ?? []).reduce((total, part) => {
+    if (part.type !== "tool" || part.tool !== "question" || !("time" in part.state)) return total
+    const { start, end } = part.state.time as { start?: number; end?: number }
+    return typeof start === "number" ? total + Math.max(0, (end ?? now) - start) : total
   }, 0)
 }
 

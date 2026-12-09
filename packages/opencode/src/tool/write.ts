@@ -2,7 +2,6 @@ import { Schema } from "effect"
 import * as path from "path"
 import { Effect } from "effect"
 import * as Tool from "./tool"
-import { LSP } from "@/lsp/lsp"
 import { createTwoFilesPatch } from "diff"
 import DESCRIPTION from "./write.txt"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -15,8 +14,7 @@ import { keepLineEndings, trimDiff } from "./edit"
 import { assertExternalDirectoryEffect } from "./external-directory"
 import { ProjectPath } from "./project-path"
 import * as Bom from "@/util/bom"
-
-const MAX_PROJECT_DIAGNOSTICS_FILES = 5
+import { FileBackup } from "@/file-backup"
 
 export const Parameters = Schema.Struct({
   content: Schema.String.annotate({ description: "The content to write to the file" }),
@@ -28,10 +26,10 @@ export const Parameters = Schema.Struct({
 export const WriteTool = Tool.define(
   "write",
   Effect.gen(function* () {
-    const lsp = yield* LSP.Service
     const fs = yield* FSUtil.Service
     const events = yield* EventV2Bridge.Service
     const format = yield* Format.Service
+    const backups = yield* FileBackup.Service
 
     return {
       description: DESCRIPTION,
@@ -61,10 +59,13 @@ export const WriteTool = Tool.define(
             },
           })
 
+          const kept = yield* backups.keep(filepath)
           yield* fs.writeWithDirs(filepath, Bom.join(contentNew, desiredBom))
           if (yield* format.file(filepath)) {
             yield* Bom.syncFile(fs, filepath, desiredBom)
           }
+          const backup = yield* backups.record(filepath, kept)
+          yield* ctx.metadata({ metadata: { backup } })
           yield* events.publish(FileSystem.Event.Edited, { file: filepath })
           yield* events.publish(Watcher.Event.Updated, {
             file: filepath,
@@ -77,29 +78,12 @@ export const WriteTool = Tool.define(
             ? `Wrote file successfully, outside the project folder: ${filepath}. The project folder is ${instance.directory}.`
             : "Wrote file successfully."
           if (located.note) output += `\n${located.note}`
-          yield* lsp.touchFile(filepath, "document")
-          const diagnostics = yield* lsp.diagnostics()
-          const normalizedFilepath = FSUtil.normalizePath(filepath)
-          let projectDiagnosticsCount = 0
-          for (const [file, issues] of Object.entries(diagnostics)) {
-            const current = file === normalizedFilepath
-            if (!current && projectDiagnosticsCount >= MAX_PROJECT_DIAGNOSTICS_FILES) continue
-            const block = LSP.Diagnostic.report(current ? filepath : file, issues)
-            if (!block) continue
-            if (current) {
-              output += `\n\nLSP errors detected in this file, please fix:\n${block}`
-              continue
-            }
-            projectDiagnosticsCount++
-            output += `\n\nLSP errors detected in other files:\n${block}`
-          }
-
           return {
             title: path.relative(instance.worktree, filepath),
             metadata: {
-              diagnostics,
               filepath,
               exists: exists,
+              backup,
             },
             output,
           }

@@ -1,15 +1,17 @@
 {
   "_note": "Mango Code's model catalog, read by the app (engine-cfg). Adding a model = adding an entry here and its place in 'order'. The gguf/mmproj paths are relative to the models folder (mango-paths.json). 'repo', 'revision' and 'files' (path, size, sha256) say where to download a model from and how to verify it; 'ctx' and 'memory' (K+V cache per token at f16 and fixed state, from the GGUF header) estimate whether it fits in the PC's memory. How it runs on specific hardware is in profiles/.",
-  "_engine": "'requires_engine': the weights are in a format the official llama.cpp cannot read (toq): the model runs only where a profile says how. A 'files' entry with 'engine' is for that engine only: each PC downloads the files of the engine the model runs with, and that engine opens its file instead of 'gguf'.",
+  "_engine": "'requires_engine': the engine the model needs, because the official llama.cpp cannot read its weights (toq: the model runs only where a profile says how) or reads them otherwise than the model was trained (fusion: the general plan runs it with that engine). A 'files' entry with 'engine' is for that engine only: each PC downloads the files of the engine the model runs with, and that engine opens its file instead of 'gguf'.",
+  "_harness": "'harness': the harness the agent gives the model, one built into the agent ('mango-harness-1' or 'mango-harness-2'). A model that has it is trained on that harness: it is its harness, the settings show it without a menu and the user cannot change it. A model without it uses the one the user chose, or Mango Harness 1.",
   "_active_permille": "In MoE models, the thousandths of the weights the engine reads for each token: the rest of the model plus the chosen experts (expert_used_count over expert_count), from the GGUF header. They tell which model is probably the fastest; in dense models it is missing (they read everything).",
+  "_on_cpu": "A 'files' entry with 'on_cpu' is a piece of a split model that holds only the tensors the engine keeps on the processor and reads from the disk as it needs them, never on a card (today the per-layer embedding table, a GGUF piece with that one tensor): it is downloaded and needed on the disk like the others, but it takes no memory of the cards and each token reads a row of it, not all of it. A model's 'memory', 'active_permille' and the sizes of its weights are those of the rest.",
   "_image": "'image': the model makes images instead of writing. It is not in 'order' and is not among the models of a conversation; its engine is stable-diffusion.cpp ('sd' in mango-engines.json). 'diffusion' is the weights that draw, 'encoder' the model that reads the request, 'vae' the one that turns the result into pixels: paths relative to the models folder, each among 'files'. 'steps' and 'cfg_scale' are the values whoever made the model gives for it. 'license' is the license of the weights that draw. 'about' is the line under its name in the settings, in both languages, as for the models that write. 'image_default' is the model used for a picture when none is named.",
   "image_default": "z-image-turbo",
   "_about": "'about' is the one line the app shows under a model's name, in Italian and English; a model without it has no line. The line must be true on every computer: what depends on the PC (which model is the fastest here) is not written here.",
-  "_sampling": "'sampling': the values recommended by whoever made the model (temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty), those of the mode the model starts in with its chat template here (reasoning on for 3.6, 3.8, bonsai2, lfm, ling, toq; off for 3.5-4b and 3.5-2b, whose template turns it on only on request); a value the card does not give is missing. toq has no card of its own for this: it takes the base model's (Qwen3.8-27B).",
+  "_sampling": "'sampling': the values recommended by whoever made the model (temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty), those of the mode the model starts in with its chat template here (reasoning on for 3.6, qwen4, 3.8, bonsai2, lfm, ling, toq; off for 3.5-4b and 3.5-2b, whose template turns it on only on request); a value the card does not give is missing. toq has no card of its own for this: it takes the base model's (Qwen3.8-27B).",
   "ctx": 131072,
   "_ctx": "A local model's 'ctx' is the maximum it supports (GGUF header): the general plan takes it and goes lower only if memory is not enough or the user chose less. This global 'ctx' is the maximum of a model that does not say its own. A profile has the context measured on its hardware.",
   "default": "3.6",
-  "order": ["3.6", "3.8", "bonsai2", "toq", "lfm", "ling", "3.5-4b", "3.5-2b"],
+  "order": ["3.6", "qwen4", "inkling", "3.8", "bonsai2", "toq", "lfm", "ling", "fusion", "3.5-4b", "3.5-2b"],
   "_order": "The recommended local models in the order they are listed (selector, first run): each local model of 'models' appears once. The user's models follow, then the cloud ones.",
   "models": {
     "toq": {
@@ -65,6 +67,54 @@
         "state_mib": 63
       },
       "active_permille": 170
+    },
+    "qwen4": {
+      "label": "Qwen4-35B-A3B",
+      "quant": "UD-IQ3_XXS",
+      "kind": "MoE 35B / 3B active",
+      "about": { "it": "Il Qwen più recente. Legge anche le immagini.", "en": "The newest Qwen. Also reads images." },
+      "sampling": { "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0 },
+      "gguf": "Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+      "mmproj": "Qwen4-35B-A3B-GGUF/mmproj-F16.gguf",
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "files": [
+        { "path": "Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", "name": "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", "size": 17214963808, "sha256": "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb" },
+        { "path": "Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf", "name": "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "on_cpu": true },
+        { "path": "Qwen4-35B-A3B-GGUF/mmproj-F16.gguf", "size": 899283200, "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6" }
+      ],
+      "_gguf": "Two pieces, which must stay next to each other: the engine opens the first (it holds the MTP head, one extra layer) and finds the second by its name. The second holds only the per-layer embedding table (11.5 GB): the engine keeps it on the processor and reads it from the disk as it needs it, so it is 'on_cpu'.",
+      "ctx": 131072,
+      "memory": {
+        "kv_kib_token": 25,
+        "state_mib": 63
+      },
+      "active_permille": 176
+    },
+    "inkling": {
+      "label": "Inkling 2 Mini",
+      "quant": "UD-IQ4_XS",
+      "kind": "MoE 128x1.8B / looped",
+      "about": { "it": "Ripassa tre volte i suoi strati centrali. Legge anche le immagini.", "en": "Goes through its middle layers three times. Also reads images." },
+      "sampling": { "temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0 },
+      "_sampling": "The values the model's own header gives (general.sampling.*).",
+      "gguf": "Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "mmproj": "Inkling-2-Mini-GGUF/mmproj-F16.gguf",
+      "repo": "unsloth/Inkling-2-Mini-GGUF",
+      "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+      "files": [
+        { "path": "Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf", "size": 15733756512, "sha256": "374970bf6f151fc50da49419751c3e77b82e373a3b9445ded617bd386cd12163" },
+        { "path": "Inkling-2-Mini-GGUF/mmproj-F16.gguf", "size": 639348160, "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f" }
+      ],
+      "ctx": 1048576,
+      "memory": {
+        "kv_kib_token": 32,
+        "state_mib": 200,
+        "looped": true
+      },
+      "_memory": "24 layers, the middle ones (6 to 17) run three times: 48 places that keep a cache. 8 of them look at the whole context (layers 5 and 23, and 11 and 17 three times each): 8 x 8 KV heads x 128 x 2 (K and V) x 2 bytes = 32 KiB a token at f16. The other 40 have a window of 1,024 tokens: (1,024 + a batch of 256) x 40 x 4 KiB = 200 MiB that do not grow with the context.",
+      "active_permille": 247,
+      "_active_permille": "A token reads 3.88 GB of the 15.73 of the file: the experts chosen in each layer, and the middle layers three times."
     },
     "deepseek": {
       "label": "DeepSeek V4.1 Flash",
@@ -181,6 +231,29 @@
       "revision": "01b850e29ed5b44e2b810160ff980a9bb353296f",
       "files": [
         { "path": "Ling-3.0-tiny-GGUF/Ling-3.0-tiny-Q4_K_M.gguf", "size": 4823894944, "sha256": "246d67d45f5b0c7447ca0ce0bdb8b46b8a47b593c5068635dc16422c051d7be9" }
+      ],
+      "ctx": 131072,
+      "memory": {
+        "kv_kib_token": 7,
+        "state_mib": 20
+      },
+      "active_permille": 185
+    },
+    "fusion": {
+      "label": "Mango Fusion 0.1",
+      "quant": "Q4_K_M",
+      "kind": "MoE 7.9B / 1.3B active / hybrid linear attention",
+      "about": { "it": "Ling-3.0-tiny con la vista e addestrato su Mango Harness 2.", "en": "Ling-3.0-tiny with vision, trained on Mango Harness 2." },
+      "sampling": { "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
+      "gguf": "Mango-Fusion-0.1-GGUF/mango-fusion-0.1-Q4_K_M.gguf",
+      "mmproj": "Mango-Fusion-0.1-GGUF/mango-fusion-0.1-mmproj-f16.gguf",
+      "repo": "federico-anastasi/Mango-Fusion-0.1-GGUF",
+      "revision": "dca0436c0ca949c3d65235d659e07b028d27e7d9",
+      "requires_engine": "fusion",
+      "harness": "mango-harness-2",
+      "files": [
+        { "path": "Mango-Fusion-0.1-GGUF/mango-fusion-0.1-Q4_K_M.gguf", "size": 4823897920, "sha256": "f8ec21b9b533aaca9531e8e0d79a327546067374c7df8294a983b21f195bc404" },
+        { "path": "Mango-Fusion-0.1-GGUF/mango-fusion-0.1-mmproj-f16.gguf", "size": 856801344, "sha256": "02e1df4230fbac36e7a5bf37447e4b95a9c28381d61da22706055ddcb18c004c" }
       ],
       "ctx": 131072,
       "memory": {

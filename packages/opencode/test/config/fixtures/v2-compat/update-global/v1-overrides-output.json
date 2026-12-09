@@ -1,6 +1,5 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "snapshots": true,
   "agents": {
     "reviewer": {
       "disabled": false
@@ -18,7 +17,6 @@
       "enabled": false
     }
   },
-  "snapshot": false,
   "permission": {
     "read": "deny"
   },

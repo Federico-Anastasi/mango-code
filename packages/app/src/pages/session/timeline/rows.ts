@@ -1,6 +1,6 @@
 import { parseCommentNote, readCommentMetadata } from "@/utils/comment-note"
 import type { SessionMessageInfo } from "@opencode-ai/client/promise"
-import { AssistantMessage, Part, SessionStatus, UserMessage } from "@opencode-ai/sdk/v2"
+import { AssistantMessage, CompactionPart, Part, SessionStatus, UserMessage } from "@opencode-ai/sdk/v2"
 import { groupParts, renderable, type PartGroup } from "@opencode-ai/session-ui/message-part"
 import { HIDDEN_TOOLS, hasContent } from "@opencode-ai/session-ui/message-part-text"
 import { TimelineRow, type SummaryDiff } from "./timeline-row"
@@ -15,16 +15,13 @@ export { TimelineRow, type SummaryDiff } from "./timeline-row"
 
 export type TimelineRowMap = {
   TurnGap: { userMessageID: string }
-  CommentStrip: {
-    userMessageID: string
-  }
   UserMessage: {
     userMessageID: string
-    anchor: boolean
   }
   TurnDivider: {
     userMessageID: string
     label: "compaction" | "interrupted"
+    loweredTo: number | undefined
   }
   AssistantPart: {
     userMessageID: string
@@ -43,7 +40,6 @@ export namespace Timeline {
     getMessage: (messageID: string) => UserMessage | AssistantMessage | undefined,
     getMessageParts: (messageID: string) => Part[],
     status: SessionStatus["type"],
-    inlineComments: boolean,
     projectedUserMessages: UserMessage[],
   ) {
     const turns: { user: UserMessage; assistants: AssistantMessage[] }[] = []
@@ -95,7 +91,6 @@ export namespace Timeline {
           index,
           status,
           turn.user.id === activeMessageID,
-          inlineComments,
         ),
       ),
     }
@@ -108,21 +103,22 @@ export namespace Timeline {
     index: number,
     status: SessionStatus["type"],
     isActive: boolean,
-    // v2 renders comments inside the user message attachments row instead of a strip row
-    inlineComments: boolean,
   ) {
     const rows: TimelineRow.TimelineRow[] = []
 
     const previousUserMessage = index > 0
     const userParts = getMessageParts(userMessage.id)
-    const comments = userParts.flatMap((p) => MessageComment.fromPart(p) ?? [])
-    const compaction = userParts.some((p) => p.type === "compaction")
+    const asked = userParts.find((p): p is CompactionPart => p.type === "compaction")
+    const compaction = asked !== undefined
+    const loweredTo = asked?.lowered_to
     const interruptedMessageIndex = assistantMessages.findIndex((m) => m.error?.name === "MessageAbortedError")
     const interrupted = interruptedMessageIndex !== -1
     const latestError = assistantMessages.at(-1)?.error
     const error = latestError?.name === "MessageAbortedError" ? undefined : latestError
 
-    // the text of a summary is for the model: the turn shows where it happened (`summarized`), not what it says
+    // the text of a summary is for the model: the turn shows where it happened (`summarized`), not what it says; the
+    // request for it shows only until the summary is there, so that one summary is one row
+    const summarized = assistantMessages.some((message) => message.summary && !message.error)
     const assistantPartRefs = assistantMessages.flatMap((message, messageIndex) =>
       (message.summary ? [] : getMessageParts(message.id))
         .filter((part) => renderable(part))
@@ -138,7 +134,7 @@ export namespace Timeline {
           : [],
       ),
       ...assistantMessages.flatMap((message, index) =>
-        message.summary ? [{ index, item: { type: "summarized" as const, messageID: message.id } }] : [],
+        message.summary && !message.error ? [{ index, item: { type: "summarized" as const, messageID: message.id } }] : [],
       ),
       ...assistantMessages.flatMap((message, index) =>
         !message.error && getMessageParts(message.id).some(repeatedPart)
@@ -153,28 +149,19 @@ export namespace Timeline {
     })
     if (previousUserMessage) rows.push(new TimelineRow.TurnGap({ userMessageID: userMessage.id }))
 
-    if (comments.length > 0 && !inlineComments)
-      rows.push(
-        new TimelineRow.CommentStrip({
-          userMessageID: userMessage.id,
-        }),
-      )
-
     const notice = teamNotice(userParts)
     rows.push(
       notice
-        ? new TimelineRow.TeamNotice({ userMessageID: userMessage.id, kind: notice.kind, agent: notice.agent, text: notice.text, excerpt: notice.excerpt })
-        : new TimelineRow.UserMessage({
-            userMessageID: userMessage.id,
-            anchor: inlineComments || comments.length === 0,
-          }),
+        ? new TimelineRow.TeamNotice({ userMessageID: userMessage.id, kind: notice.kind, agent: notice.agent, text: notice.text, excerpt: notice.excerpt, left: notice.left })
+        : new TimelineRow.UserMessage({ userMessageID: userMessage.id }),
     )
 
-    if (compaction && !error) {
+    if (compaction && !latestError && !summarized) {
       rows.push(
         new TimelineRow.TurnDivider({
           userMessageID: userMessage.id,
           label: "compaction",
+          loweredTo,
         }),
       )
     }
@@ -186,6 +173,7 @@ export namespace Timeline {
           new TimelineRow.TurnDivider({
             userMessageID: userMessage.id,
             label: "interrupted",
+            loweredTo: undefined,
           }),
         )
         return
@@ -199,7 +187,7 @@ export namespace Timeline {
         return
       }
       if (item.type === "summarized") {
-        rows.push(new TimelineRow.Summarized({ userMessageID: userMessage.id, messageID: item.messageID }))
+        rows.push(new TimelineRow.Summarized({ userMessageID: userMessage.id, messageID: item.messageID, loweredTo }))
         return
       }
 
@@ -262,6 +250,10 @@ export namespace Timeline {
         new TimelineRow.Error({
           userMessageID: userMessage.id,
           overflow: error.name === "ContextOverflowError",
+          size:
+            error.name === "ContextOverflowError" && typeof error.data?.tokens === "number" && typeof error.data?.context === "number"
+              ? { tokens: error.data.tokens, context: error.data.context }
+              : undefined,
           // mango-code: this PC's model closed in the middle of the answer (the agent marks it): «Retry» sends it again
           retry: error.name === "APIError" && error.data?.metadata?.engine === "closed",
           text: unwrapErrorMessage(

@@ -122,6 +122,10 @@
   display: none;
 }
 
+[data-slot="settings-v2-row-title"]:empty {
+  display: none;
+}
+
 [data-slot="settings-v2-row-control"] {
   display: flex;
   min-width: 0;

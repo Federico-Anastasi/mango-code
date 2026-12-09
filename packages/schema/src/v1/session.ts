@@ -57,6 +57,9 @@ export type APIError = Schema.Schema.Type<typeof APIError.Schema>
 export const ContextOverflowError = namedError("ContextOverflowError", {
   message: Schema.String,
   responseBody: Schema.optional(Schema.String),
+  /** What the request that did not fit weighs, in tokens, and the context it did not fit in: when they are known. */
+  tokens: Schema.optional(NonNegativeInt),
+  context: Schema.optional(NonNegativeInt),
 })
 export const ContentFilterError = namedError("ContentFilterError", {
   message: Schema.String,
@@ -198,6 +201,8 @@ export const CompactionPart = Schema.Struct({
   auto: Schema.Boolean,
   tail_start_id: Schema.optional(MessageID),
   users_from_id: Schema.optional(MessageID),
+  // mango-code: the context of the model, in tokens, when it was lowered below what the conversation needs
+  lowered_to: Schema.optional(NonNegativeInt),
 }).annotate({ identifier: "CompactionPart" })
 export type CompactionPart = Types.DeepMutable<Schema.Schema.Type<typeof CompactionPart>>
 
@@ -471,6 +476,8 @@ export const Assistant = Schema.Struct({
     root: Schema.String,
   }),
   summary: Schema.optional(Schema.Boolean),
+  // mango-code: the context of the model, in tokens, when the step began
+  context: Schema.optional(NonNegativeInt),
   cost: Schema.Finite,
   tokens: Schema.Struct({
     total: Schema.optional(Schema.Finite),
@@ -544,6 +551,9 @@ const SessionRevert = Schema.Struct({
   partID: optional(PartID),
   snapshot: optional(Schema.String),
   diff: optional(Schema.String),
+  oldHistory: optional(Schema.Boolean),
+  commands: optional(Schema.Boolean),
+  changed: optional(Schema.Array(Schema.String)),
 })
 
 const SessionModel = Schema.Struct({

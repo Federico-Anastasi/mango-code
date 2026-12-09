@@ -3,15 +3,18 @@ import { HttpServerResponse } from "effect/unstable/http"
 import { inArray } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionTable } from "@opencode-ai/core/session/sql"
-import { engineWait, liveTimings, readingProgress } from "@/provider/engine-timings"
+import { GlobalBus } from "@/bus/global"
+import { engineWait, liveTimings, readingNow } from "@/provider/engine-timings"
+import { announceSpeed, speedChanged } from "@/provider/engine-speed-changes"
 import { engineQueue, type EngineRequest } from "@/provider/engine-queue"
 import { isDefaultTitle } from "@/session/session"
 
-// mango-code: live engine speed for the web UI. The page polls this route while the model works; `live` is
-// empty when the engine is not writing (the numbers of finished steps are on the messages). `reading` is there
-// only while the engine re-reads the context before answering, and it is the only time the engine is queried:
-// while writing, `live` is enough.
-// `wait` says why a request in progress has no numbers yet: GPUs on loan or model loading.
+// mango-code: live engine speed for the web UI. The route says it as it is now, and the same JSON is announced on the event
+// stream as `mango.engine.speed` each time it changes (at most every 250 ms): the page reads the route once when it starts
+// to watch and follows the events. `live` is empty when the engine is not writing (the numbers of finished steps are on the
+// messages). `reading` is there only while the engine re-reads the context before answering: the engine says how far it is in
+// the chunks of the stream (`return_progress`). `wait` says why a request in progress has no numbers yet: GPUs on loan or
+// model loading; it is asked of the engine's manager when a request is queued or the app announces another state.
 // The engine serves one conversation at a time: `active` says which (the numbers above are its),
 // `waiting` which ones wait their turn, in order. `title` is absent if the conversation has no real name
 // yet (default title).
@@ -44,7 +47,9 @@ export function describeQueue(
   return { active: queue.active ? ref(queue.active) : null, waiting: queue.waiting.map(ref) }
 }
 
-export function engineSpeedEffect(database: Database.Interface) {
+export const SPEED_EVENT = "mango.engine.speed"
+
+export function engineSpeedSnapshot(database: Database.Interface) {
   return Effect.gen(function* () {
     const queue = engineQueue()
     const ids = [queue.active, ...queue.waiting].flatMap((request) => (request ? [request.sessionID] : []))
@@ -59,9 +64,30 @@ export function engineSpeedEffect(database: Database.Interface) {
       for (const row of rows) info.set(row.id, { title: row.title, directory: row.directory })
     }
     const live = liveTimings() ?? null
-    const reading = live ? null : ((yield* Effect.promise(() => readingProgress())) ?? null)
+    const reading = live ? null : (readingNow() ?? null)
     // A request in progress with no numbers and no prefill: maybe the engine waits for the GPUs or loads the model.
     const wait = queue.active && !live && !reading ? ((yield* Effect.promise(() => engineWait())) ?? null) : null
-    return HttpServerResponse.jsonUnsafe({ live, reading, wait, ...describeQueue(queue, info) })
+    return { live, reading, wait, ...describeQueue(queue, info) }
   })
+}
+
+export function engineSpeedEffect(database: Database.Interface) {
+  return engineSpeedSnapshot(database).pipe(Effect.map((snapshot) => HttpServerResponse.jsonUnsafe(snapshot)))
+}
+
+/**
+ * Announces the speed on the event stream each time it changes (`announceSpeed`). The state the app announces (`mango.state`) is
+ * a change too: the wait for the cards or for a load comes from it.
+ */
+export function announceEngineSpeed(database: Database.Interface) {
+  const stop = announceSpeed(
+    () => Effect.runPromise(engineSpeedSnapshot(database)),
+    (snapshot) => GlobalBus.emit("event", { directory: "global", payload: { type: SPEED_EVENT, properties: snapshot } }),
+  )
+  const heard = (event: { payload: { type?: string } }) => event.payload.type === "mango.state" && speedChanged()
+  GlobalBus.on("event", heard)
+  return () => {
+    stop()
+    GlobalBus.off("event", heard)
+  }
 }

@@ -3,6 +3,7 @@ import { describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit, Layer } from "effect"
 import type * as Scope from "effect/Scope"
+import fs from "fs"
 import os from "os"
 import path from "path"
 import { Config } from "@/config/config"
@@ -96,6 +97,12 @@ const bash = (() => {
   if (Shell.name(shell) === "bash") return shell
   return Shell.gitbash()
 })()
+// Git Bash mounts /tmp on the process's TEMP or on the user's own temporary folder, and which one is not stable from one
+// start of bash to the next on the same computer: the permission is for one of the two, never for a path read literally.
+const gitBashTmps = () =>
+  [os.tmpdir(), ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, "Temp")] : [])].map((dir) =>
+    glob(path.join(dir, "*")),
+  )
 const shells = (() => {
   if (process.platform !== "win32") {
     const shell = Shell.acceptable()
@@ -217,13 +224,34 @@ describe("tool.shell", () => {
       ),
     )
 
-    it.live(`says what to use instead of a heredoc [${item.label}]`, () =>
+    it.live(`runs a heredoc as a here-string: a file in UTF-8 and the text of a program's input [${item.label}]`, () =>
       withShell(
         item,
         runIn(
           projectRoot,
           Effect.gen(function* () {
-            const result = yield* run({ command: "cat > heredoc-probe.txt << 'EOF'\nhello\nEOF" })
+            const file = path.join(projectRoot, `heredoc-written-${item.label}.txt`)
+            const written = yield* run({ command: `cat > ${path.basename(file)} << 'EOF'\nhéllo don't\n\nlast\nEOF\ncat >> ${path.basename(file)} <<-EOF\n\tmore\n\tEOF` })
+            const bytes = yield* Effect.promise(() => Bun.file(file).bytes())
+            yield* Effect.promise(() => Bun.file(file).delete())
+            expect(written.metadata.exit).toBe(0)
+            expect(new TextDecoder().decode(bytes)).toBe("héllo don't\n\nlast\nmore\n")
+            expect(bytes[0]).not.toBe(0xef)
+            const piped = yield* run({ command: `& ${bin} -e "console.log((await Bun.stdin.text()).trim())" << 'EOF'\nàèéìòù\nEOF` })
+            expect(piped.output).toContain("àèéìòù")
+            expect(piped.output).not.toContain("shell_metadata")
+          }),
+        ),
+      ),
+    )
+
+    it.live(`says what to use instead of a heredoc that PowerShell cannot have [${item.label}]`, () =>
+      withShell(
+        item,
+        runIn(
+          projectRoot,
+          Effect.gen(function* () {
+            const result = yield* run({ command: "cat > heredoc-probe.txt << EOF\nhello $USER\nEOF" })
             expect(result.metadata.exit).not.toBe(0)
             expect(result.output).toContain("<shell_metadata>")
             expect(result.output).toContain("no heredoc")
@@ -1186,7 +1214,7 @@ describe("tool.shell permissions", () => {
             Effect.gen(function* () {
               const err = new Error("stop after permission")
               const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
-              const want = glob(path.join(os.tmpdir(), "*"))
+              const want = gitBashTmps()
               expect(
                 yield* fail(
                   {
@@ -1196,11 +1224,10 @@ describe("tool.shell permissions", () => {
                   capture(requests, err),
                 ),
               ).toMatchObject({ message: err.message })
-              expect(requests[0]).toMatchObject({
-                permission: "external_directory",
-                patterns: [want],
-                always: [want],
-              })
+              expect(requests[0]).toMatchObject({ permission: "external_directory" })
+              expect(requests[0].patterns).toHaveLength(1)
+              expect(want).toContain(requests[0].patterns[0])
+              expect(requests[0].always).toEqual(requests[0].patterns)
             }),
           ),
         ),
@@ -1214,7 +1241,7 @@ describe("tool.shell permissions", () => {
             Effect.gen(function* () {
               const err = new Error("stop after permission")
               const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
-              const want = glob(path.join(os.tmpdir(), "*"))
+              const want = gitBashTmps()
               expect(
                 yield* fail(
                   {
@@ -1223,11 +1250,10 @@ describe("tool.shell permissions", () => {
                   capture(requests, err),
                 ),
               ).toMatchObject({ message: err.message })
-              expect(requests[0]).toMatchObject({
-                permission: "external_directory",
-                patterns: [want],
-                always: [want],
-              })
+              expect(requests[0]).toMatchObject({ permission: "external_directory" })
+              expect(requests[0].patterns).toHaveLength(1)
+              expect(want).toContain(requests[0].patterns[0])
+              expect(requests[0].always).toEqual(requests[0].patterns)
             }),
           ),
         ),
@@ -1396,6 +1422,62 @@ describe("tool.shell abort", () => {
           expect(res.output).toContain("before")
           expect(res.output).toContain("User aborted the command")
           expect(collected.length).toBeGreaterThan(0)
+        }),
+      ),
+    15_000,
+  )
+
+  it.live(
+    "stops a command and the programs it runs within seconds when the user stops the turn",
+    () =>
+      // in Git Bash, and the program it runs is the same bash: `bash` on the PATH can be another one (WSL's)
+      withShell(
+        { label: "bash", shell: bash! },
+        runIn(
+          projectRoot,
+          Effect.gen(function* () {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shell-stop-"))
+            const controller = new AbortController()
+            const pidFile = path.join(dir, "hung.pid")
+            // the turn is stopped once the command runs: on a busy computer bash can take seconds to start
+            let stopped = 0
+            const watch = setInterval(() => {
+              if (!fs.existsSync(pidFile) || fs.statSync(pidFile).size === 0) return
+              clearInterval(watch)
+              stopped = Date.now()
+              controller.abort()
+            }, 50)
+            const result = yield* run(
+              {
+                command: `"$BASH" -c 'cat /proc/$$/winpid > hung.pid; sleep 60; echo done'`,
+                workdir: dir,
+              },
+              { ...ctx, abort: controller.signal },
+            )
+            clearInterval(watch)
+            expect(result.output).toContain("User aborted the command")
+            expect(stopped).toBeGreaterThan(0)
+            expect(Date.now() - stopped).toBeLessThan(6_000)
+            if (process.platform !== "win32") return
+            const pid = Number(fs.readFileSync(pidFile, "utf8"))
+            yield* Effect.promise(() => Bun.sleep(500))
+            expect(() => process.kill(pid, 0)).toThrow()
+          }),
+        ),
+      ),
+    20_000,
+  )
+
+  it.live(
+    "gives a command at most the longest wait of the harness, whatever timeout the model asks, and says so",
+    () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const asked = yield* run({ command: "echo hi", timeout: 5_000_000 })
+          expect(asked.output).toContain("The time limit is at most 600 seconds; the command was given 600 seconds.")
+          const within = yield* run({ command: "echo hi", timeout: 60_000 })
+          expect(within.output).not.toContain("time limit")
         }),
       ),
     15_000,

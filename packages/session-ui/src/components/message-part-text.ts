@@ -11,3 +11,12 @@ export function hasContent(text: string | undefined): boolean {
 
 /** Tools the chat does not draw: a turn that only used these shows nothing of them. */
 export const HIDDEN_TOOLS: ReadonlySet<string> = new Set(["todowrite"])
+
+/** What a group of tools that gathered context is called: a group of reads alone is not «searching the files». */
+export function contextTitleKeys(summary: { read: number; search: number; list: number }) {
+  if (summary.search || summary.list || !summary.read)
+    return { active: "ui.sessionTurn.status.gatheringContext", done: "ui.sessionTurn.status.gatheredContext" } as const
+  if (summary.read === 1)
+    return { active: "ui.sessionTurn.status.readingFile", done: "ui.sessionTurn.status.readFile" } as const
+  return { active: "ui.sessionTurn.status.readingFiles", done: "ui.sessionTurn.status.readFiles" } as const
+}

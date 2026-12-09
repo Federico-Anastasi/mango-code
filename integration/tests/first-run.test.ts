@@ -7,30 +7,21 @@
 // `--test-tray-settings` (development builds only), which runs what the icon's menu runs (`tray::open_settings`).
 // How the app starts with a model, and with `--service`, is in startup.test.ts.
 // `bun test --cwd integration tests/first-run.test.ts`, after `cargo build -p mango-code -p engine` in app/.
-// The screenshots are kept in the environment's folder, or in the one `MANGO_TEST_SCREENSHOTS` names.
+// The screenshots are kept in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { saveScreenshot, start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { photo, start, waitUntil, type Environment } from "./environment";
+import { page, windowPage, type Page } from "./cdp";
 
 const appWindow = (t: { url: string }) => t.url.includes("tauri.localhost") || t.url.startsWith("tauri://");
 const visible = (id: string) => `!document.getElementById('${id}').hidden`;
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8"));
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(300);
-  }
-}
-
 const screenshot = async (p: Page, name: string) => {
-  const r = await p.send("Page.captureScreenshot", { format: "png" });
-  saveScreenshot(env, `mango-first-run-${name}`, r.result.data);
+  await photo(p, `mango-first-run-${name}`);
 };
 
 // The engine's port, taken by "another program" until the test lets it go: the start fails on it. (The agent's port is not
@@ -100,7 +91,7 @@ test("the tray's «Settings…» while the app starts again: the app's page stay
   env.agent = service.agent;
   env.engine = service.engine;
   p.close();
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent), 120_000);
+  p = await windowPage(env.cdp!, env.agent, 120_000);
   await waitUntil(onModels, "the interface on Models, from the request kept in the bridge");
   // read, so emptied
   expect(await p.evaluate(`window.__MANGO_DESKTOP__.pendingSettings()`)).toBeNull();

@@ -301,6 +301,39 @@ test("a program a command leaves in the background is stopped when the command e
   expect(() => process.kill(pid, 0)).toThrow()
 }, 30_000)
 
+test("a command is stopped with everything it started when the user stops the turn, at once", async () => {
+  const stop = new AbortController()
+  const started = Date.now()
+  const ran = run({
+    command: "sleep 120 & cat /proc/$!/winpid > stopped.pid; echo up; sleep 60",
+    cwd: FOLDER,
+    seconds: 120,
+    shell: "bash",
+    signal: stop.signal,
+  })
+  await Bun.sleep(1500)
+  stop.abort()
+  await expect(ran).rejects.toThrow("stopped")
+  expect(Date.now() - started).toBeLessThan(8000)
+  const pid = Number(fs.readFileSync(path.join(FOLDER, "stopped.pid"), "utf8"))
+  await Bun.sleep(500)
+  expect(() => process.kill(pid, 0)).toThrow()
+}, 30_000)
+
+test("a command is stopped at once in PowerShell too, and one given a signal already aborted does not start", async () => {
+  const stop = new AbortController()
+  const started = Date.now()
+  const ran = run({ command: "Start-Sleep 60", cwd: FOLDER, seconds: 120, shell: "powershell", signal: stop.signal })
+  await Bun.sleep(2500)
+  stop.abort()
+  await expect(ran).rejects.toThrow("stopped")
+  expect(Date.now() - started).toBeLessThan(10_000)
+  await expect(
+    run({ command: "echo never > never.txt", cwd: FOLDER, seconds: 30, shell: "bash", signal: stop.signal }),
+  ).rejects.toThrow("stopped")
+  expect(fs.existsSync(path.join(FOLDER, "never.txt"))).toBe(false)
+}, 30_000)
+
 test("what a command prints is kept by characters too: the last part, and how much was cut", async () => {
   const one = await bash(String.raw`head -c 100000 /dev/zero | tr '\0' x`)
   expect(one.text).toStartWith("(1 lines, 100000 characters, the last 1 lines)\n")

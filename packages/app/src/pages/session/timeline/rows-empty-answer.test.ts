@@ -38,7 +38,6 @@ const keys = (input: { messages?: AssistantMessage[]; parts?: Part[]; status?: "
     0,
     input.status ?? "idle",
     input.active ?? true,
-    true,
   ).map(TimelineRow.key)
 
 describe("an answer without text", () => {

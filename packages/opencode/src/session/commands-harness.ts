@@ -9,6 +9,7 @@ import type { Skill, User } from "@/mango-harness/contracts"
 import { openHarness } from "@/mango-harness/harness"
 import type { openWeb } from "@/mango-harness/world/web"
 import { versionOf } from "@/mango-harness/version"
+import type { FileBackup } from "@/file-backup"
 import type { Harness } from "./harness"
 import { PartID, type MessageID, type SessionID } from "./schema"
 
@@ -24,6 +25,8 @@ export type Options = {
   tools: { name: string; description: string; answers: string }[]
   /** Calls a tool of the web search server of the app. */
   callTool: Parameters<typeof openWeb>[0]["callTool"]
+  /** Writes a file through `write` and keeps its copies; the entry is left in `running.backup`. */
+  backup: Parameters<typeof openHarness>[0]["backup"]
 }
 export type Opener = (options: Options) => Promise<Opened>
 
@@ -41,6 +44,7 @@ const open: Opener = async (options) => {
     user: options.user,
     skills: options.skills,
     tools: options.tools,
+    backup: options.backup,
   })
 }
 let opener = open
@@ -51,7 +55,11 @@ export function opening(next?: Opener) {
 }
 
 /** The tool call that is being run: the chat shows the harness's question to the user under it. */
-export type Running = { current?: { messageID: MessageID; callID: string } }
+export type Running = {
+  current?: { messageID: MessageID; callID: string }
+  /** The copies of the file the call has just written, for the undo: they go in the metadata of its result. */
+  backup?: FileBackup.Entry
+}
 
 export type Entry = {
   /** The definition it was made from: a conversation whose model changes harness gets a new one. */
@@ -153,11 +161,21 @@ export function messages(entry: Entry, all: SessionV1.WithParts[]): SessionV1.Wi
     const texts = message.parts.filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
     const held = texts.find((part) => part.metadata?.harness?.held === true)
     const written = texts.filter((part) => !part.synthetic)
-    const first = held ?? written[0]
+    // what the person attached (a document's text, where a picture is) goes with their words, after what the harness
+    // says of them: the other lines the agent adds do not
+    const attached = texts.filter((part) => part !== held && part.metadata?.attachment === true)
+    const first = held ?? written[0] ?? attached[0]
     if (!first) return message
-    const text = held?.text ?? entry.said.get(message.info.id) ?? said(entry, written.map((part) => part.text).join("\n"))
-    if (!held) entry.said.set(message.info.id, text)
-    return { ...message, parts: [{ ...first, text }, ...message.parts.filter((part) => part.type !== "text")] }
+    const words =
+      held?.text ??
+      (written.length ? (entry.said.get(message.info.id) ?? said(entry, written.map((part) => part.text).join("\n"))) : undefined)
+    if (!held && words !== undefined) entry.said.set(message.info.id, words)
+    const text = [words, ...attached.map((part) => part.text)].filter((line) => line !== undefined).join("\n\n")
+    // a picture the message names by file is opened with `read`; one with no such line stays in the message
+    const pictures = message.parts.filter((part) => part.type === "file" && part.mime.startsWith("image/"))
+    const byName = pictures.length === attached.filter((part) => part.metadata?.picture === true).length
+    const files = message.parts.filter((part) => part.type !== "text" && !(byName && pictures.includes(part)))
+    return { ...message, parts: [{ ...first, text }, ...files] }
   })
 }
 
@@ -187,8 +205,6 @@ export function tools(
     sessionID: SessionID
     messageID: MessageID
     own: Record<string, AITool>
-    /** Stores the result of a call that finished after the user stopped the turn. */
-    settle: (callID: string, name: string, output: string) => Promise<void>
     enabled?: (name: string) => boolean
   },
 ): Record<string, AITool> {
@@ -204,10 +220,10 @@ export function tools(
         execute: (args, options) =>
           inTurn(entry, options.abortSignal, async () => {
             entry.running.current = { messageID: input.messageID, callID: options.toolCallId }
-            const answer = await entry.harness.call(item.name, args as Record<string, unknown>)
+            entry.running.backup = undefined
+            const answer = await entry.harness.call(item.name, args as Record<string, unknown>, options.abortSignal)
             const text = answered(entry, answer.text)
             if (answer.failed) throw new Error(text)
-            if (options.abortSignal?.aborted) await input.settle(options.toolCallId, item.name, text)
             // The pictures of `page_look` and `read` go with the words, in the same answer.
             const attachments = (answer.images ?? []).map((picture) => ({
               id: PartID.ascending(),
@@ -217,7 +233,13 @@ export function tools(
               mime: picture.mime,
               url: `data:${picture.mime};base64,${picture.base64}`,
             }))
-            return { title: item.name, metadata: {}, output: text, ...(attachments.length ? { attachments } : {}) }
+            const backup = entry.running.backup
+            return {
+              title: item.name,
+              metadata: backup ? { backup } : {},
+              output: text,
+              ...(attachments.length ? { attachments } : {}),
+            }
           }),
       }),
     ]),

@@ -6,7 +6,6 @@ import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import { ProgressBarV2 } from "@opencode-ai/ui/v2/progress-bar-v2"
 import { SegmentedControlItemV2, SegmentedControlV2 } from "@opencode-ai/ui/v2/segmented-control-v2"
-import { Switch } from "@opencode-ai/ui/v2/switch-v2"
 import { formatFileSize } from "@opencode-ai/session-ui/project-file"
 import { type Component, createEffect, createMemo, For, on, Show } from "solid-js"
 import { createStore } from "solid-js/store"
@@ -15,7 +14,7 @@ import { useLanguage } from "@/context/language"
 import { useMango } from "@/context/mango"
 import { contextLabel, type CatalogEntry, type Download } from "@/utils/mango-state"
 import { arrivingRows, diskLabel, downloadLine, removeLines } from "./lines"
-import { ContextField, HarnessField, StyleField } from "./model-choices"
+import { ContextField, HarnessField, StyleField, WhereField } from "./model-choices"
 import { createModelMove, ModelMoveActions, ModelMoveBack, ModelMoveStatus, WithPaths } from "./models-folder"
 import { cardsText } from "@/components/mango-text"
 import type { MangoModelChoices } from "@/utils/mango-desktop"
@@ -25,14 +24,6 @@ import { SettingsImages } from "./images"
 import { OtherModel } from "./other-model"
 import { RemoveModelDialog } from "./remove-model"
 import { reasoningOf } from "@/utils/mango-reasoning"
-
-const WHERE_LABELS = {
-  auto: "settings.models.where.auto",
-  one: "settings.models.where.one",
-  all: "settings.models.where.all",
-  cpu: "settings.models.where.cpu",
-  pick: "settings.models.where.pick",
-} as const
 
 const REASONING_LABELS = {
   off: "settings.models.reasoning.off",
@@ -52,17 +43,19 @@ const FIELDS = [
   "settings.models.remove.search",
 ] as const
 
-/** `focus`: a model's key, whose row opens and comes into view, or the title of one of a model's choices. */
-export const SettingsModels: Component<{ focus?: string }> = (props) => {
+/** What the user left open: it stays as it was when the page is left and opened again. */
+const [ui, setUi] = createStore<{
+  open?: string
+  /** «Show the values», by model: it stays with its model when the list changes. */
+  values: Record<string, boolean>
+}>({ values: {} })
+
+/** `focus`: a model's key, whose row opens and comes into view, or the title of one of a model's choices. `onChangeFolder` goes to the row that changes the models folder. */
+export const SettingsModels: Component<{ focus?: string; onChangeFolder: () => void }> = (props) => {
   const language = useLanguage()
   const bridge = () => window.__MANGO_DESKTOP__
   const control = useControl()
   const view = control.view
-  const [ui, setUi] = createStore<{
-    open?: string
-    /** «Show the values», by model: it stays with its model when the list changes. */
-    values: Record<string, boolean>
-  }>({ values: {} })
   const commands = createCommands(control.now)
   const mango = useMango()
   const answering = useAnswering()
@@ -76,27 +69,32 @@ export const SettingsModels: Component<{ focus?: string }> = (props) => {
 
   const models = () => view.catalog ?? []
   const downloads = () => view.state?.downloads ?? []
-  const downloading = (key: string) => downloads().some((download) => download.model === key)
   const images = () => view.images?.models ?? []
-  // a model that waits for the new engine stays with those on the computer
-  const present = createMemo(() => models().filter((model) => model.present || model.waitsEngine))
-  const toDownload = createMemo(() =>
-    models().filter((model) => !model.present && !model.waitsEngine && !downloading(model.key)),
-  )
+  // a model whose files are on the computer is on it, whatever its engine is doing: it is used, or it waits for its engine
+  const present = createMemo(() => models().filter((model) => model.present || model.weightsOnDisk))
+  // a model that is coming keeps its row, where the user clicked it: the list does not move under the pointer
+  const toDownload = createMemo(() => models().filter((model) => !model.present && !model.weightsOnDisk))
+  const downloadOf = (key: string) => downloads().find((download) => download.model === key)
+  // The engine of a model on the computer that has none (never installed) comes in its row; «Arriving» holds the
+  // downloads that have no row of their own: the new engine of models that have one
+  const lacksEngine = (model: CatalogEntry) => !model.present && !model.waitsEngine
+  const inItsRow = (key: string) =>
+    toDownload().some((model) => model.key === key) || present().some((model) => model.key === key && lacksEngine(model))
+  const arriving = createMemo(() => arrivingRows(downloads().filter((download) => !inItsRow(download.model))))
   const tried = () => toDownload().filter((model) => !model.user)
   const added = () => toDownload().filter((model) => model.user)
   const inUse = (key: string) => {
     const model = view.state?.model
-    return model?.phase === "ready" && model.model === key
+    return (model?.phase === "ready" || model?.phase === "switching") && model.model === key
   }
   const loading = (key: string) => {
     const model = view.state?.model
-    return model?.phase === "loading" && model.model === key
+    return (model?.phase === "loading" && model.model === key) || (model?.phase === "switching" && model.next === key)
   }
 
   /** A model's row: in «Arriving» while it comes, otherwise its own; none when the list does not have it. */
   const rowOf = (key: string) => {
-    if (arrivingRows(downloads()).some((download) => download.model === key))
+    if (downloadOf(key) && (arriving().some((download) => download.model === key) || inItsRow(key)))
       return `[data-download-row="${CSS.escape(key)}"]`
     if ([...present(), ...toDownload(), ...images()].some((model) => model.key === key))
       return `[data-model-row="${CSS.escape(key)}"]`
@@ -148,6 +146,8 @@ export const SettingsModels: Component<{ focus?: string }> = (props) => {
     ),
   )
 
+  const folder = () => control.dir.state()?.path ?? view.computer?.disk.path
+
   const addModel = () => {
     const input = document.querySelector<HTMLInputElement>('[data-action="settings-other-model-search"] input')
     input?.scrollIntoView({ block: "center" })
@@ -170,6 +170,24 @@ export const SettingsModels: Component<{ focus?: string }> = (props) => {
           {language.t("settings.models.add")}
         </ButtonV2>
       </div>
+
+      <Show when={folder()}>
+        {(path) => (
+          <p class="settings-page-pane-description" data-slot="settings-models-folder-line">
+            <WithPaths text={language.t("settings.models.folder.line", { folder: path() })} paths={[path()]} />{" "}
+            <Show when={control.dir.changeable()}>
+              <button
+                type="button"
+                class="settings-page-link"
+                data-action="settings-models-folder-change"
+                onClick={props.onChangeFolder}
+              >
+                {language.t("settings.models.folder.changeIn")}
+              </button>
+            </Show>
+          </p>
+        )}
+      </Show>
 
       <Show when={!bridge()?.models}>
         <p class="settings-page-note" data-slot="settings-pc-only">
@@ -197,6 +215,7 @@ export const SettingsModels: Component<{ focus?: string }> = (props) => {
             {(model) => (
               <PresentModel
                 model={model}
+                download={lacksEngine(model) ? downloadOf(model.key) : undefined}
                 open={ui.open === model.key}
                 onToggle={() => setUi("open", ui.open === model.key ? undefined : model.key)}
                 // a server's model made the default (Settings › Links) is the one the app starts on
@@ -217,10 +236,10 @@ export const SettingsModels: Component<{ focus?: string }> = (props) => {
         </div>
       </Show>
 
-      <Show when={downloads().length}>
+      <Show when={arriving().length}>
         <h3 class="settings-v2-section-title">{language.t("settings.models.section.arriving")}</h3>
         <div class="settings-page-box">
-          <For each={arrivingRows(downloads())}>
+          <For each={arriving()}>
             {(download) => (
               <ArrivingModel
                 download={download}
@@ -249,6 +268,7 @@ export const SettingsModels: Component<{ focus?: string }> = (props) => {
                 {(model) => (
                   <CatalogModel
                     model={model}
+                    download={downloadOf(model.key)}
                     busy={commands.busy(model.key)}
                     error={commands.error(model.key)}
                     run={(command) => commands.run(model.key, command)}
@@ -312,7 +332,7 @@ function facts(model: CatalogEntry, language: ReturnType<typeof useLanguage>) {
   return [
     where && cardsText(where, language),
     where && contextLabel(where.context),
-    formatFileSize(model.bytes, language.locale()),
+    formatFileSize(model.fileBytes, language.locale()),
     model.verdict.estimated && language.t("settings.models.estimated"),
   ].filter((value): value is string => !!value)
 }
@@ -331,14 +351,25 @@ const PresentModel: Component<
     onShowValues: (shown: boolean) => void
     /** The engine of another PC answers: where the model runs, its context, style and reasoning are chosen there. */
     remote: boolean
+    /** The download of its engine, which it has not: it goes on in the model's own row. */
+    download?: Download
   }
 > = (props) => {
   const language = useLanguage()
   const dialog = useDialog()
   const models = () => window.__MANGO_DESKTOP__?.models
-  const choose = (patch: Partial<MangoModelChoices>) =>
-    props.run(() => models()?.setChoices(props.model.key, { ...props.model.choices, ...patch }))
-  const size = () => formatFileSize(props.model.bytes, language.locale())
+  const engineMissing = () => !props.model.present && !props.model.waitsEngine
+  // a patch given as a function reads the choices when its command starts: a choice made while another is still being
+  // saved starts from what that one left
+  const choose = (patch: Partial<MangoModelChoices> | ((current: MangoModelChoices) => Partial<MangoModelChoices>)) =>
+    props.run(() =>
+      models()?.setChoices(props.model.key, {
+        ...props.model.choices,
+        ...(typeof patch === "function" ? patch(props.model.choices) : patch),
+      }),
+    )
+  const size = () => formatFileSize(props.model.fileBytes, language.locale())
+  const engineSize = () => formatFileSize(props.model.bytes, language.locale())
   const move = createModelMove(() => props.model, props.run)
   // The dialog asks about this model, by its key: what it names is what goes, whatever the list does meanwhile.
   const remove = () => {
@@ -356,6 +387,9 @@ const PresentModel: Component<
   }
 
   return (
+    <Show
+      when={props.download}
+      fallback={
     <div class="settings-page-model" data-model-row={props.model.key} data-open={props.open ? "" : undefined}>
       <button
         type="button"
@@ -366,6 +400,11 @@ const PresentModel: Component<
         <span class="settings-page-row-copy">
           <span class="settings-page-row-heading">
             <span data-slot="settings-v2-row-title">{props.model.label}</span>
+            <Show when={props.model.recommended}>
+              <Tag variant="accent" data-slot="settings-model-recommended">
+                {language.t("settings.models.recommended")}
+              </Tag>
+            </Show>
             <Show when={props.isDefault}>
               <Tag variant="neutral">{language.t("settings.models.default.pill")}</Tag>
             </Show>
@@ -378,7 +417,8 @@ const PresentModel: Component<
             <Show when={move.moving()}>
               <Tag variant="accent">{language.t("settings.move.label")}</Tag>
             </Show>
-            <Show when={!props.model.verdict.fits}>
+            {/* while a new choice is checked the verdict is the old one's: no badge until the app answers */}
+            <Show when={!props.model.verdict.fits && !props.inUse && !props.busy}>
               <Tag variant="error" data-slot="settings-model-no-fit">
                 {language.t("settings.models.other.noFit")}
               </Tag>
@@ -406,6 +446,31 @@ const PresentModel: Component<
         </span>
       </button>
 
+      <Show when={engineMissing()}>
+        <div class="settings-page-row" data-slot="settings-model-engine-missing">
+          <div class="settings-page-row-copy">
+            <span class="settings-page-row-line">{language.t("settings.models.engineMissing")}</span>
+            <Show when={!props.model.verdict.fits}>
+              <span class="settings-page-row-line" data-slot="settings-model-reason">
+                {props.model.verdict.reason}
+              </span>
+            </Show>
+          </div>
+          <Show when={props.model.verdict.fits}>
+            <div class="settings-page-row-meta">
+              <ButtonV2
+                variant="neutral"
+                disabled={!models() || props.busy}
+                onClick={() => void props.run(() => models()?.download([props.model.key]))}
+                data-action="settings-model-download"
+              >
+                {language.t("settings.models.download.engine", { size: engineSize() })}
+              </ButtonV2>
+            </div>
+          </Show>
+        </div>
+      </Show>
+
       <ModelMoveStatus move={move} busy={props.busy} />
 
       <Show when={props.open}>
@@ -416,64 +481,15 @@ const PresentModel: Component<
             </p>
           </Show>
           <Show when={!props.remote}>
-            <div class="settings-page-field">
-              <b data-slot="settings-field-title">{language.t("settings.models.where.title")}</b>
-              <SegmentedControlV2
-                value={props.model.choices.where}
-                disabled={!models() || props.busy}
-                onChange={(value) => {
-                  if (!value) return
-                  const where = value as MangoModelChoices["where"]
-                  // «I choose» starts from the cards it uses now, or all of them: a choice of no card is not valid
-                  const gpus =
-                    where !== "pick"
-                      ? []
-                      : props.model.verdict.where?.gpus.length
-                        ? props.model.verdict.where.gpus
-                        : props.gpus
-                  void choose({ where, gpus })
-                }}
-                data-action="settings-model-where"
-                aria-label={language.t("settings.models.where.title")}
-              >
-                <For each={props.model.limits.where}>
-                  {(where) => (
-                    <SegmentedControlItemV2 value={where}>{language.t(WHERE_LABELS[where])}</SegmentedControlItemV2>
-                  )}
-                </For>
-              </SegmentedControlV2>
-              <small>{props.model.verdict.reason}</small>
-              <Show when={props.model.choices.where === "pick"}>
-                <div class="settings-page-cards">
-                  {/* the cards in use, and one chosen before it was left out in Computer, to take it off the choice; the
-                    last card chosen stays: a choice of no card is not valid */}
-                  <For each={[...props.gpus, ...props.model.choices.gpus.filter((name) => !props.gpus.includes(name))]}>
-                    {(gpu) => (
-                      <label class="settings-page-card">
-                        <Switch
-                          checked={props.model.choices.gpus.includes(gpu)}
-                          disabled={
-                            !models() ||
-                            props.busy ||
-                            (props.model.choices.gpus.length === 1 && props.model.choices.gpus[0] === gpu)
-                          }
-                          onChange={(checked) =>
-                            void choose({
-                              gpus: checked
-                                ? [...props.model.choices.gpus, gpu]
-                                : props.model.choices.gpus.filter((name) => name !== gpu),
-                            })
-                          }
-                        />
-                        <span>{gpu}</span>
-                      </label>
-                    )}
-                  </For>
-                </div>
-              </Show>
-            </div>
+            <WhereField
+              model={props.model}
+              gpus={props.gpus}
+              disabled={!models()}
+              busy={props.busy}
+              choose={choose}
+            />
 
-            <ContextField model={props.model} disabled={!models() || props.busy} choose={choose} />
+            <ContextField model={props.model} disabled={!models() || props.busy} checking={props.busy} choose={choose} />
 
             <StyleField
               model={props.model}
@@ -544,20 +560,43 @@ const PresentModel: Component<
         </div>
       </Show>
     </div>
+      }
+    >
+      {(download) => (
+        <ArrivingModel
+          download={download()}
+          title={props.model.label}
+          installing
+          busy={props.busy}
+          error={props.error}
+          run={props.run}
+        />
+      )}
+    </Show>
   )
 }
 
-const ArrivingModel: Component<RowProps & { download: Download }> = (props) => {
+/**
+ * A download with its progress and its buttons. In «Arriving», under the name of what it brings; in the row of the model
+ * it is for (`title`), in the place the row had, with the progress along its lower edge: the row keeps its height.
+ */
+const ArrivingModel: Component<RowProps & { download: Download; title?: string; installing?: boolean }> = (props) => {
   const language = useLanguage()
   const models = () => window.__MANGO_DESKTOP__?.models
   const share = () => (props.download.total ? Math.min(100, (props.download.done / props.download.total) * 100) : 0)
   const key = () => props.download.model
   return (
-    <div class="settings-page-row" data-download-row={key()} data-state={props.download.state}>
+    <div
+      class="settings-page-row"
+      data-download-row={key()}
+      data-model-row={props.title ? key() : undefined}
+      data-in-list={props.title ? "" : undefined}
+      data-state={props.download.state}
+    >
       <div class="settings-page-row-copy">
-        <span data-slot="settings-v2-row-title">{props.download.label}</span>
+        <span data-slot="settings-v2-row-title">{props.title ?? props.download.label}</span>
         <span class="settings-page-row-line" data-tone={props.download.state === "failed" ? "danger" : undefined}>
-          {downloadLine(props.download, language)}
+          {downloadLine(props.download, language, props.installing)}
         </span>
         <ProgressBarV2 class="settings-page-progress" value={share()} label={props.download.label} />
         <Show when={props.error}>
@@ -600,6 +639,7 @@ const ArrivingModel: Component<RowProps & { download: Download }> = (props) => {
           disabled={!models() || props.busy}
           onClick={() => void props.run(() => models()?.cancel(key()))}
           data-action="settings-download-cancel"
+          title={language.t("settings.models.download.cancelHint")}
         >
           {language.t("settings.models.download.cancel")}
         </ButtonV2>
@@ -608,79 +648,93 @@ const ArrivingModel: Component<RowProps & { download: Download }> = (props) => {
   )
 }
 
-const CatalogModel: Component<RowProps & { model: CatalogEntry }> = (props) => {
+const CatalogModel: Component<RowProps & { model: CatalogEntry; download?: Download }> = (props) => {
   const language = useLanguage()
   const bridge = () => window.__MANGO_DESKTOP__
   const fits = () => props.model.verdict.fits
-  const verdict = () => {
-    const where = props.model.verdict.where
-    if (!where) return props.model.verdict.reason
-    return [
-      language.t("settings.models.fits"),
-      cardsText(where, language),
-      contextLabel(where.context),
-      props.model.verdict.estimated && language.t("settings.models.estimated"),
-    ]
+  // the pill says the state; where it runs is a line beside it that wraps, as in the rows of the models on the computer
+  const where = () => {
+    const at = props.model.verdict.where
+    if (!at) return props.model.verdict.reason
+    return [cardsText(at, language), contextLabel(at.context), props.model.verdict.estimated && language.t("settings.models.estimated")]
       .filter(Boolean)
       .join(" · ")
   }
   return (
-    <div class="settings-page-row" data-model-row={props.model.key}>
-      <div class="settings-page-row-copy">
-        <span data-slot="settings-v2-row-title">{props.model.label}</span>
-        <Show when={props.model.about}>
-          <span class="settings-page-row-line">{props.model.about}</span>
-        </Show>
-        <Show when={!fits()}>
-          <span class="settings-page-row-line" data-slot="settings-model-reason">
-            {props.model.verdict.reason}
-          </span>
-        </Show>
-        <Show when={props.error}>
-          {(message) => (
-            <p class="settings-page-error" role="alert">
-              {message()}
-            </p>
-          )}
-        </Show>
-      </div>
-      <div class="settings-page-row-meta">
-        <Show when={props.model.recommended}>
-          <Tag variant="accent">{language.t("settings.models.recommended")}</Tag>
-        </Show>
-        <Show
-          when={fits()}
-          fallback={
-            <Tag variant="error" data-slot="settings-model-no-fit">
-              {language.t("settings.models.other.noFit")}
-            </Tag>
-          }
-        >
-          <Tag variant="ready">{verdict()}</Tag>
-        </Show>
-        <Show when={props.model.user}>
-          <ButtonV2
-            variant="danger"
-            disabled={!bridge()?.otherModels || props.busy}
-            onClick={() => void props.run(() => bridge()?.otherModels?.remove(props.model.key))}
-            data-action="settings-model-forget"
-          >
-            {language.t("settings.models.forget")}
-          </ButtonV2>
-        </Show>
-        <Show when={fits()}>
-          <ButtonV2
-            variant="neutral"
-            disabled={!bridge()?.models || props.busy}
-            onClick={() => void props.run(() => bridge()?.models?.download([props.model.key]))}
-            data-action="settings-model-download"
-          >
-            {language.t("settings.models.download.action", {
-              size: formatFileSize(props.model.bytes, language.locale()),
-            })}
-          </ButtonV2>
-        </Show>
-      </div>
-    </div>
+    <Show
+      when={props.download}
+      fallback={
+        <div class="settings-page-row" data-model-row={props.model.key}>
+          <div class="settings-page-row-copy">
+            <span data-slot="settings-v2-row-title">{props.model.label}</span>
+            <Show when={props.model.about}>
+              <span class="settings-page-row-line">{props.model.about}</span>
+            </Show>
+            <Show when={!fits()}>
+              <span class="settings-page-row-line" data-slot="settings-model-reason">
+                {props.model.verdict.reason}
+              </span>
+            </Show>
+            <Show when={props.error}>
+              {(message) => (
+                <p class="settings-page-error" role="alert">
+                  {message()}
+                </p>
+              )}
+            </Show>
+          </div>
+          <div class="settings-page-row-meta">
+            <Show when={props.model.recommended}>
+              <Tag variant="accent" data-slot="settings-model-recommended">
+                {language.t("settings.models.recommended")}
+              </Tag>
+            </Show>
+            <Show
+              when={fits()}
+              fallback={
+                <Tag variant="error" data-slot="settings-model-no-fit">
+                  {language.t("settings.models.other.noFit")}
+                </Tag>
+              }
+            >
+              <Tag variant="ready">{language.t("settings.models.fits")}</Tag>
+              <span class="settings-page-row-facts" data-slot="settings-model-where">
+                {where()}
+              </span>
+            </Show>
+            <Show when={props.model.user}>
+              <ButtonV2
+                variant="danger"
+                disabled={!bridge()?.otherModels || props.busy}
+                onClick={() => void props.run(() => bridge()?.otherModels?.remove(props.model.key))}
+                data-action="settings-model-forget"
+              >
+                {language.t("settings.models.forget")}
+              </ButtonV2>
+            </Show>
+            <Show when={fits()}>
+              <ButtonV2
+                variant="neutral"
+                disabled={!bridge()?.models || props.busy}
+                onClick={() => void props.run(() => bridge()?.models?.download([props.model.key]))}
+                data-action="settings-model-download"
+              >
+                {language.t("settings.models.download.action", { size: formatFileSize(props.model.bytes, language.locale()) })}
+              </ButtonV2>
+            </Show>
+          </div>
+        </div>
+      }
+    >
+      {(download) => (
+        <ArrivingModel
+          download={download()}
+          title={props.model.label}
+          busy={props.busy}
+          error={props.error}
+          run={props.run}
+        />
+      )}
+    </Show>
   )
 }

@@ -1,7 +1,7 @@
 // The zoom is the browser's, on the page it is used on. Ctrl+wheel on the chat zooms the chat, and the window opens with that
 // zoom at the next start; on the page in the Preview panel it zooms that page and leaves the chat alone. Real window and
 // Windows' own wheel (the test moves the pointer); each webview is read through its remote debugging (the window's is
-// `MANGO_WINDOW_CDP`, the panel keeps its own port). Fake engine, no GPU. Own port (47700).
+// `MANGO_WINDOW_CDP`, the panel keeps its own port). Fake engine, no GPU.
 // `bun test --cwd integration tests/zoom.test.ts`. Skipped under `off-screen`: Windows' wheel only reaches the desktop on
 // the screen.
 
@@ -10,14 +10,13 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { MangoCode, find } from "../client/mango-code";
-import { start, type Environment } from "./environment";
+import { freePort, start, type Environment } from "./environment";
 import { page, type Page } from "./cdp";
 
-const DEBUG = 47700;
+const DEBUG = await freePort();
 let env: Environment | undefined;
 afterAll(() => {
   env?.close();
-  Bun.sleepSync(1500);
 });
 
 const scale = (p: Page) => p.evaluate("devicePixelRatio") as Promise<number>;
@@ -93,7 +92,7 @@ function panelPort(data: string) {
 const savedZoom = (data: string) => (fs.existsSync(path.join(data, "zoom.txt")) ? Number(fs.readFileSync(path.join(data, "zoom.txt"), "utf8")) : 1);
 
 test.skipIf(!!process.env.MANGO_OFF_SCREEN)("the chat and the Preview panel zoom by themselves, and the window opens with the zoom it was left at", async () => {
-  env = await start([{ text: "ok" }], { window: true, noDebug: true, env: { MANGO_WINDOW_CDP: String(DEBUG) } });
+  env = await start([{ text: "ok" }], { window: true, onScreen: true, noDebug: true, env: { MANGO_WINDOW_CDP: String(DEBUG) } });
   const mc = new MangoCode((await find(env.data))!);
   const id = await mc.createSession(env.project, { title: "zoom" });
   for await (const _ of mc.turn(id, env.project, "Hello", { model: "fake" }));

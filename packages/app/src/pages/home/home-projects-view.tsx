@@ -99,7 +99,7 @@ export function HomeProjectsView(props: HomeProjectsViewProps) {
               data-action="home-add-project"
               variant="ghost-muted"
               size="large"
-              class="titlebar-icon [&_[data-slot=icon-svg]]:text-v2-icon-icon-muted"
+              class="[&_[data-slot=icon-svg]]:text-v2-icon-icon-muted"
               icon={<IconV2 name="folder-add-left" />}
               disabled={props.serverHealth(props.servers()[0])?.healthy === false}
               onClick={() => props.onChooseProject(props.servers()[0])}

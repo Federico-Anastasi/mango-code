@@ -5,7 +5,6 @@
       "enabled": false
     }
   },
-  "snapshot": false,
   "permission": {
     "read": "deny"
   },

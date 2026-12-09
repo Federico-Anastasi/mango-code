@@ -22,11 +22,12 @@ use anyhow::{bail, Result};
 use mango_common::tr;
 
 pub const MIB: u64 = 1 << 20;
-/// Memory that Windows (screen, DWM) and the CUDA context take from each card. Measured from the engine
-/// log: 3060 Ti 8191 - 7128 free = 1063 MiB, 1660 S 6143 - 5134 = 1009 MiB.
-/// Measured on NVIDIA cards with CUDA only: it stands for the cards of the other brands until it is measured there.
-pub(crate) const SYSTEM_RESERVE_MIB: u64 = 1100;
-/// Margin above the measurement: the user's desktop may take more than ours.
+/// What the profiles' engines take on each card beyond the buffers below: the driver's reserve and the CUDA context. Read from
+/// their log with nothing else on the card, as the total less the free memory the engine reports once its context exists:
+/// RTX 3060 Ti 8191 - 7128 = 1063 MiB, GTX 1660 SUPER 6143 - 5134 = 1009 MiB. These engines are not the general one, which was measured
+/// to take less (`hardware::ENGINE_OVERHEAD_MIB`).
+const SYSTEM_RESERVE_MIB: u64 = 1100;
+/// Margin above the measured buffers, which keeps the plans where the measured configurations stopped.
 const SAFETY_MARGIN_MIB: u64 = 256;
 /// Compute buffer of the main card at `-ub 512 -wgt 1` (engine log: 242 MiB).
 const COMPUTE_MAIN_MIB: u64 = 242;
@@ -94,8 +95,10 @@ enum Mtp {
     Secondary,
 }
 
+/// What the card gives the model: its memory less what other programs hold (from `OTHER_PROGRAM_MIB` in use: below it is the
+/// desktop, which the measure of the reserve may already contain), the engine's context and the margin.
 fn capacity(g: &Gpu) -> u64 {
-    g.memory_mib.saturating_sub(SYSTEM_RESERVE_MIB + SAFETY_MARGIN_MIB) * MIB
+    g.memory_mib.saturating_sub(g.programs_mib() + SYSTEM_RESERVE_MIB + SAFETY_MARGIN_MIB) * MIB
 }
 
 /// Sort key that puts the strongest card first: compute capability, at equal capability more VRAM, then PCI order.
@@ -308,7 +311,7 @@ pub(crate) mod fixture {
     }
 
     pub fn gpu(index: u32, name: &str, memory_mib: u64, cc: (u32, u32)) -> Gpu {
-        Gpu { index, name: name.into(), vendor: Vendor::Nvidia, memory_mib, shared_mib: 0, cuda_driver: None, cc: Some(cc) }
+        Gpu { index, name: name.into(), vendor: Vendor::Nvidia, memory_mib, shared_mib: 0, cuda_driver: None, cc: Some(cc), used_mib: None }
     }
 
     /// The three cards RTX 3060 Ti, GTX 1080 and GTX 1660 SUPER, in PCI order.

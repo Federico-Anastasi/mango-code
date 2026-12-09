@@ -148,6 +148,7 @@ pub async fn check(app: &AppHandle) -> State {
 fn failure(step: String, e: tauri_plugin_updater::Error) -> String {
     use tauri_plugin_updater::Error::{Network, Reqwest};
     match e {
+        Reqwest(ref r) if r.is_decode() => format!("{step}: {e}"),
         Reqwest(_) | Network(_) if mango_common::internet::is_certificate_error(&e) => mango_common::internet::certificate_message(),
         Reqwest(_) | Network(_) => mango_common::network_error(e).to_string(),
         _ => format!("{step}: {e}"),
@@ -167,14 +168,30 @@ fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     if let Some(url) = test {
         builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
     }
+    #[cfg(debug_assertions)]
+    if let Some(key) = test_pubkey() {
+        builder = builder.pubkey(key);
+    }
     builder.build().map_err(|e| e.to_string())
 }
 
 /// `MANGO_UPDATE_URL`: another `latest.json`, only on this PC (127.0.0.1 or localhost). It is used to test an update
 /// before publishing it; an http address works only in a build made with `dangerousInsecureTransportProtocol`.
 fn test_endpoint() -> Option<Url> {
-    let url = Url::parse(&std::env::var("MANGO_UPDATE_URL").ok()?).ok()?;
+    test_endpoint_of(&std::env::var("MANGO_UPDATE_URL").ok()?)
+}
+
+fn test_endpoint_of(address: &str) -> Option<Url> {
+    let url = Url::parse(address).ok()?;
     matches!(url.host_str(), Some("127.0.0.1" | "localhost")).then_some(url)
+}
+
+/// `MANGO_UPDATE_PUBKEY`: the text of another public key for the signature of the update, in the form `tauri.conf.json` has it.
+/// Only in a development build (the integration tests sign with a key of their own): the code and the name of the variable are
+/// not in a release build, whose only key is the one in the configuration.
+#[cfg(debug_assertions)]
+fn test_pubkey() -> Option<String> {
+    std::env::var("MANGO_UPDATE_PUBKEY").ok().filter(|key| !key.trim().is_empty())
 }
 
 fn current(app: &AppHandle) -> Option<State> {
@@ -341,13 +358,9 @@ mod tests {
 
     #[test]
     fn a_test_address_is_accepted_only_on_this_pc() {
-        let with = |v: &str| {
-            std::env::set_var("MANGO_UPDATE_URL", v);
-            let r = test_endpoint().is_some();
-            std::env::remove_var("MANGO_UPDATE_URL");
-            r
-        };
-        assert!(with("http://127.0.0.1:8765/latest.json"));
-        assert!(!with("https://example.com/latest.json"));
+        assert!(test_endpoint_of("http://127.0.0.1:8765/latest.json").is_some());
+        assert!(test_endpoint_of("http://localhost/latest.json").is_some());
+        assert!(test_endpoint_of("https://example.com/latest.json").is_none());
+        assert!(test_endpoint_of("not an address").is_none());
     }
 }

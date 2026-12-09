@@ -20,6 +20,8 @@ pub struct TeamModel {
 #[serde(rename_all = "camelCase")]
 pub struct TeamInfo {
     pub key: bool,
+    /// The key is the one given for the OpenRouter server (Settings › Connections), not one saved on the Team page.
+    pub server_key: bool,
     pub agents: u8,
     pub max: u8,
     pub manager: String,
@@ -28,11 +30,34 @@ pub struct TeamInfo {
     pub models: Vec<TeamModel>,
 }
 
-pub fn info(paths: &Paths, key: bool) -> anyhow::Result<TeamInfo> {
+/// Where the Team's key is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Saved on the Team page.
+    Own,
+    /// Given for the server at the address of the Team's models: a key pasted once serves both.
+    Server,
+}
+
+/// The Team's key: its own from the Credential Manager, otherwise the one of the server at the address of its manager's
+/// model.
+pub fn key(paths: &Paths) -> anyhow::Result<Option<(String, Source)>> {
+    if let Some(own) = credentials::read(team::CREDENTIAL)?.filter(|k| !k.trim().is_empty()) {
+        return Ok(Some((own, Source::Own)));
+    }
+    let catalog = mango_common::catalog::read(paths)?.root;
+    let manager = team::read_choices(paths)?.manager;
+    let base = team::cloud_models(&catalog).into_iter().find(|m| m.key == manager).map(|m| m.base_url).unwrap_or_default();
+    let servers = agent_cfg::servers::read(paths)?;
+    Ok(team::server_key(&servers, &base, credentials::read)?.map(|k| (k, Source::Server)))
+}
+
+pub fn info(paths: &Paths, key: Option<Source>) -> anyhow::Result<TeamInfo> {
     let choices = team::read_choices(paths)?;
     let catalog = mango_common::catalog::read(paths)?.root;
     Ok(TeamInfo {
-        key,
+        key: key.is_some(),
+        server_key: key == Some(Source::Server),
         agents: choices.agents,
         max: team::AGENTS_MAX,
         manager: choices.manager,
@@ -57,8 +82,9 @@ fn io(app: &AppHandle, e: anyhow::Error) -> BridgeError {
 
 #[tauri::command]
 pub fn team_info(app: AppHandle) -> Result<TeamInfo, BridgeError> {
-    let key = credentials::read(team::CREDENTIAL).map_err(|e| io(&app, e))?.is_some();
-    info(&paths(&app)?, key).map_err(|e| io(&app, e))
+    let paths = paths(&app)?;
+    let source = key(&paths).map_err(|e| io(&app, e))?.map(|(_, source)| source);
+    info(&paths, source).map_err(|e| io(&app, e))
 }
 
 /// Saves the key in the Credential Manager and restarts the agent, which receives it in the environment.
@@ -113,7 +139,7 @@ pub async fn team_remove_key(app: AppHandle) -> Result<(), BridgeError> {
 #[tauri::command]
 pub async fn team_save(app: AppHandle, agents: u8, manager: String, agent: String) -> Result<(), BridgeError> {
     team::write_choices(&paths(&app)?, &Choices { agents, manager, agent }).map_err(|e| shown(&app, "invalid_choices", "team: choices not saved", e))?;
-    if credentials::read(team::CREDENTIAL).map_err(|e| io(&app, e))?.is_some() {
+    if key(&paths(&app)?).map_err(|e| io(&app, e))?.is_some() {
         crate::engine_remote::restart_after_the_answer(app.clone());
     }
     Ok(())
@@ -144,13 +170,15 @@ mod tests {
             data: dir.join("d"),
         };
         std::fs::create_dir_all(&paths.data).unwrap();
-        let without = info(&paths, false).unwrap();
-        assert!(!without.key);
+        let without = info(&paths, None).unwrap();
+        assert!(!without.key && !without.server_key);
         assert_eq!((without.agents, without.max), (4, 4));
         assert_eq!((without.manager.as_str(), without.agent.as_str()), ("deepseek", "deepseek"));
         assert_eq!(without.models.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), ["deepseek", "qwen"]);
         assert_eq!(without.models[0].label, "DeepSeek V4.1 Flash");
-        assert!(info(&paths, true).unwrap().key);
+        assert!(info(&paths, Some(Source::Own)).unwrap().key);
+        let from_server = info(&paths, Some(Source::Server)).unwrap();
+        assert!(from_server.key && from_server.server_key);
         assert!(!serde_json::to_string(&without).unwrap().contains("sk-"), "the key never goes through the page");
         std::fs::remove_dir_all(&dir).unwrap();
     }

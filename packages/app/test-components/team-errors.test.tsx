@@ -58,3 +58,26 @@ describe("the Team when its state cannot be read", () => {
     expect(host.textContent).toContain("The Team's choices are damaged.")
   })
 })
+
+describe("the Team when its key is the OpenRouter server's", () => {
+  const info = (extra: object) => ({ key: true, serverKey: false, agents: 2, max: 4, manager: "a", agent: "a", models: [{ key: "a", label: "A" }], ...extra })
+  const bridge = (value: object) => {
+    ;(window as { __MANGO_DESKTOP__?: unknown }).__MANGO_DESKTOP__ = { team: { info: () => Promise.resolve(value) } }
+  }
+
+  test("the page says so and asks for nothing: no field, no button to remove", async () => {
+    bridge(info({ serverKey: true }))
+    const host = mount(() => <SettingsTeamV2 />)
+    await settle()
+    expect(host.textContent).toContain("Uses the key of the OpenRouter server")
+    expect(host.querySelector('[data-action="settings-team-key"]')).toBeNull()
+  })
+
+  test("a key of its own keeps its field's place: the button to remove it", async () => {
+    bridge(info({}))
+    const host = mount(() => <SettingsTeamV2 />)
+    await settle()
+    expect(host.textContent).toContain("Remove the key")
+    expect(host.textContent).not.toContain("Uses the key of the OpenRouter server")
+  })
+})

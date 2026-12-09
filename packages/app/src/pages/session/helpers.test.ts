@@ -6,7 +6,6 @@ import {
   createOpenReviewFile,
   createOpenSessionFileTab,
   createSessionTabs,
-  getTabReorderIndex,
   shouldShowFileTree,
 } from "./helpers"
 
@@ -65,16 +64,6 @@ describe("createOpenSessionFileTab", () => {
       "review",
       "active:file://src/a.ts",
     ])
-  })
-})
-
-describe("getTabReorderIndex", () => {
-  test("returns target index for valid drag reorder", () => {
-    expect(getTabReorderIndex(["a", "b", "c"], "a", "c")).toBe(2)
-  })
-
-  test("returns undefined for unknown droppable id", () => {
-    expect(getTabReorderIndex(["a", "b", "c"], "a", "missing")).toBeUndefined()
   })
 })
 

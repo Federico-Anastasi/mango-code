@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
 import { answer } from "./dialog";
-import { start, type Environment } from "./environment";
+import { photo, start, waitUntil, type Environment } from "./environment";
 
 setDefaultTimeout(180_000);
 
@@ -100,28 +100,10 @@ fs.writeFileSync(notGguf, "These are my notes, not a model.\n".repeat(200));
 let env: Environment;
 let p: Page;
 
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 30_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) {
-      const page = await p.evaluate("document.body.innerText.slice(-900)").catch(() => "");
-      throw new Error(["waited too long for: " + what, "--- the page ---", page, "--- console ---", ...p.console.slice(-4)].join("\n"));
-    }
-    await Bun.sleep(150);
-  }
-}
 const exists = (selector: string) => p.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`) as Promise<boolean>;
 const body = () => p.evaluate("document.body.innerText") as Promise<string>;
 const q = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`;
 
-/** A picture of the window in the folder `MANGO_TEST_SCREENSHOTS` names, if it is set. */
-async function shot(name: string) {
-  const folder = process.env.MANGO_TEST_SCREENSHOTS;
-  if (!folder) return;
-  fs.mkdirSync(folder, { recursive: true });
-  const taken = await p.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(folder, `${name}.png`), Buffer.from(taken.result.data, "base64"));
-}
 const centre = (find: string) =>
   p.evaluate(`(() => { const el = ${find}; if (!el) return null; el.scrollIntoView({ block: "center" }); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`) as Promise<{ x: number; y: number } | null>;
 async function click(find: string, what: string) {
@@ -203,8 +185,7 @@ test("a GGUF of the user's is analyzed and added, and being the only model on th
   mineKey = listed.key;
   // the app loads it by itself, as it does for a model that arrives by download
   const loaded = await waitUntil(async () => (await control("state")).model.phase === "ready", "the model loaded", 30_000).then(() => true, () => false);
-  await Bun.sleep(1500);
-  await shot("01-own-file-added-in-use");
+  await photo(p, "01-own-file-added-in-use");
   expect(loaded, `the model added is in use; the state is ${JSON.stringify((await control("state")).model)}`).toBe(true);
   expect((await control("state")).model.model).toBe(mineKey);
 });
@@ -214,7 +195,7 @@ test("the first conversation is answered by that file", async () => {
   await waitUntil(async () => (await body()).includes("my-site"), "the project", 60_000);
   await click(q('[aria-label="Nuova conversazione"]'), "Nuova conversazione");
   await waitUntil(async () => ((await p.evaluate("location.pathname")) as string).endsWith("/new-session") && (await exists('[data-component="prompt-input"]')), "the box");
-  await Bun.sleep(1000);
+  await waitUntil(() => p.evaluate(`(document.querySelector('[data-action="prompt-model"]')?.innerText.trim() ?? "") !== ""`), "the model button with its model");
   // not loaded by itself: the user picks it under the box, as the menu offers it
   if ((await control("state")).model.phase !== "ready") {
     await click(q('[data-action="prompt-model"]'), "the model button");
@@ -242,7 +223,7 @@ test("a name typed in the box lists the repos with their downloads and likes, th
   expect(rows[0]).not.toContain("Riservato");
   expect(rows[1]).toContain("acme/closed-GGUF");
   expect(rows[1]).toContain("Riservato");
-  await shot("07-hugging-face-search-results");
+  await photo(p, "07-hugging-face-search-results");
   expect(requests.some((r) => r.startsWith("GET /api/models?search=GGUF"))).toBe(true);
 
   await click(q('[data-other-result="acme/tiny-GGUF"]'), "the first result");

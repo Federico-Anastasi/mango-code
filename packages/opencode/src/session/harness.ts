@@ -8,8 +8,9 @@
 // The fixed ones are built into the agent (`harness-fixed.ts`, from `launcher/harness/`); the user's own are in the
 // app's data, next to `MANGO_SETTINGS` (`harness/<id>`), each made from a fixed one (`from`): what it does not say
 // comes from that one.
-// The app's choices say which harness each model uses (`choices.json`, `models.<key>.harness`); a model without one
-// uses the default. The definitions are read once and read again when their folders or the choices change.
+// The app's choices say which harness each model uses (`choices.json`, `models.<key>.harness`), unless the catalog
+// gives the model its own; a model without either uses the default. The definitions are read once and read again when
+// their folders or the choices change.
 
 import fs from "node:fs"
 import path from "node:path"
@@ -382,18 +383,33 @@ export function definition(id: string): Definition {
   return made
 }
 
-// The app writes the choices and checks them (`engine-cfg`, choices.rs): here they are only read.
+/** The harnesses the catalog gives to its models (`harness` of an entry of `mango-models.json`, in the app's resources). */
+function catalogHarnesses(): Record<string, string> {
+  const home = process.env.MANGO_HOME
+  const text = home ? readText(path.join(home, "mango-models.json")) : undefined
+  const json = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+  const declared = isObject(json.models) ? json.models : {}
+  return Object.fromEntries(
+    Object.entries(declared).flatMap(([key, model]) => (isObject(model) && typeof model.harness === "string" ? [[key, model.harness]] : [])),
+  )
+}
+
+// The app writes the choices and checks them (`engine-cfg`, choices.rs): here they are only read. A model whose catalog
+// entry names a harness has that one, whatever the choices say.
 function modelHarnesses(): Record<string, string> {
   if (models) return models
   const data = dataDir()
   const text = data ? readText(path.join(data, "choices.json")) : undefined
   const json = text ? (JSON.parse(text) as Record<string, unknown>) : {}
   const chosen = isObject(json.models) ? json.models : {}
-  models = Object.fromEntries(
-    Object.entries(chosen).flatMap(([key, choices]) =>
-      isObject(choices) && typeof choices.harness === "string" ? [[key, choices.harness]] : [],
+  models = {
+    ...Object.fromEntries(
+      Object.entries(chosen).flatMap(([key, choices]) =>
+        isObject(choices) && typeof choices.harness === "string" ? [[key, choices.harness]] : [],
+      ),
     ),
-  )
+    ...catalogHarnesses(),
+  }
   return models
 }
 

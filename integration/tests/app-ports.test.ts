@@ -10,7 +10,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { start, type Environment } from "./environment";
+import { freePort, start, type Environment } from "./environment";
 
 let env: Environment;
 let base = "";
@@ -19,14 +19,6 @@ let phone = 0;
 let preview = 0;
 let user: http.Server;
 let userPort = 0;
-
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const n = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(n));
-    });
-  });
 
 /** Every TCP port in the listening state of `root` and its descendants, as the system reports it. */
 function listening(root: number) {

@@ -2,7 +2,7 @@
 # anything is built, and it can be started by hand (on any branch, with no tag) to see the result before a tag is
 # pushed. It has no secrets and no environment. Left out: the engines' own tests, which need the models, the
 # end-to-end tests of integration/ (the app's window does not show a page to the debugger on the hosted runner), and the
-# packages that are not part of the product (the upstream console, the desktop shell, the Slack bot).
+# packages that are not part of the product.
 name: prove
 
 on:
@@ -20,6 +20,9 @@ jobs:
       # bindgen for whisper.cpp (voice dictation)
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
       CARGO_TERM_COLOR: never
+      # No incremental state and no debug information in the cache: smaller to save and to read, faster to build.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     defaults:
       run:
         shell: pwsh
@@ -36,6 +39,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: app
+          # Only a run on the default branch saves the compile cache; every other run (a tag, another branch) reads it, since a
+          # cache saved on a tag is read by no other tag. Start this workflow by hand on the default branch after Cargo.lock changes.
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
@@ -62,6 +68,12 @@ jobs:
         run: |
           node --test "app/scripts/*.test.mjs"
           if ($LASTEXITCODE) { throw "the release scripts' tests failed" }
+
+      # the test fetches the makensis that Tauri downloads for the installer, pinned by hash
+      - name: Installer hooks
+        run: |
+          node --test app/src-tauri/windows/hooks.test.mjs
+          if ($LASTEXITCODE) { throw "the installer hooks' tests failed" }
 
       - name: Web search server
         run: |
@@ -99,7 +111,7 @@ jobs:
           if ($LASTEXITCODE) { throw "the typecheck failed" }
 
   # Each package's own `test` script, from its folder (the root refuses to run tests). Left out: the packages the
-  # product does not ship (the upstream console, desktop shell, Slack bot, SDK and code generator).
+  # product does not ship.
   packages:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -114,7 +126,7 @@ jobs:
           - name: interface
             dirs: packages/app packages/ui packages/session-ui
           - name: libraries
-            dirs: packages/llm packages/codemode packages/client packages/http-recorder packages/effect-drizzle-sqlite
+            dirs: packages/llm packages/http-recorder packages/effect-drizzle-sqlite
     name: ${{ matrix.name }}
     env:
       HUSKY: "0"

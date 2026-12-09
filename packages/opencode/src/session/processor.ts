@@ -8,7 +8,6 @@ import { Agent } from "@/agent/agent"
 import { Config } from "@/config/config"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
-import { Snapshot } from "@/snapshot"
 import { Session } from "./session"
 import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
@@ -54,6 +53,8 @@ export interface Handle {
     },
   ) => Effect.Effect<void>
   readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
+  /** After a request the engine found too large (`"compact"`): what it weighs and the context, when the engine said. */
+  readonly overflow: { tokens: number; context: number } | undefined
 }
 
 type Input = {
@@ -76,9 +77,9 @@ type ToolCall = {
 interface ProcessorContext extends Input {
   toolcalls: Record<string, ToolCall>
   shouldBreak: boolean
-  snapshot: string | undefined
   blocked: boolean
   needsCompaction: boolean
+  overflow: { tokens: number; context: number } | undefined
   /** Why the answer is being cut: after the cut what arrives is not part of it. */
   cut: "blank" | "repeat" | "called" | undefined
   /** The length of the text of a part (its id) when it was last looked at for a repetition. */
@@ -105,7 +106,6 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const session = yield* Session.Service
     const config = yield* Config.Service
-    const snapshot = yield* Snapshot.Service
     const agents = yield* Agent.Service
     const llm = yield* LLM.Service
     const permission = yield* Permission.Service
@@ -118,19 +118,15 @@ const layer = Layer.effect(
     const database = yield* Database.Service
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
-      // Pre-capture snapshot before the LLM stream starts. The AI SDK
-      // may execute tools internally before emitting start-step events,
-      // so capturing inside the event handler can be too late.
-      const initialSnapshot = yield* snapshot.track()
       const ctx: ProcessorContext = {
         assistantMessage: input.assistantMessage,
         sessionID: input.sessionID,
         model: input.model,
         toolcalls: {},
         shouldBreak: false,
-        snapshot: initialSnapshot,
         blocked: false,
         needsCompaction: false,
+        overflow: undefined,
         cut: undefined,
         checked: {},
         currentText: undefined,
@@ -487,18 +483,15 @@ const layer = Layer.effect(
             throw new Error(value.message)
 
           case "step-start":
-            if (!ctx.snapshot) ctx.snapshot = yield* snapshot.track()
             yield* session.updatePart({
               id: PartID.ascending(),
               messageID: ctx.assistantMessage.id,
               sessionID: ctx.sessionID,
-              snapshot: ctx.snapshot,
               type: "step-start",
             })
             return
 
           case "step-finish": {
-            const completedSnapshot = yield* snapshot.track()
             yield* Effect.forEach(Object.keys(ctx.reasoningMap), finishReasoning)
             // Anthropic reports thinking blocks it removed before the model saw the
             // prompt. Prefix mismatches mean opencode changed history behind a signed
@@ -535,7 +528,6 @@ const layer = Layer.effect(
             yield* session.updatePart({
               id: PartID.ascending(),
               reason: value.reason,
-              snapshot: completedSnapshot,
               messageID: ctx.assistantMessage.id,
               sessionID: ctx.assistantMessage.sessionID,
               type: "step-finish",
@@ -543,20 +535,6 @@ const layer = Layer.effect(
               cost: usage.cost,
             })
             yield* session.updateMessage(ctx.assistantMessage)
-            if (ctx.snapshot) {
-              const patch = yield* snapshot.patch(ctx.snapshot)
-              if (patch.files.length) {
-                yield* session.updatePart({
-                  id: PartID.ascending(),
-                  messageID: ctx.assistantMessage.id,
-                  sessionID: ctx.sessionID,
-                  type: "patch",
-                  hash: patch.hash,
-                  files: patch.files,
-                })
-              }
-              ctx.snapshot = undefined
-            }
             yield* summary
               .summarize({
                 sessionID: ctx.sessionID,
@@ -631,21 +609,6 @@ const layer = Layer.effect(
       })
 
       const cleanup = Effect.fn("SessionProcessor.cleanup")(function* () {
-        if (ctx.snapshot) {
-          const patch = yield* snapshot.patch(ctx.snapshot)
-          if (patch.files.length) {
-            yield* session.updatePart({
-              id: PartID.ascending(),
-              messageID: ctx.assistantMessage.id,
-              sessionID: ctx.sessionID,
-              type: "patch",
-              hash: patch.hash,
-              files: patch.files,
-            })
-          }
-          ctx.snapshot = undefined
-        }
-
         if (ctx.currentText) {
           const end = Date.now()
           ctx.currentText.time = { start: ctx.currentText.time?.start ?? end, end }
@@ -688,14 +651,20 @@ const layer = Layer.effect(
         const error = parse(e)
         if (SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
-            ctx.assistantMessage.error = error
+            // the conversation does not fit, not one message: the sizes are for the message that is too long on its own
+            ctx.assistantMessage.error = new SessionV1.ContextOverflowError({
+              message: error.data.message,
+              responseBody: error.data.responseBody,
+            }).toObject()
             ctx.assistantMessage.finish = "error"
-            yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+            yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error: ctx.assistantMessage.error })
             yield* status.set(ctx.sessionID, { type: "idle" })
             return
           }
           // the summary takes care of it (or, for a request for a summary, a shorter request): no error to show yet
           ctx.needsCompaction = true
+          const { tokens, context } = error.data
+          ctx.overflow = tokens && context ? { tokens, context } : undefined
           return
         }
         ctx.assistantMessage.error = error
@@ -712,6 +681,7 @@ const layer = Layer.effect(
           messageID: input.assistantMessage.id,
         })
         ctx.needsCompaction = false
+        ctx.overflow = undefined
         ctx.cut = undefined
         ctx.checked = {}
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
@@ -779,6 +749,9 @@ const layer = Layer.effect(
         get message() {
           return ctx.assistantMessage
         },
+        get overflow() {
+          return ctx.overflow
+        },
         updateToolCall,
         completeToolCall,
         process,
@@ -795,7 +768,6 @@ export const node = LayerNode.make({
   deps: [
     Session.node,
     Config.node,
-    Snapshot.node,
     Agent.node,
     LLM.node,
     Permission.node,

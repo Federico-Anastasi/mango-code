@@ -219,11 +219,16 @@ mod tests {
     }
 
     #[test]
-    fn the_networks_of_windows_are_matched_to_the_adapters() {
+    fn the_networks_of_windows_are_named_the_way_the_adapters_are() {
+        // `is_public` compares the two: both write a GUID in lower case, without braces, whatever the computer has.
+        let guid = |id: &str| id.len() == 36 && id.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_digit() || ('a'..='f').contains(&c) });
         let all = connected_networks(false).expect("the network list of Windows can be read");
-        // the adapter that has the home address is on one of the networks of the list: the ids are written the same way
-        if let Some(home) = addresses().home {
-            let adapter = adapters().into_iter().find(|a| a.ipv4.contains(&home)).unwrap();
+        let public = connected_networks(true).expect("the public networks of Windows can be read");
+        assert!(all.iter().all(|id| guid(id)), "{all:?}");
+        assert!(adapters().iter().all(|a| guid(&a.id)), "{:?}", adapters().iter().map(|a| &a.id).collect::<Vec<_>>());
+        assert!(public.iter().all(|id| all.contains(id)), "{public:?} not in {all:?}");
+        // On a computer with a network, the adapter that holds its address is one of the list: the two name the same thing.
+        if let Some(adapter) = adapters().into_iter().find(|a| a.ipv4.iter().any(|ip| !ip.is_loopback() && !ip.is_link_local())) {
             assert!(all.contains(&adapter.id), "{} not in {all:?}", adapter.id);
         }
         assert!(!is_public(Ipv4Addr::LOCALHOST), "the loopback is no network of the list");

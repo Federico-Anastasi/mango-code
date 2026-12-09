@@ -10,7 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { REPO } from "./environment";
+import { freePort, REPO, waitUntil } from "./environment";
 
 const LAUNCHER = path.join(REPO, "launcher");
 const PLUGIN = path.join(LAUNCHER, "opencode-home", "plugin", "mango-team.js");
@@ -31,8 +31,9 @@ const copies: string[] = [];
 async function plugin(env: Record<string, string>, serverUrl = "http://127.0.0.1:1", directory = PROJECT) {
   for (const k of VARIABLES) delete process.env[k];
   Object.assign(process.env, { MANGO_HOME: LAUNCHER, MANGO_TEAM_DIR: TEAM, ...env });
-  // Bun keeps a single module per file, even with another query: a copy next to the test, with a new name.
-  const copy = path.join(import.meta.dir, `.mango-team-${process.pid}-${++loads}.mjs`);
+  // Bun keeps a single module per file, even with another query: a copy with a new name, in the test's own folder, where the
+  // packages the plugin imports are found (`node_modules` there is a junction to the plugins' own).
+  const copy = path.join(ROOT, `mango-team-${++loads}.mjs`);
   fs.copyFileSync(PLUGIN, copy);
   copies.push(copy);
   const module = await import(pathToFileURL(copy).href);
@@ -43,17 +44,9 @@ const link = (name: string) => JSON.parse(fs.readFileSync(path.join(TEAM, name),
 const log = (name: string) =>
   fs.readFileSync(path.join(TEAM, `fake-${name}.jsonl`), "utf8").trim().split("\n").map((r) => JSON.parse(r));
 
-async function freePort() {
-  return await new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const p = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(p));
-    });
-  });
-}
-
 beforeAll(() => {
   fs.mkdirSync(PROJECT, { recursive: true });
+  fs.symlinkSync(path.join(LAUNCHER, "opencode-home", "node_modules"), path.join(ROOT, "node_modules"), "junction");
   fs.writeFileSync(MINIMAL_LAUNCH, JSON.stringify({ exe: FAKE, dev: { port: 1, config: "", xdg: "" }, agents: [] }));
   const r = spawnSync("bun", ["build", "--compile", path.join(import.meta.dir, "fake-opencode.ts"), "--outfile", FAKE], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`the fake opencode does not compile: ${r.stderr}`);
@@ -256,10 +249,6 @@ describe("the Team ends", () => {
       } catch {}
     }
   };
-  const until = async (what: string, check: () => boolean) => {
-    for (let i = 0; i < 100 && !check(); i++) await Bun.sleep(100);
-    if (!check()) throw new Error(`timed out waiting for ${what}`);
-  };
 
   // The conversation's server: what the plugin asks of it (stop an answer, write a line in the conversation).
   let calls: { path: string; body: any }[] = [];
@@ -307,7 +296,7 @@ describe("the Team ends", () => {
 
   const answering = (sessionID: string) => manager.event({ event: { type: "session.status", properties: { sessionID, status: { type: "busy" } } } });
   const ended = async () => {
-    await until("the dev and the agent to end", () => !alive(devPid) && !alive(agentPid));
+    await waitUntil(() => !alive(devPid) && !alive(agentPid), "the dev and the agent to end", 10_000);
     for (const f of ["dev.pid", "team-link.json", "mango-agents/agent-1.pid", "team-link-agent-1.json"]) expect(fs.existsSync(path.join(TEAM, f))).toBe(false);
   };
   const notices = () => calls.filter((c) => c.path === "/session/ses_m/message");
@@ -323,8 +312,9 @@ describe("the Team ends", () => {
     expect(notices()).toHaveLength(1);
     const part = notices()[0].body.parts[0];
     expect(notices()[0].body.noReply).toBe(true);
-    expect(part.metadata).toEqual({ team: { kind: "stopped" } });
+    expect(part.metadata).toEqual({ team: { kind: "stopped", left: [{ who: "manager" }, { who: "dev", task: "Write the cart page" }] } });
     expect(part.text).toContain("stopped");
+    expect(part.text).toContain("Unfinished: the manager's answer; the dev (Write the cart page).");
   }, 60_000);
 
   test("with nothing working the Team ends and the conversation says nothing", async () => {

@@ -122,6 +122,7 @@ THE METHOD OF ${skill.toUpperCase()}`,
     close: async () => {},
   }
   const asked: string[] = []
+  const kept: string[] = []
   const harness = openHarness({
     project,
     version: versionOf(definition, { vision: options.vision }),
@@ -130,10 +131,14 @@ THE METHOD OF ${skill.toUpperCase()}`,
     user: async (question, choices) => (asked.push(`${question} [${choices.join("|")}]`), "the second"),
     skills: options.skills,
     tools: options.tools,
+    backup: async (whole, write) => {
+      kept.push(path.relative(project, whole))
+      await write()
+    },
   })
   const call = async (command: string, args: Record<string, unknown> = {}) => (await harness.call(command, args)).text
   const file = (name: string) => fs.readFileSync(path.join(project, name), "utf8")
-  return { harness, project, call, file, acted, asked }
+  return { harness, project, call, file, acted, asked, kept }
 }
 
 const TEN = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n") + "\n"
@@ -243,6 +248,7 @@ test("Mango Harness 2 takes a folder of another computer from the project, in a 
       close: async () => {},
     },
     user: async () => "",
+    backup: (_, write) => write(),
   })
   const inCd = await harness.call("terminal", { command: "cd /mango-test-1 && echo one > one.txt" })
   expect([inCd.failed, inCd.text.includes("`/mango-test-1`")]).toEqual([false, true])
@@ -255,6 +261,15 @@ test("Mango Harness 2 takes a folder of another computer from the project, in a 
 test("write replaces a file that was never read", async () => {
   const { call } = start({ files: { "notes.txt": TEN } })
   expect(await call("write", { path: "notes.txt", content: "new\n" })).toBe("Written notes.txt (1 lines)")
+})
+
+test("write and edit give the file to the undo before they change it, and a refused call does not", async () => {
+  const { call, kept } = start({ files: { "notes.txt": TEN, "list.csv": "a,1\n" } })
+  await call("write", { path: "made/new.txt", content: "x" })
+  await call("edit", { path: "list.csv", old: "a,1", new: "a,2" })
+  await call("edit", { path: "list.csv", old: "not there", new: "x" })
+  await call("edit", { path: "missing.txt", old: "a", new: "b" })
+  expect(kept).toEqual([path.join("made", "new.txt"), "list.csv"])
 })
 
 test("edit replaces one place, keeps the line ends of the file and shows the lines around", async () => {
@@ -459,6 +474,14 @@ test("a command in bash too long for Windows is refused with a sentence, and the
   expect(answer.failed).toBe(true)
   expect(answer.text).toBe("A command of 40,013 characters is more than bash takes. Split it into shorter commands.")
   expect(await harness.call("terminal", { command: "echo again" })).toEqual({ text: "again", failed: false })
+})
+
+test("a time limit above the longest is cut to it, and the model is told", async () => {
+  const { harness } = start(BASH)
+  expect(await harness.call("terminal", { command: "echo hi", timeout: 5000 })).toEqual({
+    text: "hi\n\nThe time limit is at most 600 seconds; the command was given 600.",
+    failed: false,
+  })
 })
 
 test("a command in bash is stopped when its timeout is over, and says after how long", async () => {
@@ -1393,4 +1416,56 @@ test("page_view and page_act end with one line that names page_look when the pag
   // A page with nothing more than its text gets no line.
   const plain = start({ vision: true, files: { "b.html": "<p>text</p>" } })
   expect(await plain.call("page_view", { page: "b.html" })).not.toContain("page_look")
+})
+
+
+/** More files than the harness reads to guard a project. */
+const crowded = (project: string) => {
+  for (let part = 0; part < 6; part++) {
+    fs.mkdirSync(path.join(project, `part-${part}`))
+    for (let i = 0; i < 1000; i++) fs.writeFileSync(path.join(project, `part-${part}`, `f${i}.txt`), `${part}-${i}\n`)
+  }
+}
+
+test("in a project too large to guard, a command that could lose files is run as it is and the model is told once", async () => {
+  const one = start({ commands: SHIPPED, hooks: LOSE, files: { "note.txt": "uno\ndue\n" } })
+  crowded(one.project)
+  const first = await one.call("terminal", { command: "rm note.txt" })
+  expect(fs.existsSync(path.join(one.project, "note.txt"))).toBe(false)
+  expect(first).toContain("The project is too large for the harness to guard its files against commands")
+  expect(first).not.toContain("would lose")
+  expect(await one.call("terminal", { command: "rm part-0/f1.txt" })).not.toContain("too large")
+  expect(await one.call("write", { path: "part-1/f1.txt", content: "tre\n" })).toBe("Written part-1/f1.txt (1 lines)")
+  expect(one.asked).toEqual([])
+})
+
+test("in a project too large to guard, a read says nothing and the first write that could lose lines says it", async () => {
+  const one = start({ commands: SHIPPED, hooks: LOSE, files: { "note.txt": "uno\n" } })
+  crowded(one.project)
+  expect(await one.call("read", { path: "note.txt" })).not.toContain("too large")
+  const written = await one.call("write", { path: "note.txt", content: "due\n" })
+  expect(written).toStartWith("Written note.txt (1 lines)")
+  expect(written).toContain("too large for the harness to guard")
+  expect(await one.call("write", { path: "note.txt", content: "tre\n" })).not.toContain("too large")
+  expect(one.asked).toEqual([])
+})
+
+test("a project that grows past the cap during the conversation is no longer guarded, and nothing of it is removed", async () => {
+  const one = start({ commands: SHIPPED, hooks: LOSE, files: { "note.txt": "uno\ndue\n", "keep/a.txt": "mine\n" } })
+  // the project as given is small: it is kept whole
+  expect(await one.call("read", { path: "note.txt" })).not.toContain("too large")
+  crowded(one.project)
+  const said = await one.call("terminal", { command: "rm note.txt" })
+  expect(fs.existsSync(path.join(one.project, "note.txt"))).toBe(false)
+  expect(said).toContain("too large for the harness to guard")
+  expect(fs.readFileSync(path.join(one.project, "keep", "a.txt"), "utf8")).toBe("mine\n")
+  const left = [0, 1, 2, 3, 4, 5].reduce((sum, part) => sum + fs.readdirSync(path.join(one.project, `part-${part}`)).length, 0)
+  expect(left).toBe(6000)
+  expect(one.asked).toEqual([])
+})
+
+test("without the hook, a large project is not told about", async () => {
+  const one = start({ commands: SHIPPED, files: { "note.txt": "uno\n" } })
+  crowded(one.project)
+  expect(await one.call("terminal", { command: "rm note.txt" })).not.toContain("too large")
 })

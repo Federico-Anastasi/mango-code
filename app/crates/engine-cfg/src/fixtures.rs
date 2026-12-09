@@ -25,6 +25,9 @@ fn toq_catalog() -> Value {
         "memory": { "kv_kib_token": 64, "state_mib": 150 } } } })
 }
 
+/// The fork in the engine catalog, installed where a local build of it goes (`<engines>\toq\llama-server.exe`).
+const TOQ_ENGINE: &str = r#""toq": { "version": "35e7256", "disk_memory": true, "build": {} }"#;
+
 /// The tune of `toq` on an RTX 3060 Ti + GTX 1080 + GTX 1660 SUPER (with that hardware's specific env).
 fn toq_profile() -> Value {
     json!({
@@ -67,6 +70,7 @@ impl Fake {
             std::fs::create_dir_all(d).unwrap();
             std::fs::write(d.join(f), b"").unwrap();
         }
+        std::fs::write(paths.dist.join("mango-engines.json"), format!("{{ {TOQ_ENGINE} }}")).unwrap();
         Fake { _dir: dir, paths, catalog: toq_catalog(), profile: toq_profile() }
     }
     /// A distribution without profiles with a Qwen3.5-4B that holds 128K tokens (the real one holds more, which the real
@@ -88,9 +92,9 @@ impl Fake {
     /// Official llama.cpp downloaded, for each build, where `mango_common::download` puts it.
     pub fn llamacpp_installed(&self) {
         std::fs::create_dir_all(&self.paths.dist).unwrap();
-        std::fs::write(self.paths.dist.join("mango-engines.json"), r#"{ "llamacpp": { "version": "b12110", "build": {} } }"#).unwrap();
+        std::fs::write(self.paths.dist.join("mango-engines.json"), format!(r#"{{ "llamacpp": {{ "version": "b12986", "build": {{}} }}, {TOQ_ENGINE} }}"#)).unwrap();
         for b in ["cpu", "vulkan", "cuda-12", "cuda-13"] {
-            let d = self.paths.engines.join("llamacpp").join(format!("b12110-{b}"));
+            let d = self.paths.engines.join("llamacpp").join(format!("b12986-{b}"));
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("llama-server.exe"), b"").unwrap();
         }

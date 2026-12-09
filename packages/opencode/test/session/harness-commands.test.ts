@@ -24,14 +24,13 @@ import { Env } from "@/env"
 import { Format } from "@/format"
 import { Git } from "@/git"
 import { Image } from "@/image/image"
-import { LSP } from "@/lsp/lsp"
 import { MCP } from "@/mcp"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Provider as ProviderSvc } from "@/provider/provider"
 import { Question } from "@/question"
 import { Skill } from "@/skill"
-import { Snapshot } from "@/snapshot"
+import { FileBackup } from "@/file-backup"
 import { Todo } from "@/session/todo"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
@@ -50,6 +49,7 @@ import { Instruction } from "@/session/instruction"
 import { SystemPrompt } from "@/session/system"
 import { Harness } from "@/session/harness"
 import { CommandsHarness } from "@/session/commands-harness"
+import { openHarness } from "@/mango-harness/harness"
 import { versionOf } from "@/mango-harness/version"
 import { jsonSchema, tool } from "ai"
 import { TestInstance } from "../fixture/fixture"
@@ -131,32 +131,12 @@ const mcp = Layer.succeed(
   }),
 )
 
-const lsp = Layer.succeed(
-  LSP.Service,
-  LSP.Service.of({
-    init: () => Effect.void,
-    status: () => Effect.succeed([]),
-    hasClients: () => Effect.succeed(false),
-    touchFile: () => Effect.void,
-    diagnostics: () => Effect.succeed({}),
-    hover: () => Effect.succeed(undefined),
-    definition: () => Effect.succeed([]),
-    references: () => Effect.succeed([]),
-    implementation: () => Effect.succeed([]),
-    documentSymbol: () => Effect.succeed([]),
-    workspaceSymbol: () => Effect.succeed([]),
-    prepareCallHierarchy: () => Effect.succeed([]),
-    incomingCalls: () => Effect.succeed([]),
-    outgoingCalls: () => Effect.succeed([]),
-  }),
-)
-
 const root = LayerNode.group([
   SessionPrompt.node,
   Session.node,
   SessionProjector.node,
   MessageV2.node,
-  Snapshot.node,
+  FileBackup.node,
   LLM.node,
   Env.node,
   AgentSvc.node,
@@ -165,7 +145,6 @@ const root = LayerNode.group([
   Plugin.node,
   Config.node,
   ProviderSvc.node,
-  LSP.node,
   MCP.node,
   FSUtil.node,
   BackgroundJob.node,
@@ -195,7 +174,6 @@ const root = LayerNode.group([
 const it = testEffect(
   LayerNode.compile(root, [
     [SessionSummary.node, summary],
-    [LSP.node, lsp],
     [MCP.node, mcp],
     [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
   ]),
@@ -400,6 +378,135 @@ describe("a conversation whose harness is `commands`", () => {
     }),
   )
 
+  it.instance("an attached picture is not put in the person's message: a line names it in the project, for `read`", () =>
+    Effect.gen(function* () {
+      fake()
+      const { llm } = yield* setup()
+      const { prompt, sessions, session } = yield* run("seeing-model")
+      const { directory } = yield* TestInstance
+      yield* Effect.promise(() => fs.promises.writeFile(path.join(directory, "chart.png"), Buffer.from(PIXEL, "base64")))
+      const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("seeing-model") }
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        model,
+        noReply: true,
+        parts: [
+          { type: "text", text: "describe" },
+          { type: "file", mime: "image/png", filename: "dot.png", url: `data:image/png;base64,${PIXEL}` },
+          { type: "file", mime: "text/plain", filename: "chart.png", url: pathToFileURL(path.join(directory, "chart.png")).href },
+        ],
+      })
+      yield* llm.text("done")
+      yield* prompt.loop({ sessionID: session.id })
+
+      const [body] = yield* bodies(llm)
+      const sent = JSON.stringify(body.messages)
+      expect(sent).not.toContain("image_url")
+      expect(sent).toContain("Attached picture: Attachments/dot.png. Look at it with `read` before you answer.")
+      expect(sent).toContain("Attached picture: chart.png. Look at it with `read` before you answer.")
+      expect(sent).not.toContain("Called the Read tool")
+      // the chat still shows both pictures
+      const stored = (yield* sessions.messages({ sessionID: session.id })).flatMap((message) => message.parts)
+      expect(stored.filter((part) => part.type === "file" && part.mime === "image/png")).toHaveLength(2)
+    }),
+  )
+
+  it.instance("what an attachment says reaches the model with the person's words", () =>
+    Effect.gen(function* () {
+      fake()
+      const { llm } = yield* setup()
+      const { prompt, session } = yield* run("commands-model")
+      const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      const memo = fs.readFileSync(path.join(import.meta.dir, "..", "fixtures", "documents", "memo.docx"))
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("commands-model") },
+        noReply: true,
+        parts: [
+          { type: "text", text: "sum it up" },
+          { type: "file", mime: docx, filename: "memo.docx", url: `data:${docx};base64,${memo.toString("base64")}` },
+          { type: "file", mime: "text/plain", filename: "pasted.txt", url: "data:text/plain,the%20pasted%20words" },
+        ],
+      })
+      yield* llm.text("done")
+      yield* prompt.loop({ sessionID: session.id })
+
+      const [body] = yield* bodies(llm)
+      const sent = JSON.stringify(body.messages)
+      expect(sent).toContain("# Relazione trimestrale")
+      expect(sent).toContain("the pasted words")
+    }),
+  )
+
+  it.instance("what the person points at reaches the model too, without the lines about tools it does not have", () =>
+    Effect.gen(function* () {
+      fake()
+      const { llm } = yield* setup()
+      const { prompt, session } = yield* run("commands-model")
+      const { directory } = yield* TestInstance
+      yield* Effect.promise(() =>
+        fs.promises.copyFile(path.join(import.meta.dir, "..", "fixtures", "documents", "memo.docx"), path.join(directory, "memo.docx")),
+      )
+      yield* Effect.promise(() => fs.promises.writeFile(path.join(directory, "photo.png"), Buffer.from(PIXEL, "base64")))
+      const mention = (name: string) => ({
+        type: "file" as const,
+        mime: "text/plain",
+        filename: name,
+        url: pathToFileURL(path.join(directory, name)).href,
+      })
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("commands-model") },
+        noReply: true,
+        parts: [
+          { type: "text", text: "do it" },
+          { type: "text", text: "On line 3: rename this", synthetic: true, metadata: { opencodeComment: { comment: "rename this" } } },
+          mention("memo.docx"),
+          mention("photo.png"),
+          { type: "file", mime: "text/plain", filename: "pasted.txt", url: "data:text/plain,short%20words" },
+        ],
+      })
+      yield* llm.text("done")
+      yield* prompt.loop({ sessionID: session.id })
+
+      const [body] = yield* bodies(llm)
+      const sent = JSON.stringify(body.messages)
+      expect(sent).toContain("On line 3: rename this")
+      expect(sent).toContain("# Relazione trimestrale")
+      expect(sent).toContain("Attachment «pasted.txt»:")
+      expect(sent).not.toContain("Called the Read tool")
+      // this model has no sight: it is not told to open a picture
+      expect(sent).not.toContain("Attached picture")
+    }),
+  )
+
+  it.instance("a picture stays in the message when no line names it for `read`", () =>
+    Effect.gen(function* () {
+      fake()
+      const { llm } = yield* setup()
+      const { prompt, session } = yield* run("seeing-model")
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("seeing-model") },
+        noReply: true,
+        // `read` knows a picture by its extension: this one it would not open
+        parts: [
+          { type: "text", text: "describe" },
+          { type: "file", mime: "image/png", filename: "photo.jfif", url: `data:image/png;base64,${PIXEL}` },
+        ],
+      })
+      yield* llm.text("done")
+      yield* prompt.loop({ sessionID: session.id })
+
+      const [body] = yield* bodies(llm)
+      expect(JSON.stringify(body.messages)).toContain("image_url")
+    }),
+  )
+
   it.instance("a model that does not see is not offered page_look", () =>
     Effect.gen(function* () {
       fake()
@@ -432,6 +539,89 @@ describe("a conversation whose harness is `commands`", () => {
         "refused",
       ])
       expect(JSON.stringify(last)).not.toContain("PLUGIN")
+    }),
+  )
+
+  it.instance("a file the harness writes is kept for the undo, in the metadata of the call, and a revert puts it back", () =>
+    Effect.gen(function* () {
+      const state = fake()
+      const { llm, directory } = yield* setup()
+      const target = path.join(directory, "page.html")
+      fs.writeFileSync(target, "old page")
+      const { prompt, session, sessions } = yield* run("commands-model")
+      yield* llm.tool("edit", { path: "page.html" })
+      yield* llm.tool("read", { path: "page.html" })
+      yield* llm.text("done")
+      CommandsHarness.opening(async (options) => {
+        state.options = options
+        return {
+          system: () => [options.version.system(options.project)],
+          message: (given: string) => given,
+          call: async (name: string) => {
+            if (name === "edit") await options.backup(target, async () => fs.writeFileSync(target, "new page"))
+            return { text: "ok", failed: false }
+          },
+          answer: () => undefined,
+          close: async () => {},
+        } as unknown as Awaited<ReturnType<CommandsHarness.Opener>>
+      })
+      yield* prompt.loop({ sessionID: session.id })
+
+      const calls = (yield* sessions.messages({ sessionID: session.id })).flatMap((message) =>
+        message.parts.filter((part): part is SessionV1.ToolPart => part.type === "tool"),
+      )
+      const edit = calls.find((part) => part.tool === "edit")
+      const read = calls.find((part) => part.tool === "read")
+      const backup = edit?.state.status === "completed" ? edit.state.metadata.backup : undefined
+      expect(backup).toMatchObject({ file: target, before: expect.stringMatching(/^[0-9a-f]{64}$/) })
+      expect(backup.after).not.toBe(backup.before)
+      expect(read?.state.status === "completed" ? read.state.metadata : undefined).toEqual({})
+
+      const first = (yield* sessions.messages({ sessionID: session.id }))[0]
+      yield* (yield* SessionRevert.Service).revert({ sessionID: session.id, messageID: first.info.id })
+      expect(fs.readFileSync(target, "utf8")).toBe("old page")
+    }),
+  )
+
+  it.instance("a write that fails reaches the harness as the error it raised, not as a defect of the app", () =>
+    Effect.gen(function* () {
+      const state = fake()
+      const { llm, directory } = yield* setup()
+      const target = path.join(directory, "page.html")
+      fs.writeFileSync(target, "old page")
+      const { prompt, session, sessions } = yield* run("commands-model")
+      yield* llm.tool("edit", { path: "page.html" })
+      yield* llm.text("done")
+      CommandsHarness.opening(async (options) => {
+        state.options = options
+        return {
+          system: () => [options.version.system(options.project)],
+          message: (given: string) => given,
+          call: async () => {
+            const failure = await options
+              .backup(target, async () => {
+                throw Object.assign(new Error("no room left on the disk"), { code: "ENOSPC" })
+              })
+              .then(
+                () => undefined,
+                (error: unknown) => error,
+              )
+            const code = failure instanceof Error ? (failure as Error & { code?: string }).code : undefined
+            return { text: `the write failed with ${code}: ${failure instanceof Error ? failure.message : String(failure)}`, failed: true }
+          },
+          answer: () => undefined,
+          close: async () => {},
+        } as unknown as Awaited<ReturnType<CommandsHarness.Opener>>
+      })
+      yield* prompt.loop({ sessionID: session.id })
+
+      const edit = (yield* sessions.messages({ sessionID: session.id }))
+        .flatMap((message) => message.parts)
+        .find((part): part is SessionV1.ToolPart => part.type === "tool" && part.tool === "edit")
+      expect(edit?.state.status === "error" ? edit.state.error : undefined).toBe(
+        "the write failed with ENOSPC: no room left on the disk",
+      )
+      expect(fs.readFileSync(target, "utf8")).toBe("old page")
     }),
   )
 
@@ -721,7 +911,6 @@ describe("the tools of the harness with the user's own", () => {
         sessionID: "ses_1" as never,
         messageID: "msg_1" as never,
         own: { mcp_b: own("mcp_b"), mcp_a: own("mcp_a") },
-        settle: async () => {},
       })
       expect(Object.keys(set).slice(12)).toEqual(["plan", "mcp_b", "mcp_a", "invalid"])
       expect(Object.keys(set)[0]).toBe("skill")
@@ -734,7 +923,7 @@ describe("the tools of the harness with the user's own", () => {
   it.live("an unknown tool is answered by the harness, a known one with bad arguments by the error", () =>
     Effect.promise(async () => {
       const { made, calls } = entry()
-      const set = CommandsHarness.tools(made, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: {}, settle: async () => {} })
+      const set = CommandsHarness.tools(made, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: {} })
       const options = { toolCallId: "c1", messages: [] }
       expect(await set.invalid.execute!({ tool: "nothing", error: "x" }, options)).toMatchObject({
         output: "the harness says nothing",
@@ -766,7 +955,7 @@ describe("the tools of the harness with the user's own", () => {
         inputSchema: jsonSchema({ type: "object", properties: {} }),
         execute: async () => ({ title: "", metadata: {}, output: "mine" }),
       })
-      const set = CommandsHarness.tools(slow, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: { mcp_x: own }, settle: async () => {} })
+      const set = CommandsHarness.tools(slow, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: { mcp_x: own } })
       await Promise.all([
         set.read.execute!({ path: "first" }, { toolCallId: "c1", messages: [] }),
         set.read.execute!({ path: "second" }, { toolCallId: "c2", messages: [] }),
@@ -791,7 +980,7 @@ describe("the tools of the harness with the user's own", () => {
         },
       } as unknown as CommandsHarness.Entry
       const stop = new AbortController()
-      const set = CommandsHarness.tools(slow, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: {}, settle: async () => {} })
+      const set = CommandsHarness.tools(slow, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: {} })
       const first = set.read.execute!({ path: "a" }, { toolCallId: "c1", messages: [], abortSignal: stop.signal })
       const second = set.write.execute!({ path: "b" }, { toolCallId: "c2", messages: [], abortSignal: stop.signal })
       await Bun.sleep(10)
@@ -802,6 +991,69 @@ describe("the tools of the harness with the user's own", () => {
     }),
   )
 
+  it.live("the user stops the turn: a command that is running ends with its programs, and the next call runs at once", () =>
+    Effect.promise(async () => {
+      const project = fs.mkdtempSync(path.join(data, "stop-"))
+      const definition = Harness.forModel("commands-model")
+      const version = versionOf(definition)
+      const real = {
+        id: definition.id,
+        harness: openHarness({
+          project,
+          version,
+          web: { search: async () => [], open: async () => new Error("no page") },
+          browser: {
+            view: async () => new Error("no page"),
+            act: async () => ({ title: "", items: [], errors: [] }),
+            back: async () => new Error("no page"),
+            close: async () => {},
+          },
+          user: async () => "",
+          backup: (_, write) => write(),
+        }),
+        version,
+        definition,
+        turn: { messages: 0, calls: 0 },
+        running: {},
+        system: "",
+        stable: 0,
+        retries: 0,
+        said: new Map<string, string>(),
+        queue: Promise.resolve(),
+      } as unknown as CommandsHarness.Entry
+      const settled: string[] = []
+      const set = CommandsHarness.tools(real, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: {} })
+      const stop = new AbortController()
+      const started = Date.now()
+      const hanging = set.powershell.execute!(
+        { script: "$PID | Out-File hung.pid -Encoding ascii; Start-Sleep 60; 'late' | Out-File late.txt" },
+        { toolCallId: "c1", messages: [], abortSignal: stop.signal },
+      )
+      const behind = set.terminal.execute!(
+        { command: "echo behind > behind.txt" },
+        { toolCallId: "c2", messages: [], abortSignal: stop.signal },
+      )
+      await Bun.sleep(4000)
+      stop.abort()
+      settled.push(...(await Promise.allSettled([hanging, behind])).map((one) => one.status))
+      expect(settled).toEqual(["rejected", "rejected"])
+      expect(Date.now() - started).toBeLessThan(10_000)
+      const pid = Number(fs.readFileSync(path.join(project, "hung.pid"), "utf8"))
+      await Bun.sleep(500)
+      expect(() => process.kill(pid, 0)).toThrow()
+      const next = Date.now()
+      const answer = await set.terminal.execute!(
+        { command: "echo next" },
+        { toolCallId: "c3", messages: [], abortSignal: new AbortController().signal },
+      )
+      expect(answer).toMatchObject({ output: "next" })
+      expect(Date.now() - next).toBeLessThan(5000)
+      expect(fs.existsSync(path.join(project, "late.txt")) || fs.existsSync(path.join(project, "behind.txt"))).toBe(
+        false,
+      )
+    }),
+  )
+
   it.live("a tool the settings switched off is not sent", () =>
     Effect.promise(async () => {
       const { made } = entry()
@@ -809,7 +1061,6 @@ describe("the tools of the harness with the user's own", () => {
         sessionID: "ses_1" as never,
         messageID: "msg_1" as never,
         own: {},
-        settle: async () => {},
         enabled: (name) => name !== "terminal",
       })
       expect(Object.keys(set)).not.toContain("terminal")
@@ -826,7 +1077,7 @@ describe("the tools of the harness with the user's own", () => {
       const user = (id: string, text: string) => ({ info: { id, role: "user" }, parts: [{ type: "text", text }] }) as never
       const said = CommandsHarness.messages(disciplined, [user("m1", "one"), user("m2", "two"), user("m3", "three")])
       expect(said.map((m) => (m.parts[0] as { text: string }).text)).toEqual(["one\n\nMESSAGES", "two", "three\n\nMESSAGES"])
-      const set = CommandsHarness.tools(disciplined, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: {}, settle: async () => {} })
+      const set = CommandsHarness.tools(disciplined, { sessionID: "ses_1" as never, messageID: "msg_1" as never, own: {} })
       const options = { toolCallId: "c1", messages: [] }
       const first = await set.read.execute!({ path: "a" }, options)
       const second = await set.read.execute!({ path: "a" }, options)
@@ -977,6 +1228,11 @@ describe("the summary of a long conversation, for every harness", () => {
       const stored = yield* sessions.messages({ sessionID: session.id })
       const outputs = stored.flatMap((item) => item.parts).flatMap((part) => (part.type === "tool" && part.state.status === "completed" ? [part.state.output] : []))
       expect(outputs.filter((output) => output.includes(cut))).toHaveLength(3)
+      // nothing is lost: the note names the file that holds the whole result, which any tool's output may need
+      const c1 = outputs.find((output) => output.includes("line 0 of the file c1"))!
+      const saved = c1.match(/The whole result is in (.+?): /)?.[1]
+      expect(saved, c1.slice(-400)).toBeTruthy()
+      expect(fs.readFileSync(saved!, "utf8")).toContain("line 1399 of the file c1")
     }),
   )
 
@@ -1007,7 +1263,7 @@ describe("the summary of a long conversation, for every harness", () => {
     }),
   )
 
-  it.instance("after a summary a result that another summary can make room for is not cut, and the work goes on", () =>
+  it.instance("right after a summary a result larger than the room left is cut to it: no second summary, and the work goes on", () =>
     Effect.gen(function* () {
       const { llm, directory } = yield* setup()
       const lines = (count: number, name: string) => Array.from({ length: count }, (_, n) => `line ${n} of the file ${name}`).join("\n")
@@ -1018,19 +1274,191 @@ describe("the summary of a long conversation, for every harness", () => {
       const { prompt, session, sessions } = yield* run("small-model", "read the files")
       const read = (name: string, input: number) => reply().tool("read", { filePath: path.join(directory, `${name}.txt`) }).usage({ input, output: 20 })
       // the system prompt and the tools are 8,000 tokens; the first request after the summary reads 18,000: the result of c
-      // does not fit in what is left (6,500), but it fits in what a second summary leaves (9,200)
+      // does not fit in what is left (6,500), and a second summary right after the first is not made
       yield* llm.push(read("b", 8_000), read("a", 27_000))
       yield* llm.text("## Objective\n- one")
       yield* llm.push(read("c", 18_000))
-      yield* llm.text("## Objective\n- two")
       yield* llm.text("all read")
       yield* prompt.loop({ sessionID: session.id })
 
+      expect(yield* llm.calls).toBe(5)
       const stored = yield* sessions.messages({ sessionID: session.id })
+      expect(stored.filter((item) => item.info.role === "assistant" && item.info.summary)).toHaveLength(1)
+      const cut = Harness.definition("mango-harness-1").compaction.cut.split("{{")[0]!
       const outputs = stored.flatMap((item) => item.parts).flatMap((part) => (part.type === "tool" && part.state.status === "completed" ? [part.state.output] : []))
-      expect(outputs.some((output) => output.includes(Harness.definition("mango-harness-1").compaction.cut.split("{{")[0]!))).toBe(false)
-      expect(stored.filter((item) => item.info.role === "assistant" && item.info.summary)).toHaveLength(2)
+      expect(outputs.find((output) => output.includes("line 0 of the file c"))).toContain(cut)
+      expect((stored.findLast((item) => item.info.role === "assistant")!.info as SessionV1.Assistant).error).toBeUndefined()
       expect(stored.at(-1)?.parts.some((part) => part.type === "text" && part.text === "all read")).toBe(true)
+    }),
+  )
+
+  it.instance("right after a summary results that do not fit even cut short end the turn with the error for a context too small, not with another summary", () =>
+    Effect.gen(function* () {
+      const { llm, directory } = yield* setup()
+      const lines = (count: number, name: string) => Array.from({ length: count }, (_, n) => `line ${n} of the file ${name}`).join("\n")
+      for (const name of ["a", "b", "c"]) fs.writeFileSync(path.join(directory, `${name}.txt`), lines(1_100, name))
+      const { prompt, session, sessions } = yield* run("small-model", "read the files")
+      const read = (name: string) => ({ name: "read", input: { filePath: path.join(directory, `${name}.txt`) } })
+      yield* llm.push(reply().tool("read", { filePath: path.join(directory, "a.txt") }).usage({ input: 31_000, output: 20 }))
+      yield* llm.text("## Objective\n- read a")
+      // 24,000 of the 24,576 a summary starts at: the first request after the summary is not full, but three results
+      // leave no room, even cut short
+      yield* llm.push(reply().tools([read("a"), read("b"), read("c")]).usage({ input: 24_000, output: 20 }))
+      yield* llm.text("never asked")
+      yield* prompt.loop({ sessionID: session.id })
+
+      expect(yield* llm.calls).toBe(3)
+      const stored = yield* sessions.messages({ sessionID: session.id })
+      expect(stored.filter((item) => item.info.role === "assistant" && item.info.summary)).toHaveLength(1)
+      const last = stored.findLast((item) => item.info.role === "assistant")!.info as SessionV1.Assistant
+      expect(last.error?.name).toBe("ContextOverflowError")
+      expect(JSON.stringify(last.error)).toContain("too small for this conversation")
+    }),
+  )
+
+  it.instance("a conversation measured under a larger context is summarized once, and the request for the summary says the context it was lowered to", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* setup()
+      const { prompt, session, sessions } = yield* run("plain-model", "first question")
+      yield* llm.text("first answer", { usage: { input: 30_000, output: 20 } })
+      yield* prompt.loop({ sessionID: session.id })
+      // the same conversation, now with a model whose context is 32,768 tokens: 30,000 leave no room for a summary
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("small-model") },
+        noReply: true,
+        parts: [{ type: "text", text: "second question" }],
+      })
+      yield* llm.text("## Objective\n- the first question")
+      yield* llm.text("second answer", { usage: { input: 6_000, output: 20 } })
+      yield* prompt.loop({ sessionID: session.id })
+
+      const stored = yield* sessions.messages({ sessionID: session.id })
+      expect(stored.filter((item) => item.info.role === "assistant" && item.info.summary)).toHaveLength(1)
+      const asked = stored.flatMap((item) => item.parts).filter((part): part is SessionV1.CompactionPart => part.type === "compaction")
+      expect(asked).toHaveLength(1)
+      expect(asked[0]).toMatchObject({ auto: true, lowered_to: 32_768 })
+      expect(stored.at(-1)?.parts.some((part) => part.type === "text" && part.text === "second answer")).toBe(true)
+    }),
+  )
+
+  it.instance("a summary the growth of the conversation asks for does not say that a context was lowered", () =>
+    Effect.gen(function* () {
+      const { llm, directory } = yield* setup()
+      fs.writeFileSync(path.join(directory, "a.txt"), "alpha")
+      const { prompt, session, sessions } = yield* run("small-model", "read it")
+      yield* llm.push(reply().tool("read", { filePath: path.join(directory, "a.txt") }).usage({ input: 31_000, output: 20 }))
+      yield* llm.text("## Objective\n- read a.txt")
+      yield* llm.text("done")
+      yield* prompt.loop({ sessionID: session.id })
+
+      const stored = yield* sessions.messages({ sessionID: session.id })
+      const asked = stored.flatMap((item) => item.parts).filter((part): part is SessionV1.CompactionPart => part.type === "compaction")
+      expect(asked).toHaveLength(1)
+      expect(asked[0]!.lowered_to).toBeUndefined()
+    }),
+  )
+
+  it.instance("a first message the engine finds larger than the context ends the turn with the sizes, and no summary is made of nothing", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* setup()
+      const { prompt, session, sessions } = yield* run("small-model", "a very long paste")
+      yield* llm.push(
+        httpError(400, {
+          error: {
+            code: 400,
+            message: "the request exceeds the available context size, try increasing it",
+            type: "exceed_context_size_error",
+            n_prompt_tokens: 40_100,
+            n_ctx: 32_768,
+          },
+        }),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+
+      expect(yield* llm.calls).toBe(1)
+      const stored = yield* sessions.messages({ sessionID: session.id })
+      expect(stored.flatMap((item) => item.parts).filter((part) => part.type === "compaction")).toHaveLength(0)
+      expect(stored.filter((item) => item.info.role === "assistant" && item.info.summary)).toHaveLength(0)
+      const last = stored.findLast((item) => item.info.role === "assistant")!.info as SessionV1.Assistant
+      expect(last.error?.name).toBe("ContextOverflowError")
+      expect(last.error?.data).toMatchObject({ tokens: 40_100, context: 32_768 })
+
+      // the next message is answered: the one that was too long was never read, and the request leaves it out
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("small-model") },
+        noReply: true,
+        parts: [{ type: "text", text: "something short" }],
+      })
+      yield* llm.text("a short answer")
+      yield* prompt.loop({ sessionID: session.id })
+      expect(yield* llm.calls).toBe(2)
+      const asked = JSON.stringify((yield* bodies(llm)).at(-1))
+      expect(asked).toContain("something short")
+      expect(asked).not.toContain("a very long paste")
+      const after = yield* sessions.messages({ sessionID: session.id })
+      expect(after.flatMap((item) => item.parts).filter((part) => part.type === "compaction")).toHaveLength(0)
+      const answered = after.findLast((item) => item.info.role === "assistant")!
+      expect(answered.parts.some((part) => part.type === "text" && part.text === "a short answer")).toBe(true)
+      expect((answered.info as SessionV1.Assistant).error).toBeUndefined()
+    }),
+  )
+
+  it.instance("a request the engine refuses because of what this turn read is summarised, not blamed on the user's short message", () =>
+    Effect.gen(function* () {
+      const { llm, directory } = yield* setup()
+      // what takes the request over the context is the file read in this turn, not the short message
+      fs.writeFileSync(path.join(directory, "big.txt"), "word ".repeat(40_000))
+      const { prompt, session, sessions } = yield* run("small-model", "read big.txt")
+      yield* llm.push(reply().tool("read", { filePath: path.join(directory, "big.txt") }))
+      yield* llm.push(
+        httpError(400, {
+          error: {
+            code: 400,
+            message: "the request exceeds the available context size, try increasing it",
+            type: "exceed_context_size_error",
+            n_prompt_tokens: 33_000,
+            n_ctx: 32_768,
+          },
+        }),
+      )
+      yield* llm.text("## Objective\n- read big.txt")
+      yield* llm.text("done")
+      yield* prompt.loop({ sessionID: session.id })
+
+      const stored = yield* sessions.messages({ sessionID: session.id })
+      expect(stored.flatMap((item) => item.parts).filter((part) => part.type === "compaction").length).toBeGreaterThan(0)
+      const errors = stored.flatMap((item) => (item.info.role === "assistant" && item.info.error ? [item.info.error.name] : []))
+      expect(errors).not.toContain("ContextOverflowError")
+    }),
+  )
+
+  it.instance("a message larger than the context after earlier turns is refused with the sizes before any summary is asked", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* setup()
+      const { prompt, session, sessions } = yield* run("small-model", "first question")
+      yield* llm.text("first answer", { usage: { input: 3_000, output: 20 } })
+      yield* prompt.loop({ sessionID: session.id })
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("small-model") },
+        noReply: true,
+        // 200,000 characters: about 50,000 tokens against 32,768
+        parts: [{ type: "text", text: "word ".repeat(40_000) }],
+      })
+      yield* llm.text("never asked")
+      yield* prompt.loop({ sessionID: session.id })
+
+      expect(yield* llm.calls).toBe(1)
+      const stored = yield* sessions.messages({ sessionID: session.id })
+      expect(stored.flatMap((item) => item.parts).filter((part) => part.type === "compaction")).toHaveLength(0)
+      const last = stored.findLast((item) => item.info.role === "assistant")!.info as SessionV1.Assistant
+      expect(last.error?.name).toBe("ContextOverflowError")
+      expect(last.error?.data).toMatchObject({ tokens: 50_000, context: 32_768 })
     }),
   )
 

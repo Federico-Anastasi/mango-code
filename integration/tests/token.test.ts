@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import { MangoCode, find, type AgentEvent } from "../client/mango-code";
-import { start, type Environment } from "./environment";
+import { type Environment, start, waitUntil } from "./environment";
 
 const CONTEXT = 16384;
 const LONG_TEXT = Array.from({ length: 150 }, (_, i) => `word${i}`).join(" ");
@@ -18,14 +18,6 @@ function record(mc: MangoCode, folder: string, id: string) {
     if (!e.properties?.sessionID || e.properties.sessionID === id) events.push(e);
   });
   return { events, stop };
-}
-
-async function waitFor(what: string, ready: () => boolean, ms = 60_000) {
-  const t0 = Date.now();
-  while (!ready()) {
-    if (Date.now() - t0 > ms) throw new Error(`did not arrive: ${what}`);
-    await Bun.sleep(50);
-  }
 }
 
 const idle = (events: AgentEvent[]) => events.findIndex((e) => e.type === "session.idle");
@@ -65,10 +57,6 @@ describe("the tokens of an answer", () => {
 
   afterAll(() => {
     env?.close();
-    Bun.sleepSync(1500);
-    try {
-      fs.rmSync(env.root, { recursive: true, force: true });
-    } catch {}
   });
 
   test("they arrive at the end of every step, all together, and after session.idle they no longer change", async () => {
@@ -76,7 +64,7 @@ describe("the tokens of an answer", () => {
     const { events, stop } = record(mc, env.project, id);
     await Bun.sleep(300);
     await mc.send(id, env.project, "How do we greet?", { model: "fake" });
-    await waitFor("session.idle", () => idle(events) >= 0);
+    await waitUntil(() => idle(events) >= 0, "session.idle", 60_000);
     // After the first session.idle nothing more should arrive from the assistant: wait, then look.
     const end = idle(events);
     await Bun.sleep(1500);
@@ -126,9 +114,9 @@ describe("the tokens of an answer", () => {
     await Bun.sleep(300);
     await mc.send(id, env.project, "How do we greet?", { model: "fake" });
     // The third step is a long text: stop as soon as it starts.
-    await waitFor("the text of the third step", () => events.some((e) => e.type === "message.part.delta" && e.properties.delta.includes("word")));
+    await waitUntil(() => events.some((e) => e.type === "message.part.delta" && e.properties.delta.includes("word")), "the text of the third step", 60_000);
     await mc.abort(id, env.project);
-    await waitFor("session.idle", () => idle(events) >= 0);
+    await waitUntil(() => idle(events) >= 0, "session.idle", 60_000);
     await Bun.sleep(1500);
     stop();
 
@@ -166,10 +154,6 @@ describe("the conversation summary", () => {
 
   afterAll(() => {
     env?.close();
-    Bun.sleepSync(1500);
-    try {
-      fs.rmSync(env.root, { recursive: true, force: true });
-    } catch {}
   });
 
   test("session.compacted says it happened; the summary message carries the tokens of its request, not the new context", async () => {
@@ -183,7 +167,7 @@ describe("the conversation summary", () => {
     const { events, stop } = record(mc, env.project, id);
     await Bun.sleep(300);
     await mc.send(id, env.project, "How do we greet?", { model: "fake" });
-    await waitFor("session.idle", () => idle(events) >= 0);
+    await waitUntil(() => idle(events) >= 0, "session.idle", 60_000);
     await Bun.sleep(1000);
     stop();
 

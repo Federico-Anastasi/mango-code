@@ -22,7 +22,20 @@ export function partActivity(data: unknown) {
   return num(time?.end) ?? num(time?.start)
 }
 
-/** Assistant steps that did work; `partsOf` is only used for the ones left without an end. */
+/** How long the model waited for the user's answers in a step: the time of its question tools, which is not work. */
+export function answerWait(parts: readonly unknown[]) {
+  return parts.reduce<number>((total, data) => {
+    const part = record(data)
+    const time = record(record(part?.state)?.time)
+    const start = num(time?.start)
+    const end = num(time?.end)
+    return part?.type === "tool" && part.tool === "question" && start !== undefined && end !== undefined && end > start
+      ? total + end - start
+      : total
+  }, 0)
+}
+
+/** Assistant steps that did work; `partsOf` gives the parts that tell when a step stopped (for the ones left without an end) and the questions it asked. */
 export function workSteps(messages: readonly Row[], partsOf: (messageID: string) => readonly unknown[]): WorkStep[] {
   const steps: WorkStep[] = []
   for (const message of messages) {
@@ -37,7 +50,8 @@ export function workSteps(messages: readonly Row[], partsOf: (messageID: string)
         const moment = partActivity(part)
         return moment !== undefined && (latest === undefined || moment > latest) ? moment : latest
       }, undefined)
-    if (end !== undefined && end > created) steps.push({ id: message.id, ms: end - created })
+    const ms = end === undefined ? 0 : end - created - answerWait(partsOf(message.id))
+    if (ms > 0) steps.push({ id: message.id, ms })
   }
   return steps
 }

@@ -239,13 +239,22 @@ mod tests {
         cmd.spawn().unwrap()
     }
 
+    /// The variables the tests mark their processes with carry this process's number: a `cargo test` running at the same
+    /// time on the computer stops what it started and nothing of this one.
+    fn straggler() -> String {
+        format!("MANGO_TEST_STRAGGLER_{}", std::process::id())
+    }
+
+    /// The variable of the cleanup test of the windows: its own, so that the cleanups of the other tests do not stop its processes.
+    fn windows_run() -> String {
+        format!("MANGO_TEST_WINDOWS_RUN_{}", std::process::id())
+    }
+
     fn ping(value: Option<&str>) -> Child {
-        ping_with("MANGO_TEST_STRAGGLER", value)
+        ping_with(&straggler(), value)
     }
 
     const HOLDER: &str = "MANGO_TEST_WINDOW_HOLDER";
-    /// The variable of the cleanup test of the windows: its own, so that the cleanups of the other tests do not stop its processes.
-    const WINDOWS_RUN: &str = "MANGO_TEST_WINDOWS_RUN";
 
     /// The program of `a_window_holder`: a visible window on a desktop of its own, which nobody sees, until it is stopped.
     /// Run by itself it does nothing.
@@ -266,12 +275,12 @@ mod tests {
         }
     }
 
-    /// A process of this test binary that has a visible window on a desktop of its own, with `value` in `WINDOWS_RUN`.
+    /// A process of this test binary that has a visible window on a desktop of its own, with `value` in `windows_run()`.
     fn a_window_holder(value: &str) -> Child {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "stragglers::tests::window_holder_program", "--nocapture"])
             .env(HOLDER, "1")
-            .env(WINDOWS_RUN, value)
+            .env(windows_run(), value)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -301,7 +310,7 @@ mod tests {
     fn stops_the_processes_with_the_value_and_only_those() {
         let (mut ours, mut other_run, mut nobody) = (ping(Some("run-a")), ping(Some("run-b")), ping(None));
 
-        let stopped = kill_where_env("MANGO_TEST_STRAGGLER", |value| value == "run-a");
+        let stopped = kill_where_env(&straggler(), |value| value == "run-a");
 
         let (ours_gone, others_stay) = (gone(&mut ours), other_run.try_wait().unwrap().is_none() && nobody.try_wait().unwrap().is_none());
         let _ = (ours.kill(), other_run.kill(), nobody.kill());
@@ -334,9 +343,10 @@ mod tests {
         let dead = format!("{}-dead", dead_owner.id());
         dead_owner.kill().unwrap();
         dead_owner.wait().unwrap();
-        let (mut with_window, mut without) = (a_window_holder(&dead), ping_with(WINDOWS_RUN, Some(&dead)));
+        let (mut with_window, mut without) = (a_window_holder(&dead), ping_with(&windows_run(), Some(&dead)));
 
-        kill_background_where_env(WINDOWS_RUN, stale_runs);
+        // Only the value of this test: the guardian test runs beside it, and its run goes stale when its owner dies.
+        kill_background_where_env(&windows_run(), |value| value.ends_with("-dead") && stale_runs(value));
 
         let (without_gone, with_window_stays) = (gone(&mut without), with_window.try_wait().unwrap().is_none());
         let _ = (with_window.kill(), without.kill());
@@ -367,7 +377,7 @@ mod tests {
         dead_owner.wait().unwrap();
         let (mut left_behind, mut live) = (ping(Some(&dead)), ping(Some(&run_name())));
 
-        kill_where_env("MANGO_TEST_STRAGGLER", stale_runs);
+        kill_where_env(&straggler(), stale_runs);
 
         let (left_behind_gone, live_stays) = (gone(&mut left_behind), live.try_wait().unwrap().is_none());
         let _ = (left_behind.kill(), live.kill());
@@ -395,9 +405,10 @@ mod tests {
         // The other run's owner is this process, alive: a run named after `owner` would be stale once `owner` dies, and the
         // cleanup test running beside this one would stop its program.
         let (run, other_run) = (format!("{}-guarded", owner.id()), format!("{}-another", std::process::id()));
-        let (mut ours, mut other, mut nobody, mut with_window) = (ping_with(WINDOWS_RUN, Some(&run)), ping_with(WINDOWS_RUN, Some(&other_run)), ping(None), a_window_holder(&run));
+        let (mut ours, mut other, mut nobody, mut with_window) = (ping_with(&windows_run(), Some(&run)), ping_with(&windows_run(), Some(&other_run)), ping(None), a_window_holder(&run));
         let owner_id = owner.id();
-        let guardian = std::thread::spawn(move || reap_when_gone(owner_id, WINDOWS_RUN, &run).unwrap());
+        let var = windows_run();
+        let guardian = std::thread::spawn(move || reap_when_gone(owner_id, &var, &run).unwrap());
 
         std::thread::sleep(Duration::from_millis(800));
         assert!(!guardian.is_finished(), "the owner lives: the guardian waits");
@@ -417,13 +428,13 @@ mod tests {
     /// A guardian that could not wait for its owner stops nothing: the owner may be running, and its programs are in use.
     #[test]
     fn a_guardian_that_cannot_wait_for_its_owner_stops_nothing() {
-        let mut ours = ping_with(WINDOWS_RUN, Some("guard-failed"));
+        let mut ours = ping_with(&windows_run(), Some("guard-failed"));
         for waited in [Waited::Failed("process 4 cannot be opened to wait for it".into()), Waited::TimedOut] {
-            let said = reap_after(waited, WINDOWS_RUN, "guard-failed");
+            let said = reap_after(waited, &windows_run(), "guard-failed");
             assert!(said.is_err());
             assert!(ours.try_wait().unwrap().is_none(), "the program of the run was stopped");
         }
-        assert!(reap_after(Waited::Ended, WINDOWS_RUN, "guard-failed").unwrap() >= 1);
+        assert!(reap_after(Waited::Ended, &windows_run(), "guard-failed").unwrap() >= 1);
         let stopped = gone(&mut ours);
         let _ = ours.kill();
         assert!(stopped);

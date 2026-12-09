@@ -8,8 +8,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { removeRoot, start, waitUntil, type Environment } from "./environment";
+import { windowPage, type Page } from "./cdp";
 import { answer } from "./dialog";
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "mango-open-"));
@@ -27,30 +27,19 @@ let p: Page;
 beforeAll(async () => {
   // Like File Explorer: the folder with `\.` at the end.
   env = await start([{ text: "ok" }], { window: true, args: [`${first}\\.`] });
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent));
+  p = await windowPage(env.cdp!, env.agent);
 }, 200_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
-  try {
-    fs.rmSync(env.root, { recursive: true, force: true });
-    fs.rmSync(base, { recursive: true, force: true });
-  } catch {}
+  removeRoot(base);
 });
 
 const text = () => p.evaluate("document.body.innerText") as Promise<string>;
 
-async function waitUntil(condition: () => Promise<boolean>, timeout = 60_000) {
-  for (const t0 = Date.now(); Date.now() - t0 < timeout; ) {
-    if (await condition()) return;
-    await Bun.sleep(300);
-  }
-}
-
 test("started with a folder, the app opens it as a project", async () => {
-  await waitUntil(async () => (await text()).includes("first-site"));
+  await waitUntil(async () => (await text()).includes("first-site"), "the folder in the list (first-site)");
   expect(await text()).toContain("first-site");
   expect(await p.evaluate("location.search")).not.toContain("project");
   expect(p.console.filter((c) => c.startsWith("EXCEPTION"))).toEqual([]);
@@ -66,13 +55,15 @@ test("a second launch with another folder hands it to the open app and exits", a
   if (code === "still alive") secondLaunch.kill();
   expect(code).toBe(0);
 
-  await waitUntil(async () => (await text()).includes("second-site"));
+  await waitUntil(async () => (await text()).includes("second-site"), "the folder in the list (second-site)");
   expect(await text()).toContain("second-site");
   expect(await text()).toContain("first-site"); // the first project stays in the list
   expect(fs.readFileSync(path.join(env.data, "service.json"), "utf8")).toBe(service); // the same service, not a new one
 }, 180_000);
 
 test("a path that does not exist gives a message and leaves the window as it was", async () => {
+  // the model in use is named in the bar once it is ready: the window is still from there on
+  await waitUntil(async () => (await text()).includes("Fake model"), "the window ready");
   const before = await text();
   env.launch([path.join(base, "not-there")]);
   const r = await answer(env.app.pid!);

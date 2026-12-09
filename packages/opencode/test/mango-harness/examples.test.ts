@@ -51,6 +51,7 @@ for (const file of fs.readdirSync(FOLDER).filter((name) => name.endsWith(".json"
         close: async () => {},
       },
       user: async () => "",
+      backup: (_, write) => write(),
       tools: given.map((tool) => ({ name: tool.function.name, description: tool.function.description, answers: "" })),
     })
 

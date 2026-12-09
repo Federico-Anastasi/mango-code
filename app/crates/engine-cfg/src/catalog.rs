@@ -11,7 +11,6 @@ use crate::split::{Layer, LayerKind, ModelShape};
 use crate::user;
 use anyhow::{bail, Result};
 use mango_common::catalog::{file_for_engine, About, ImageModel, Sampling, USER_FILE};
-use mango_common::download::installed_engine;
 use mango_common::{tr, Build, Paths};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -122,6 +121,11 @@ pub(crate) struct ModelFile {
     /// Mango Code's own file, moved by the user to another folder: `path` is where it is (`mango_common::model_files`).
     #[serde(default)]
     pub relocated: bool,
+    /// The engine keeps this piece's tensors on the processor and reads them from the disk as it needs them, never on a
+    /// card (`gguf::GgufHeader::stays_on_cpu`): the per-layer embedding table of a split model. Its bytes are weights of
+    /// neither the cards nor the RAM, and each token reads a few rows of them.
+    #[serde(default)]
+    pub on_cpu: bool,
 }
 
 /// The model's shape to split it across the GPUs before downloading it, from the GGUF header like `memory`:
@@ -142,10 +146,13 @@ pub(crate) struct CatalogShape {
 /// How much memory the model asks beyond the weights (read from the GGUF header).
 #[derive(Deserialize)]
 pub(crate) struct ModelMemory {
-    /// K+V cache per token at f16, full-attention layers only.
+    /// K+V cache per token at f16, of the layers that look at the whole context.
     pub kv_kib_token: u64,
-    /// Fixed state of the recurrent layers.
+    /// What does not grow with the context: the state of the recurrent layers and the window of the layers that have one.
     pub state_mib: u64,
+    /// The model repeats some of its layers (`GgufMemory::looped`).
+    #[serde(default)]
+    pub looped: bool,
     /// Only in a user's model whose header the count doesn't know all of: the numbers are an estimate, and this says
     /// what the header lacked (technical, for whoever reads the file).
     pub estimated: Option<String>,
@@ -166,6 +173,8 @@ pub(crate) struct ModelCfg {
     pub ctx: Option<u32>,
     /// The engine without which the model can't be read (weights in a format official llama.cpp doesn't have).
     pub requires_engine: Option<String>,
+    /// The harness the model is trained on (one of `choices::FIXED_HARNESSES`): the agent uses it and the user cannot change it.
+    pub harness: Option<String>,
     #[serde(default)]
     pub files: Vec<ModelFile>,
     pub memory: Option<ModelMemory>,
@@ -187,15 +196,27 @@ pub(crate) struct ModelCfg {
     pub sampling: Option<Sampling>,
 }
 
-/// The image encoder's compute on a GPU, beyond its weights: an estimate, which with Qwen3.8's F16 weights (885 MiB)
-/// comes to about 1.5 GB. It is confirmed with the `CLIP compute buffer size` line of the engine log.
-const ENCODER_COMPUTE_MIB: u64 = 640;
+/// The image encoder's compute on a card, beyond its weights: the 136 MiB that a request with a 1024x768 picture added on an
+/// RTX 3060 Ti (Mango Fusion 0.1, projector of 817 MiB, engine b12110 for CUDA 12), rounded up. Measured with one encoder and
+/// one picture; the projectors of the catalog weigh from 600 to 885 MiB.
+const ENCODER_COMPUTE_MIB: u64 = 150;
 const MIB: u64 = 1 << 20;
 
 impl ModelCfg {
+    /// The model repeats some of its layers (`ModelMemory::looped`).
+    pub(crate) fn looped(&self) -> bool {
+        self.memory.as_ref().is_some_and(|m| m.looped)
+    }
+
     /// The most context the model holds: its own, or the catalog's for a model that does not say it.
     pub(crate) fn max_context(&self, file: &ModelsFile) -> u32 {
         self.ctx.unwrap_or(file.ctx)
+    }
+
+    /// It requires an engine that only a profile can run (one that does not take the options of official llama.cpp):
+    /// «Where it runs» can only be Automatic.
+    pub(crate) fn only_automatic(&self, paths: &Paths) -> bool {
+        self.requires_engine.as_deref().is_some_and(|m| !mango_common::download::takes_general_plan(paths, m))
     }
 
     /// The engine the model would run with: the setup's or, if this PC has none, the one it requires.
@@ -220,9 +241,17 @@ impl ModelCfg {
             .or(self.gguf.as_deref())
     }
 
-    /// The weights `engine` opens and the image encoder are in the models' folder.
+    /// Every file `engine` needs on the disk: the weights it opens, the image encoder and the other pieces of the model.
+    pub fn files_needed<'a>(&'a self, engine: &'a str) -> Vec<&'a str> {
+        let mut needed: Vec<&str> = [self.gguf_for(engine), self.mmproj.as_deref()].into_iter().flatten().collect();
+        let pieces: Vec<&str> = self.files_for(engine).map(|f| f.path.as_str()).filter(|p| !needed.contains(p)).collect();
+        needed.extend(pieces);
+        needed
+    }
+
+    /// The files `engine` needs are in the models' folder.
     pub fn weights_on_disk(&self, paths: &Paths, engine: &str) -> bool {
-        [self.gguf_for(engine), self.mmproj.as_deref()].into_iter().flatten().all(|rel| mango_common::model_files::listed(&paths.models.join(rel)).is_some_and(|m| m.is_file()))
+        self.files_needed(engine).into_iter().all(|rel| mango_common::model_files::listed(&paths.models.join(rel)).is_some_and(|m| m.is_file()))
     }
 
     /// The memory it asks is an estimate (`ModelMemory::estimated`).
@@ -253,7 +282,12 @@ impl ModelCfg {
     /// The bytes of the weights that `engine` reads for every token written: all of them in dense models, only the
     /// active ones in MoEs.
     pub fn read_per_token(&self, engine: &str) -> u64 {
-        self.weights_bytes(engine) * self.active_permille.unwrap_or(1000) / 1000
+        (self.weights_bytes(engine) - self.on_cpu_bytes(engine)) * self.active_permille.unwrap_or(1000) / 1000
+    }
+
+    /// The bytes of the files `engine` loads that it keeps on the processor (`ModelFile::on_cpu`).
+    pub fn on_cpu_bytes(&self, engine: &str) -> u64 {
+        self.files_for(engine).filter(|f| f.on_cpu).map(|f| f.size).sum()
     }
 
     /// The weights `engine` loads, without the image encoder.
@@ -299,10 +333,10 @@ pub(crate) fn load_models(paths: &Paths) -> Result<ModelsFile> {
 pub(crate) fn model_cfg(file: &ModelsFile, key: &str) -> Result<ModelCfg> {
     let raw = file.models.get(key).ok_or_else(|| {
         let known: Vec<_> = file.models.keys().map(String::as_str).collect();
-        user(
+        anyhow::Error::new(crate::NotHere(mango_common::user_text(
             &tr!("Il modello richiesto non è tra quelli di Mango Code.", "The requested model is not among Mango Code's."),
             format!("«{key}» unknown; available: {}", known.join(", ")),
-        )
+        )))
     })?;
     serde_json::from_value(raw.clone()).map_err(|e| {
         user(
@@ -312,31 +346,32 @@ pub(crate) fn model_cfg(file: &ModelsFile, key: &str) -> Result<ModelCfg> {
     })
 }
 
-/// Which engine a model runs with on a piece of hardware: the profile if it applies, otherwise official llama.cpp.
+/// Which engine a model runs with on a piece of hardware: the profile if it applies, otherwise the general plan, with
+/// official llama.cpp or the engine the model requires when that one takes the same options.
 pub(crate) enum Setup {
     Profile(Box<Profile>),
-    General { build: Build },
+    General { engine: String, build: Build },
 }
 
 impl Setup {
     pub fn engine(&self) -> &str {
         match self {
             Setup::Profile(p) => &p.engine,
-            Setup::General { .. } => GENERAL_ENGINE,
+            Setup::General { engine, .. } => engine,
         }
     }
 
     pub fn build(&self) -> Build {
         match self {
             Setup::Profile(p) => p.build,
-            Setup::General { build } => *build,
+            Setup::General { build, .. } => *build,
         }
     }
 
     /// The model runs on the processor: official llama.cpp's processor-only build, never the cards' with no card seen
     /// (the CUDA build used that way closes at random).
     pub fn on_processor(&mut self) {
-        if let Setup::General { build } = self {
+        if let Setup::General { build, .. } = self {
             *build = Build::Cpu;
         }
     }
@@ -345,7 +380,7 @@ impl Setup {
     /// processor-only build of official llama.cpp on a PC that already has the engine for its cards, or the build for the
     /// integrated graphics the user turned on (`for_integrated`).
     pub fn arrives(&self, paths: &Paths, hw: &Hardware) -> bool {
-        let processor = matches!(self, Setup::General { build: Build::Cpu });
+        let processor = matches!(self, Setup::General { build: Build::Cpu, .. });
         mango_common::download::older_engine(paths, self.engine(), self.build())
             || (processor && mango_common::download::other_build_installed(paths, self.engine(), Build::Cpu))
             || self.for_integrated(paths, hw)
@@ -361,14 +396,24 @@ impl Setup {
     }
 }
 
-/// A model that requires an engine of its own doesn't run with the general one: without a profile for this hardware
-/// (of its GPUs or of its build), error. The profile counts only if the model's choice is «auto»: any other choice
-/// runs the general plan, which the engine of a model that requires its own cannot do.
+/// A model that requires an engine of its own runs the general plan with it when that engine takes the options of
+/// official llama.cpp; otherwise only a profile for this hardware (of its GPUs or of its build) runs it, and the profile
+/// counts only if the model's choice is «auto»: any other choice runs the general plan, which that engine cannot do.
 pub(crate) fn setup_for(paths: &Paths, key: &str, cfg: &ModelCfg, hw: &Hardware, choices: &Choices) -> Result<Setup> {
-    if cfg.requires_engine.is_some() && choices.place != WhereChoice::Auto {
+    if cfg.only_automatic(paths) && choices.place != WhereChoice::Auto {
         bail!("{}", choices::only_automatic(&cfg.label));
     }
     let profile = if choices.place == WhereChoice::Auto { profiles::lookup(paths, key, hw)? } else { None };
+    let missing = |m: &str, why: String| {
+        user(
+            &tr!(
+                "Il modello «{}» gira solo sul motore «{m}», che per questo PC non c'è ancora.",
+                "The model «{}» only runs on the engine «{m}», which isn't available for this PC yet.",
+                cfg.label
+            ),
+            why,
+        )
+    };
     match (profile, &cfg.requires_engine) {
         (Some(p), _) => Ok(Setup::Profile(Box::new(p))),
         (None, Some(m)) if !hw.cpu.avx2 && mango_common::download::needs_avx2(paths, m) => Err(user(
@@ -379,15 +424,19 @@ pub(crate) fn setup_for(paths: &Paths, key: &str, cfg: &ModelCfg, hw: &Hardware,
             ),
             format!("«{m}» is compiled for AVX2, the CPU has none"),
         )),
-        (None, Some(m)) => Err(user(
-            &tr!(
-                "Il modello «{}» gira solo sul motore «{m}», che per questo PC non c'è ancora.",
-                "The model «{}» only runs on the engine «{m}», which isn't available for this PC yet.",
-                cfg.label
-            ),
-            format!("no profile of «{key}» for this PC's GPUs or build ({})", choose_build(hw).as_str()),
-        )),
-        (None, None) => Ok(Setup::General { build: choose_build(hw) }),
+        (None, Some(m)) if mango_common::download::takes_general_plan(paths, m) => {
+            let wanted = choose_build(hw);
+            let has = |b| mango_common::download::has_build(paths, m, b);
+            // the CUDA 12 build also runs with a CUDA 13 driver
+            let build = match wanted {
+                b if has(b) => b,
+                Build::Cuda13 if has(Build::Cuda12) => Build::Cuda12,
+                b => return Err(missing(m, format!("«{m}» has no {} build", b.as_str()))),
+            };
+            Ok(Setup::General { engine: m.clone(), build })
+        }
+        (None, Some(m)) => Err(missing(m, format!("no profile of «{key}» for this PC's GPUs or build ({})", choose_build(hw).as_str()))),
+        (None, None) => Ok(Setup::General { engine: GENERAL_ENGINE.to_string(), build: choose_build(hw) }),
     }
 }
 
@@ -439,7 +488,7 @@ pub fn catalog_for(paths: &Paths, hw: &Hardware) -> Result<(Vec<ModelEntry>, Str
         }
         let engine = cfg.engine_with(&assessed.setup);
         let mut missing = None;
-        for rel in [cfg.gguf_for(engine), cfg.mmproj.as_deref()].into_iter().flatten() {
+        for rel in cfg.files_needed(engine) {
             if !mango_common::model_files::listed(&paths.models.join(rel)).is_some_and(|m| m.is_file()) {
                 missing.get_or_insert(tr!("manca {}", "missing {}", paths.models.join(rel).display()));
             }
@@ -455,7 +504,7 @@ pub fn catalog_for(paths: &Paths, hw: &Hardware) -> Result<(Vec<ModelEntry>, Str
         let mut waits_engine = false;
         let used_engine = assessed.setup.as_ref().ok().map(|a| (a.engine().to_string(), a.build()));
         match &assessed.setup {
-            Ok(a) if installed_engine(paths, a.engine(), a.build()).is_none() => {
+            Ok(a) if !crate::view::engine_on_disk(paths, &file, key, &cfg, hw, &choices, a) => {
                 waits_engine = weights && a.arrives(paths, hw);
                 missing.get_or_insert(tr!("manca il motore {} ({})", "the engine {} ({}) is missing", a.engine(), a.build().as_str()));
             }
@@ -468,7 +517,7 @@ pub fn catalog_for(paths: &Paths, hw: &Hardware) -> Result<(Vec<ModelEntry>, Str
             Some(f) => (f.ctx, Some(f.placement)),
             None => (nominal, None),
         };
-        let speed = (placement == Some(Placement::Cpu)).then(|| crate::cpu_speed(read_per_token));
+        let speed = (placement == Some(Placement::Cpu)).then(|| crate::cpu_speed_at(read_per_token, hw.cpu_bandwidth_mib_s));
         let estimated = cfg.memory_estimated();
         entries.push(ModelEntry { key: key.to_string(), label: cfg.label, origin: file.origin(key), ctx, placement, images: cfg.mmproj.is_some(), missing, weights, waits_engine, engine: used_engine, bytes, speed, estimated });
     }
@@ -538,6 +587,13 @@ pub fn startup_model(paths: &Paths, entries: &[ModelEntry]) -> Result<Option<Str
     let default = choices::read(paths)?.default;
     let waiting = entries.iter().find(|e| Some(&e.key) == default.as_ref() && (e.missing.is_none() || e.waits_engine));
     Ok(waiting.map(|e| e.key.clone()).or_else(|| ready_model(entries.iter())))
+}
+
+/// The model the interface marks as the default: the one the user chose, while the catalog has it, wherever it can run now;
+/// without a choice, `startup` (the model the app loads). The model that stands in for a default that cannot start is not
+/// the default, and it changes as engines arrive.
+pub fn shown_default(paths: &Paths, entries: &[ModelEntry], startup: Option<String>) -> Result<Option<String>> {
+    Ok(choices::read(paths)?.default.filter(|d| entries.iter().any(|e| &e.key == d)).or(startup))
 }
 
 /// Of `entries`, which come in the catalog's order, the first on disk with its engine that fits this computer; if none

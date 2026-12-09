@@ -13,7 +13,8 @@ export function Checkbox(props: CheckboxProps) {
   return (
     <Kobalte {...others} data-component="checkbox">
       <Kobalte.Input data-slot="checkbox-checkbox-input" />
-      <Kobalte.Control data-slot="checkbox-checkbox-control">
+      {/* the control toggles by itself: inside a <label> the browser would click the input too, and undo it */}
+      <Kobalte.Control data-slot="checkbox-checkbox-control" on:click={(event: MouseEvent) => event.preventDefault()}>
         <Kobalte.Indicator data-slot="checkbox-checkbox-indicator">
           {local.icon || (
             <svg

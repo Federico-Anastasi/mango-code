@@ -3,16 +3,14 @@
 // model that arrives loads by itself; a paused download keeps what arrived, also across a restart of the app, and goes
 // on from there; a cancelled one leaves nothing; one interrupted by closing the app goes on at the next start; a model
 // taken off the computer while it downloads leaves nothing either.
-// The files are real downloads from a local server standing in for Hugging Face (`MANGO_HF_URL`), served slowly.
+// The files are real downloads from a local server standing in for Hugging Face (`MANGO_HF_URL`), which holds each file halfway until the test lets it go.
 // Fake engine, no GPU. `bun test --cwd integration tests/downloads.test.ts`, after `cargo build -p mango-code -p engine` in app/.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
-import http from "node:http";
-import net from "node:net";
 import path from "node:path";
 import { windowPage, type Page } from "./cdp";
-import { start, type Environment } from "./environment";
+import { modelServer, start, waitUntil, type Environment } from "./environment";
 import { resizeWindow } from "./window";
 
 const MIB = 1024 * 1024;
@@ -24,34 +22,9 @@ const files = Object.fromEntries(Object.entries(models).map(([id, bytes]) => [id
 // `broken` is in the catalog, but the server does not have its file.
 files.broken = { size: MIB, sha256: "1".repeat(64) };
 
-/** The requests the server received: the path and the `Range` header. */
-const requests: { path: string; range?: string }[] = [];
-const server = http.createServer((req, res) => {
-  requests.push({ path: req.url ?? "", range: req.headers.range });
-  const id = /^\/test\/(\w+)\/resolve\/main\/\1\.gguf$/.exec(req.url ?? "")?.[1];
-  const bytes = id ? models[id] : undefined;
-  if (!bytes) return void res.writeHead(404).end("not there");
-  const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? "")?.[1] ?? 0);
-  res.writeHead(from ? 206 : 200, { "Content-Length": bytes.length - from, ...(from ? { "Content-Range": `bytes ${from}-${bytes.length - 1}/${bytes.length}` } : {}) });
-  // About 1.3 MiB a second: slow enough to see the progress, to pause and to close the app halfway.
-  (async () => {
-    for (let i = from; i < bytes.length && !res.destroyed; i += 64 * 1024) {
-      res.write(bytes.subarray(i, i + 64 * 1024));
-      await Bun.sleep(50);
-    }
-    res.end();
-  })();
-});
-await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-const base = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
-
-async function waitUntil(condition: () => Promise<boolean> | boolean, what: string, ms = 60_000) {
-  const t0 = Date.now();
-  while (!(await Promise.resolve(condition()).catch(() => false))) {
-    if (Date.now() - t0 > ms) throw new Error(`waited too long for: ${what}`);
-    await Bun.sleep(150);
-  }
-}
+// Every file waits at its first half until a test lets it go: time to see the progress, to pause and to close the app halfway.
+const site = await modelServer(Object.fromEntries(Object.entries(models).map(([id, bytes]) => [`${id}.gguf`, bytes])));
+const requests = site.requests;
 
 let env: Environment;
 let p: Page;
@@ -81,14 +54,14 @@ async function restart() {
 }
 
 beforeAll(async () => {
-  env = await start([{ text: "Here I am." }], { window: true, noModels: true, otherModels: ["second", "third", "fourth", "broken", "fifth"], files, env: { MANGO_HF_URL: base } });
+  env = await start([{ text: "Here I am." }], { window: true, noModels: true, otherModels: ["second", "third", "fourth", "broken", "fifth"], files, env: { MANGO_HF_URL: site.base } });
   await windowOnTheHome();
 }, 200_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  server.close();
+  site.close();
 });
 
 const catalog = async () => (await (await fetch(`${env.engine}/control/models`)).json()).models as any[];
@@ -172,6 +145,7 @@ test("a model asked from the window downloads while the app is in use, and loads
   expect(await p.evaluate("location.pathname")).toBe("/");
   expect((await fetch(`${env.agent}/global/health`)).ok).toBe(true);
 
+  site.release();
   await waitUntil(async () => (await downloads()).length === 0, "the download ended");
   expect(sha256(new Uint8Array(fs.readFileSync(file("fake"))))).toBe(files.fake.sha256);
   // The catalog changed, and the only model on the computer is loaded without anybody asking.
@@ -180,10 +154,10 @@ test("a model asked from the window downloads while the app is in use, and loads
   // The first model on the computer is saved as the default: a model that arrives later does not take its place.
   expect(readJson(path.join(env.data, "choices.json")).default).toBe("fake");
   expect((await state()).catalog_revision).toBeGreaterThan(before);
-  // The catalog read again says so: the model is there, and the one to propose is the next.
+  // The catalog read again says so: the model is there, and it stays the recommended one.
   const listed = await catalog();
-  expect(listed[0]).toMatchObject({ key: "fake", present: true, recommended: false });
-  expect(listed.filter((m) => m.recommended).map((m) => m.key)).toEqual(["second"]);
+  expect(listed[0]).toMatchObject({ key: "fake", present: true, recommended: true });
+  expect(listed.filter((m) => m.recommended).map((m) => m.key)).toEqual(["fake"]);
   expect(fs.readFileSync(path.join(env.data, "downloads.json"), "utf8").replace(/\s/g, "")).toBe("[]");
   // The agent learns the model of new conversations without starting again: the app wrote `opencode.json` again and asked
   // it to read it (`POST /mango/reload`).
@@ -192,6 +166,7 @@ test("a model asked from the window downloads while the app is in use, and loads
 }, 120_000);
 
 test("a paused download keeps what arrived, also when the app is closed and opened again, and goes on from there", async () => {
+  site.hold();
   expect(await ask(`download(["second", "third"])`)).toBe("ok");
   await waitUntil(async () => (await downloads())[0]?.done > MIB, "a part of the model arrived");
   expect((await downloads()).map((d) => [d.model, d.state])).toEqual([["second", "active"], ["third", "waiting"]]);
@@ -228,8 +203,10 @@ test("a paused download keeps what arrived, also when the app is closed and open
   expect(fs.statSync(`${file("second")}.part`).size).toBe(arrived);
 
   const seen = requests.length;
+  site.release();
   expect(await ask(`resume("second")`)).toBe("ok");
   await waitUntil(async () => !(await downloads()).some((d) => d.model === "second"), "the resumed download ended");
+  site.hold();
   // It asked the server only for what was missing.
   expect(requests.slice(seen)).toEqual([{ path: "/test/second/resolve/main/second.gguf", range: `bytes=${arrived}-` }]);
   expect(sha256(new Uint8Array(fs.readFileSync(file("second"))))).toBe(files.second.sha256);
@@ -257,6 +234,7 @@ test("a model that cannot be downloaded is refused with a sentence, and a downlo
   expect(await downloads()).toEqual([]);
 
   expect(await ask(`download(["broken", "fourth"])`)).toBe("ok");
+  site.release();
   await waitUntil(async () => (await downloads())[0]?.state === "failed", "the failed download");
   const [failed] = await downloads();
   expect(failed.model).toBe("broken");
@@ -269,10 +247,12 @@ test("a model that cannot be downloaded is refused with a sentence, and a downlo
 }, 120_000);
 
 test("a download interrupted by closing the app goes on by itself at the next start", async () => {
+  site.hold();
   expect(await ask(`download(["third"])`)).toBe("ok");
   await waitUntil(async () => (await downloads())[0]?.done > MIB, "a part of the model arrived");
   const seen = requests.length;
   await restart();
+  site.release();
   await waitUntil(async () => fs.existsSync(file("third")), "the download ended after the restart");
   const [resumed] = requests.slice(seen);
   expect(resumed.path).toBe("/test/third/resolve/main/third.gguf");
@@ -282,6 +262,7 @@ test("a download interrupted by closing the app goes on by itself at the next st
 }, 200_000);
 
 test("a model taken off the computer while it downloads stops its download and leaves nothing of it", async () => {
+  site.hold();
   expect(await ask(`download(["fifth"])`)).toBe("ok");
   await waitUntil(async () => (await downloads())[0]?.done > MIB, "a part of the model arrived");
   // The removal answers once the download has stopped and its partial file is gone; nothing of the user's stays.

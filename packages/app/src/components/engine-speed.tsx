@@ -5,13 +5,15 @@
 //  - TurnStats: under each answer, duration and tokens read/written.
 // The numbers are the engine's (the same as its log): live from the server route, at the end of a
 // step from the message. No estimates: where a measurement is missing nothing is shown.
-// The route is polled only once even if the bar and the wait line are visible together.
+// The numbers are read once when a component starts to show them, and follow the agent's `mango.engine.speed` events,
+// one subscription even if the bar and the wait line are visible together.
 // The engine serves one conversation at a time: the route's numbers belong to the active conversation
 // and a queued conversation does not show them as its own (see `engineTurn`).
 import { createEffect, createMemo, createResource, createSignal, onCleanup, Show, type Accessor } from "solid-js"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
 import { createLiveNow } from "@opencode-ai/session-ui/live-now"
 import { formatDuration } from "@opencode-ai/session-ui/step-time"
+import { toolLabel } from "@opencode-ai/session-ui/tool-label"
 import type { AssistantMessage } from "@opencode-ai/sdk/v2"
 import { useLanguage } from "@/context/language"
 import { useServerSDK } from "@/context/server-sdk"
@@ -19,9 +21,11 @@ import { useSync } from "@/context/sync"
 import { useSessionLayout } from "@/pages/session/session-layout"
 import { authHeaders } from "@/utils/server"
 import {
+  engineRow,
   formatRate,
   engineTurn,
   formatTokens,
+  answerWaitMs,
   lastActivity,
   lastMeasured,
   MIN_READ_TOKENS,
@@ -35,6 +39,7 @@ import {
   parseWorkSteps,
   readingRate,
   responseMs,
+  runningTool,
   sessionWorkMs,
   summarizeWork,
   tokensPerSecond,
@@ -47,11 +52,11 @@ import {
 
 const ENGINE_SPEED_PATH = "/mango/engine/speed"
 const SESSION_WORK_PATH = "/mango/session/work"
-const POLL_MS = 1000
+const SPEED_EVENT = "mango.engine.speed"
 
 const [engineLive, setEngineLive] = createSignal<{ live?: LiveTimings; reading?: Reading; wait?: EngineWait; queue?: EngineQueue }>({})
 let watchers = 0
-let stopPolling: (() => void) | undefined
+let stopWatching: (() => void) | undefined
 
 /** GET of a Mango Code route of the agent server; undefined if it is missing or does not answer. */
 async function fetchServerJson(serverSDK: ReturnType<typeof useServerSDK>, path: string, timeoutMs: number) {
@@ -61,35 +66,44 @@ async function fetchServerJson(serverSDK: ReturnType<typeof useServerSDK>, path:
     .catch(() => undefined)
 }
 
-function startPolling(serverSDK: ReturnType<typeof useServerSDK>) {
+function startWatching(serverSDK: ReturnType<typeof useServerSDK>) {
   let stopped = false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const tick = async () => {
-    // Server without the route or briefly stopped: the last measurements of the messages stay.
-    const body = await fetchServerJson(serverSDK, ENGINE_SPEED_PATH, 10_000)
-    if (stopped) return
+  let announced = 0
+  const show = (body: unknown) =>
     setEngineLive({ live: parseLive(body), reading: parseReading(body), wait: parseWait(body), queue: parseEngineQueue(body) })
-    timer = setTimeout(tick, POLL_MS)
+  // What the route says now, for a page that starts to watch in the middle of an answer or after the stream was cut: an
+  // announcement that arrives meanwhile is newer.
+  const read = async () => {
+    const before = announced
+    const body = await fetchServerJson(serverSDK, ENGINE_SPEED_PATH, 10_000)
+    if (!stopped && announced === before) show(body)
   }
-  void tick()
+  const off = serverSDK().event.listen((event) => {
+    const details = event.details as { type: string; properties?: unknown }
+    if (details.type === "server.connected") return void read()
+    if (details.type !== SPEED_EVENT) return
+    announced++
+    show(details.properties)
+  })
+  void read()
   return () => {
     stopped = true
-    clearTimeout(timer)
+    off()
     setEngineLive({})
   }
 }
 
 /**
- * Live numbers of the stream in progress (write) and reading of the context in progress: it polls the
- * server only while at least one component has `active` true.
+ * Live numbers of the stream in progress (write) and reading of the context in progress: it follows the agent
+ * only while at least one component has `active` true.
  */
 export function createEngineLive(active: Accessor<boolean>) {
   const serverSDK = useServerSDK()
   createEffect(() => {
     if (!active()) return
-    if (++watchers === 1) stopPolling = startPolling(serverSDK)
+    if (++watchers === 1) stopWatching = startWatching(serverSDK)
     onCleanup(() => {
-      if (--watchers === 0) stopPolling?.()
+      if (--watchers === 0) stopWatching?.()
     })
   })
   return engineLive
@@ -129,6 +143,7 @@ export function waitLabel(wait: EngineWait, t: ReturnType<typeof useLanguage>["t
 
 export function EngineSpeedBar() {
   const language = useLanguage()
+  const sync = useSync()
   const { assistants, working } = useSessionData()
   const { params } = useSessionLayout()
   const rawEngine = createEngineLive(working)
@@ -171,8 +186,34 @@ export function EngineSpeedBar() {
     if (rate !== undefined) return language.t("engine.speed.write", { rate: formatRate(rate, locale()) })
   }
 
+  // The engine is free while a tool runs: what the row says is the tool, not the reading.
+  const tool = createMemo(() => {
+    if (!working()) return
+    const last = assistants().at(-1)
+    return runningTool(last, last ? sync().data.part[last.id] : undefined)
+  })
+  const toolText = () => {
+    const running = tool()
+    if (running) return `${toolLabel({ tool: running.tool, input: running.input, active: true }, language.t).title}…`
+  }
+  const row = () =>
+    engineRow({ tool: tool(), live: live(), working: !!(engine().live || engine().reading), text: !!(readText() || writeText()) })
+
   return (
-    <Show when={live() && (readText() || writeText())}>
+    <Show
+      when={row() === "engine"}
+      fallback={
+        <Show when={row() === "tool"}>
+          <div
+            data-component="engine-speed"
+            data-tool="running"
+            class="mt-1 flex w-fit mx-auto items-center gap-2 text-[12px] leading-4 text-v2-text-text-muted cursor-default select-none"
+          >
+            <span>{toolText()}</span>
+          </div>
+        </Show>
+      }
+    >
       <TooltipV2
         placement="top"
         value={
@@ -241,7 +282,13 @@ export function SessionWorkTime() {
   const total = createMemo(
     () =>
       older() +
-      sessionWorkMs(assistants(), working(), now(), (message) => lastActivity(sync().data.part[message.id])),
+      sessionWorkMs(
+        assistants(),
+        working(),
+        now(),
+        (message) => lastActivity(sync().data.part[message.id]),
+        (message, until) => answerWaitMs(sync().data.part[message.id], until),
+      ),
   )
   // The read/write detail comes from the engine timings, which the older steps do not have:
   // it is shown only if they cover the whole conversation.

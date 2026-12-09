@@ -17,9 +17,6 @@ Compose \`Collapsible.Trigger\`, \`Collapsible.Content\`, and \`Collapsible.Arro
 ### Behavior
 - Trigger toggles the content visibility.
 
-### Accessibility
-- TODO: confirm ARIA attributes provided by Kobalte.
-
 ### Theming/tokens
 - Uses \`data-component="collapsible"\` and slots for trigger/content/arrow.
 

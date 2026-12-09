@@ -30,7 +30,25 @@ struct Engine {
     /// The builds are compiled for AVX2 and cannot start on a processor without it.
     #[serde(default)]
     avx2: bool,
+    /// The engine keeps the conversations on the disk itself (`--cache-disk`, our forks).
+    #[serde(default)]
+    disk_memory: bool,
+    /// The arguments with which the engine reads the model instead of mapping it. With every weight on dedicated cards a
+    /// mapped file stays in the RAM, as large as the model, after the copy to the cards (measured on Windows).
+    #[serde(default)]
+    no_mmap: Vec<String>,
+    /// The architectures of GGUF models the engine loads, as its source names them (`app/scripts/engine-architectures.mjs`).
+    /// An engine that does not read GGUF models with llama.cpp's loader (the one for images) has none.
+    architectures: Option<Architectures>,
+    /// It takes the options of official llama.cpp: the general plan can run it, with every choice of where it runs.
+    #[serde(default)]
+    general: bool,
     build: BTreeMap<String, EngineBuild>,
+}
+
+#[derive(Deserialize)]
+struct Architectures {
+    names: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -83,6 +101,27 @@ impl std::error::Error for EngineUnusable {}
 /// code for the processor at run time and starts on any x64 one).
 pub fn needs_avx2(paths: &Paths, engine: &str) -> bool {
     catalog(paths).is_ok_and(|c| c.get(engine).is_some_and(|m| m.avx2))
+}
+
+/// The engine takes the options of official llama.cpp (`general` in the catalog), so the general plan can run it.
+pub fn takes_general_plan(paths: &Paths, engine: &str) -> bool {
+    catalog(paths).is_ok_and(|c| c.get(engine).is_some_and(|m| m.general))
+}
+
+/// The arguments with which `engine` reads the model instead of mapping it (`Engine::no_mmap`); none if it has no such option.
+pub fn no_mmap_args(paths: &Paths, engine: &str) -> Vec<String> {
+    catalog(paths).ok().and_then(|mut c| c.remove(engine)).map(|m| m.no_mmap).unwrap_or_default()
+}
+
+/// The engine keeps the conversations on the disk itself: otherwise the manager keeps the slot files.
+pub fn has_disk_memory(paths: &Paths, engine: &str) -> bool {
+    catalog(paths).is_ok_and(|c| c.get(engine).is_some_and(|m| m.disk_memory))
+}
+
+/// The architectures of GGUF models the engine loads; `None` if the catalog does not say (an engine that does not read them,
+/// or a catalog that can't be read): nothing to compare a file with.
+pub(super) fn architectures(paths: &Paths, engine: &str) -> Option<Vec<String>> {
+    catalog(paths).ok()?.remove(engine)?.architectures.map(|a| a.names)
 }
 
 /// The catalog has this build of the engine: only our forks have the one for the GTX 16 family.
@@ -350,37 +389,82 @@ fn run(dir: &Path, name: &str, arg: &str) -> Result<(String, String)> {
     if !exe.is_file() {
         bail!("{}", tr!("nello zip non c'è {name}", "{name} is not in the zip"));
     }
-    let (f_out, f_err) = (dir.join(".stdout.txt"), dir.join(".stderr.txt"));
-    let mut cmd = Command::new(&exe);
-    cmd.arg(arg).current_dir(dir).stdin(Stdio::null()).stdout(File::create(&f_out)?).stderr(File::create(&f_err)?);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::CREATE_NO_WINDOW);
-    let mut child = cmd.spawn().with_context(|| user_text(&tr!("Il motore scaricato non parte.", "The downloaded engine does not start."), exe.display()))?;
-    drop(cmd); // closes our handles on the output files, so they can be deleted
-    let start = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s;
+    match run_with_limit(dir, name, arg, COMMAND_TIMEOUT) {
+        RunEnd::NotStarted(e) => Err(anyhow::Error::new(e).context(user_text(&tr!("Il motore scaricato non parte.", "The downloaded engine does not start."), exe.display()))),
+        RunEnd::NoOutput(e) => Err(anyhow::Error::new(e).context(tr!("Non riesco a leggere cosa ha scritto {name} {arg}.", "I can't read what {name} {arg} wrote."))),
+        RunEnd::TimedOut => bail!("{}", tr!("{name} {arg} non risponde entro {} s", "{name} {arg} does not answer within {} s", COMMAND_TIMEOUT.as_secs())),
+        RunEnd::Exited { status, stdout, stderr } if !status.success() => {
+            bail!("{}", tr!("{name} {arg} è uscito con {status}: {}{}", "{name} {arg} exited with {status}: {}{}", stdout.trim(), stderr.trim()))
         }
-        if start.elapsed() > COMMAND_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("{}", tr!("{name} {arg} non risponde entro {} s", "{name} {arg} does not answer within {} s", COMMAND_TIMEOUT.as_secs()));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let read = |f: &Path| -> Result<String> {
-        let t = String::from_utf8_lossy(&fs::read(f)?).into_owned();
-        fs::remove_file(f)?;
-        Ok(t)
-    };
-    let (out, err) = (read(&f_out)?, read(&f_err)?);
-    if !status.success() {
-        bail!("{}", tr!("{name} {arg} è uscito con {status}: {}{}", "{name} {arg} exited with {status}: {}{}", out.trim(), err.trim()));
+        RunEnd::Exited { stdout, stderr, .. } => Ok((stdout, stderr)),
     }
-    Ok((out, err))
 }
 
+/// How a program launched with a time limit ended.
+pub enum RunEnd {
+    /// It did not start.
+    NotStarted(io::Error),
+    /// Its output could not be written or read back (a full or locked temporary folder): the program may be fine.
+    NoOutput(io::Error),
+    /// It did not exit within the limit and was killed (a graphics driver that never answers).
+    TimedOut,
+    Exited { status: std::process::ExitStatus, stdout: String, stderr: String },
+}
+
+/// Launches `<name> <arg>` in `dir` without a window and waits for it at most `limit`. The output goes through two files
+/// of the temporary folder, named for this call (two callers at once do not share them), which are deleted.
+pub fn run_with_limit(dir: &Path, name: &str, arg: &str, limit: Duration) -> RunEnd {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = |stream: &str| std::env::temp_dir().join(format!("mango-run-{}-{call}.{stream}.txt", std::process::id()));
+    let (f_out, f_err) = (file("stdout"), file("stderr"));
+    let forget = || {
+        let _ = (fs::remove_file(&f_out), fs::remove_file(&f_err));
+    };
+    let outputs = match (File::create(&f_out), File::create(&f_err)) {
+        (Ok(out), Ok(err)) => (out, err),
+        (Err(e), _) | (_, Err(e)) => {
+            forget();
+            return RunEnd::NoOutput(e);
+        }
+    };
+    let mut cmd = Command::new(dir.join(name));
+    cmd.arg(arg).current_dir(dir).stdin(Stdio::null()).stdout(outputs.0).stderr(outputs.1);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::CREATE_NO_WINDOW);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            forget();
+            return RunEnd::NotStarted(e);
+        }
+    };
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if start.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                forget();
+                return RunEnd::TimedOut;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                forget();
+                return RunEnd::NoOutput(e);
+            }
+        }
+    };
+    let read = |f: &Path| -> io::Result<String> { Ok(String::from_utf8_lossy(&fs::read(f)?).into_owned()) };
+    let end = match (read(&f_out), read(&f_err)) {
+        (Ok(stdout), Ok(stderr)) => RunEnd::Exited { status, stdout, stderr },
+        (Err(e), _) | (_, Err(e)) => RunEnd::NoOutput(e),
+    };
+    forget();
+    end
+}
 #[cfg(test)]
 mod tests {
     use super::super::fake_server::{FakeServer, Route};
@@ -492,6 +576,38 @@ mod tests {
         // stopped, it goes at the next call
         assert_eq!(remove_old_engines(&f.paths), [old_cuda.clone()]);
         assert!(!old_cuda.exists() && new.is_dir());
+    }
+
+    /// An old engine folder is deleted as a folder tree, never through a link: a junction inside it (a folder kept on
+    /// another disk) goes as a link and what it points to stays whole; an old version that is itself a junction is not
+    /// a folder of the engines, and stays.
+    #[test]
+    fn an_old_engine_goes_without_entering_a_junction() {
+        use std::os::windows::process::CommandExt;
+        let f = fixture(&[], &[]);
+        fs::write(f.paths.dist.join("mango-engines.json"), serde_json::json!({ "llamacpp": { "version": "new", "build": {} } }).to_string()).unwrap();
+        let junction = |link: &Path, target: &Path| {
+            let made = Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target).creation_flags(crate::CREATE_NO_WINDOW).output().unwrap();
+            assert!(made.status.success());
+        };
+        let folder = f.paths.engines.join("llamacpp");
+        let outside = f._tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("model.gguf"), b"precious").unwrap();
+        let old = folder.join("old-cpu");
+        let new = folder.join("new-cpu");
+        for dir in [&old, &new] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(LLAMA_SERVER), b"exe").unwrap();
+        }
+        junction(&old.join("kept-elsewhere"), &outside);
+        junction(&folder.join("old-cuda-12"), &outside);
+
+        assert_eq!(remove_old_engines(&f.paths), [old.clone()]);
+
+        assert!(!old.exists(), "the old version went, with the link inside it");
+        assert_eq!(fs::read(outside.join("model.gguf")).unwrap(), b"precious", "what the link pointed to is whole");
+        assert!(folder.join("old-cuda-12").exists() && new.is_dir(), "a junction in place of a version is left alone");
     }
 
     /// A PC with a GTX 16 that updates has the plain CUDA 12 build of the version before, the only one there was: it
@@ -652,7 +768,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = format!("@echo off\r\nif \"%1\"==\"--version\" echo version 1& exit /b 0\r\nif \"%1\"==\"--list-devices\" echo Available devices:{devices}& exit /b 0\r\nexit /b 1\r\n");
         fs::write(dir.path().join("server.cmd"), script).unwrap();
-        let engine = Engine { version: "v1".into(), exe: "server.cmd".into(), gpu_check: true, avx2: false, build: BTreeMap::new() };
+        let engine = Engine { version: "v1".into(), exe: "server.cmd".into(), gpu_check: true, avx2: false, general: false, disk_memory: false, no_mmap: Vec::new(), architectures: None, build: BTreeMap::new() };
         (dir, engine)
     }
 
@@ -794,11 +910,12 @@ mod tests {
         let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../launcher");
         let paths = Paths { dist, engines: PathBuf::new(), models: PathBuf::new(), opencode: PathBuf::new(), data: PathBuf::new() };
         let cat = catalog(&paths).unwrap();
-        assert_eq!(cat.keys().map(String::as_str).collect::<Vec<_>>(), ["llamacpp", "prism", "sd", "toq"]);
+        assert_eq!(cat.keys().map(String::as_str).collect::<Vec<_>>(), ["fusion", "llamacpp", "prism", "prism2", "sd", "toq"]);
         for (engine, m) in &cat {
             assert!(!m.version.is_empty() && !m.build.is_empty(), "{engine}");
             assert_eq!(m.gpu_check, engine != "toq", "{engine}");
-            assert_eq!(m.avx2, engine == "prism" || engine == "toq", "{engine}: only our forks are compiled for AVX2");
+            assert_eq!(m.avx2, engine.starts_with("prism") || engine == "toq" || engine == "fusion", "{engine}: only our forks are compiled for AVX2");
+            assert_eq!(m.general, engine == "fusion", "{engine}: only the fork of official llama.cpp takes its options");
             assert_eq!(m.exe, if engine == "sd" { "sd-server.exe" } else { LLAMA_SERVER }, "{engine}");
             for (name, b) in &m.build {
                 for f in std::iter::once(&b.file).chain(&b.runtime) {

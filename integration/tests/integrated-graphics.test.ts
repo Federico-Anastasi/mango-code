@@ -7,55 +7,32 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { removeRoot, saveScreenshot, start, type Environment } from "./environment";
-import { page, type Page } from "./cdp";
+import { type Environment, photo, start, waitFor, waitUntil } from "./environment";
+import { windowPage, type Page } from "./cdp";
 import { resizeWindow } from "./window";
 
 const RADEON = "AMD Radeon(TM) Graphics";
 
 let env: Environment;
 let p: Page;
-let hardware: string;
 
 beforeAll(async () => {
-  hardware = fs.mkdtempSync(path.join(os.tmpdir(), "mango-hardware-"));
-  const file = path.join(hardware, "hardware.json");
-  fs.writeFileSync(
-    file,
-    JSON.stringify({
+  env = await start([{ text: "Done." }], {
+    window: true,
+    hardware: {
       gpus: [{ index: 0, name: RADEON, vendor: "amd", memory_mib: 512, shared_mib: 7700, cuda_driver: null, cc: null }],
       cpu: { name: "AMD Ryzen 7 5825U", cores: 8, avx2: true, avx512: false },
       ram_mib: 15700,
-    }),
-  );
-  env = await start([{ text: "Done." }], { window: true, env: { MANGO_HARDWARE: file } });
-  p = await page(env.cdp!, (t) => t.url.startsWith(env.agent));
+    },
+  });
+  p = await windowPage(env.cdp!, env.agent);
   await resizeWindow(env.app.pid!, p, 1280, 900);
 }, 200_000);
 
 afterAll(() => {
   p?.close();
   env?.close();
-  Bun.sleepSync(1500);
-  if (env) removeRoot(env.root);
-  fs.rmSync(hardware, { recursive: true, force: true });
 });
-
-async function waitFor(condition: string, ms = 20_000) {
-  for (let t = 0; t < ms; t += 250) {
-    if (await p.evaluate(condition)) return;
-    await Bun.sleep(250);
-  }
-  throw new Error(`did not happen: ${condition}`);
-}
-
-async function until(what: string, done: () => Promise<boolean> | boolean, ms = 20_000) {
-  for (let t = 0; t < ms; t += 250) {
-    if (await done()) return;
-    await Bun.sleep(250);
-  }
-  throw new Error(`did not happen: ${what}`);
-}
 
 const choices = () => {
   const file = path.join(env.data, "choices.json");
@@ -69,7 +46,7 @@ test("Computer: the integrated graphics is off at first, shows the memory it may
   expect(await engineGpus()).toEqual([]);
   await p.send("Page.navigate", { url: `${env.agent}/settings?section=computer` });
   const row = `document.querySelector('[data-component="settings-computer"] [data-action="settings-gpu-used"][data-gpu=${JSON.stringify(RADEON)}]')`;
-  await waitFor(`!!${row}`, 30_000);
+  await waitFor(p, `!!${row}`, 30_000);
   const toggle = `${row}.querySelector('input')`;
   const text: string = await p.evaluate(`document.querySelector('[data-component="settings-computer"]').textContent`);
   expect(text).toContain(`${RADEON} · `);
@@ -81,14 +58,13 @@ test("Computer: the integrated graphics is off at first, shows the memory it may
   expect(await p.evaluate(`${toggle}.disabled`)).toBe(false);
 
   await p.evaluate(`${toggle}.click()`);
-  await until("the choice saved", () => choices().computer?.integrated === true);
-  await waitFor(`${toggle}.checked === true`);
-  await until("the model on the integrated graphics", async () => (await engineGpus()).includes(RADEON), 60_000);
+  await waitUntil(() => choices().computer?.integrated === true, "the choice saved", 20_000);
+  await waitFor(p, `${toggle}.checked === true`);
+  await waitUntil(async () => (await engineGpus()).includes(RADEON), "the model on the integrated graphics", 60_000);
   expect(await p.evaluate(smallModels)).toBe(false);
-  const r = await p.send("Page.captureScreenshot", { format: "png" });
-  saveScreenshot(env, "mango-settings-integrated-graphics", r.result.data);
+  await photo(p, "mango-settings-integrated-graphics");
 
   await p.evaluate(`${toggle}.click()`);
-  await until("the choice off", () => choices().computer?.integrated === false);
-  await until("the model back on the processor", async () => (await engineGpus()).length === 0, 60_000);
+  await waitUntil(() => choices().computer?.integrated === false, "the choice off", 20_000);
+  await waitUntil(async () => (await engineGpus()).length === 0, "the model back on the processor", 60_000);
 }, 180_000);

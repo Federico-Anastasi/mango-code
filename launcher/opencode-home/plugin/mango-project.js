@@ -188,7 +188,8 @@ export const MangoProject = async ({ directory, worktree }) => {
       }
       cfg.instructions = [...(cfg.instructions ?? []), ...instructions];
 
-      const skills = walkUp(directory, root, path.join(".claude", "skills"));
+      // From the root down: of two skills with the same name the agent keeps the later one, the nearest.
+      const skills = walkUp(directory, root, path.join(".claude", "skills")).toReversed();
       if (skills.length) cfg.skills = { ...(cfg.skills ?? {}), paths: [...(cfg.skills?.paths ?? []), ...skills] };
 
       const [file] = walkUp(directory, root, ".mcp.json");
